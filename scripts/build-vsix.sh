@@ -44,6 +44,7 @@ echo "[1/5] Building Rust daemon (flowsightd)..."
 cargo build --release -p flowsightd
 
 echo "[2/5] Staging daemon into extension/bin/${TARGET}..."
+rm -rf extension/bin
 mkdir -p "extension/bin/${TARGET}"
 cp -f "target/release/${BIN_NAME}" "extension/bin/${TARGET}/${BIN_NAME}"
 chmod +x "extension/bin/${TARGET}/${BIN_NAME}" 2>/dev/null || true

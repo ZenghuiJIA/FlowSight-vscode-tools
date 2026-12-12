@@ -31,8 +31,14 @@ BASE_REQUIRED = (
 # 平台目录名 -> 包内引擎路径（与 extension/src/daemonClient.ts 的 resolveBinaryPath 对应）
 ENGINES = {
     "linux-x64": "extension/bin/linux-x64/flowsightd",
+    "linux-arm64": "extension/bin/linux-arm64/flowsightd",
     "win32-x64": "extension/bin/win32-x64/flowsightd.exe",
+    "darwin-arm64": "extension/bin/darwin-arm64/flowsightd",
+    "darwin-x64": "extension/bin/darwin-x64/flowsightd",
 }
+
+# universal 通用包必含的主流跨平台引擎集合（与 .github/workflows/build.yml 矩阵保持一致）
+UNIVERSAL_PLATFORMS = ("linux-x64", "linux-arm64", "win32-x64", "darwin-arm64")
 
 
 def read_target_platform(zf: zipfile.ZipFile) -> str | None:
@@ -53,8 +59,8 @@ def main(argv: list[str]) -> int:
     vsix, mode = argv[1], argv[2]
 
     if mode == "universal":
-        required = BASE_REQUIRED + tuple(ENGINES.values())
-        allowed = {plat for plat in ENGINES}
+        required = BASE_REQUIRED + tuple(ENGINES[p] for p in UNIVERSAL_PLATFORMS)
+        allowed = set(ENGINES.keys())
     elif mode in ENGINES:
         required = BASE_REQUIRED + (ENGINES[mode],)
         allowed = {mode}

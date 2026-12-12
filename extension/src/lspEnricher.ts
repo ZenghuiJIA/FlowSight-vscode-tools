@@ -88,14 +88,6 @@ export async function queryActiveLspAllCalls(
   }
 }
 
-export async function queryActiveLspCalls(
-  symbol: SymbolNodeDto,
-  direction: "outgoing" | "incoming"
-): Promise<LspCallCandidate[]> {
-  const all = await queryActiveLspAllCalls(symbol);
-  return direction === "outgoing" ? all.outgoing : all.incoming;
-}
-
 export async function queryLspDefinitionAtPosition(
   uri: vscode.Uri,
   pos: vscode.Position

@@ -51,6 +51,15 @@ jobs:
           key: test
       - name: cargo test --workspace
         run: cargo test --workspace
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Extension & Webview unit tests
+        run: |
+          npm --prefix webview-ui ci
+          npm --prefix webview-ui test
+          npm --prefix extension ci
+          npm --prefix extension test
 
   # ---------------------------------------------------------------------------
   # 并行编译两套引擎：Linux runner 出 flowsightd，Windows runner 出 flowsightd.exe
@@ -67,10 +76,18 @@ jobs:
             plat: linux
             arch: x64
             bin: flowsightd
+          - os: ubuntu-24.04-arm
+            plat: linux
+            arch: arm64
+            bin: flowsightd
           - os: windows-latest
             plat: win32
             arch: x64
             bin: flowsightd.exe
+          - os: macos-latest
+            plat: darwin
+            arch: arm64
+            bin: flowsightd
     steps:
       - uses: actions/checkout@v4
         with:
@@ -127,12 +144,15 @@ jobs:
           set -euo pipefail
           # 运行期约定：extension/bin/<process.platform>-<process.arch>/flowsightd[.exe]
           # 见 extension/src/daemonClient.ts 的 resolveBinaryPath
-          mkdir -p extension/bin/linux-x64 extension/bin/win32-x64
+          rm -rf extension/bin
+          mkdir -p extension/bin/linux-x64 extension/bin/linux-arm64 extension/bin/win32-x64 extension/bin/darwin-arm64
           cp -f artifacts/flowsightd-linux-x64/flowsightd      extension/bin/linux-x64/flowsightd
+          cp -f artifacts/flowsightd-linux-arm64/flowsightd    extension/bin/linux-arm64/flowsightd
           cp -f artifacts/flowsightd-win32-x64/flowsightd.exe  extension/bin/win32-x64/flowsightd.exe
-          chmod +x extension/bin/linux-x64/flowsightd
+          cp -f artifacts/flowsightd-darwin-arm64/flowsightd   extension/bin/darwin-arm64/flowsightd
+          chmod +x extension/bin/linux-x64/flowsightd extension/bin/linux-arm64/flowsightd extension/bin/darwin-arm64/flowsightd
           find extension/bin -type f -exec ls -l {} \;
-          EXTRA="$(ls extension/bin | grep -v -E '^(linux-x64|win32-x64)$' || true)"
+          EXTRA="$(ls extension/bin | grep -v -E '^(linux-x64|linux-arm64|win32-x64|darwin-arm64)$' || true)"
           if [ -n "$EXTRA" ]; then
             echo "::error::unexpected platform dirs in extension/bin: $EXTRA"
             exit 1

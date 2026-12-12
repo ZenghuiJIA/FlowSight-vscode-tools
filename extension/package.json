@@ -136,6 +136,26 @@
       {
         "command": "flowsight.setPathEnd",
         "title": "FlowSight: Set as A➔B Path End"
+      },
+      {
+        "command": "flowsight.restartDaemon",
+        "title": "FlowSight: Restart Rust Daemon",
+        "icon": "$(debug-restart)"
+      },
+      {
+        "command": "flowsight.showOutput",
+        "title": "FlowSight: Show Daemon Output Log",
+        "icon": "$(output)"
+      },
+      {
+        "command": "flowsight.filterEntries",
+        "title": "FlowSight: Filter Entries",
+        "icon": "$(filter)"
+      },
+      {
+        "command": "flowsight.jumpEntrySource",
+        "title": "FlowSight: Jump to Entry Source",
+        "icon": "$(go-to-file)"
       }
     ],
     "menus": {
@@ -161,13 +181,23 @@
           "command": "flowsight.cycleEntrySort",
           "when": "view == flowsight.entriesView",
           "group": "navigation@3"
+        },
+        {
+          "command": "flowsight.filterEntries",
+          "when": "view == flowsight.entriesView",
+          "group": "navigation@4"
         }
       ],
       "view/item/context": [
         {
-          "command": "flowsight.openEntryInButterfly",
+          "command": "flowsight.jumpEntrySource",
           "when": "view == flowsight.entriesView && viewItem == flowsightEntry",
           "group": "inline@1"
+        },
+        {
+          "command": "flowsight.openEntryInButterfly",
+          "when": "view == flowsight.entriesView && viewItem == flowsightEntry",
+          "group": "inline@2"
         },
         {
           "command": "flowsight.setPathStart",
@@ -207,17 +237,17 @@
       {
         "command": "flowsight.toggleLiveRelation",
         "key": "alt+r",
-        "when": "editorLangId == c || editorLangId == cpp || activeWebviewPanelId == 'flowsight.liveRelation'"
+        "when": "editorLangId == c || editorLangId == cpp || activeWebviewPanelId == 'flowsight.liveRelation' || focusedView == 'flowsight.bottomRelationView'"
       },
       {
         "command": "flowsight.toggleLock",
         "key": "alt+l",
-        "when": "editorLangId == c || editorLangId == cpp || activeWebviewPanelId == 'flowsight.liveRelation'"
+        "when": "editorLangId == c || editorLangId == cpp || activeWebviewPanelId == 'flowsight.liveRelation' || focusedView == 'flowsight.bottomRelationView'"
       },
       {
         "command": "flowsight.searchSymbol",
         "key": "alt+shift+f",
-        "when": "editorLangId == c || editorLangId == cpp || activeWebviewPanelId == 'flowsight.liveRelation'"
+        "when": "editorLangId == c || editorLangId == cpp || activeWebviewPanelId == 'flowsight.liveRelation' || focusedView == 'flowsight.bottomRelationView'"
       }
     ],
     "configuration": {
@@ -227,6 +257,18 @@
           "type": "string",
           "default": "",
           "description": "Optional absolute path to a custom flowsightd executable (useful on non-bundled platforms or custom builds)."
+        },
+        "flowsight.targetArchBits": {
+          "type": "number",
+          "enum": [0, 16, 32, 64],
+          "default": 0,
+          "description": "Target architecture pointer/word size for struct layout & stack estimation (0 = Auto-detect from build project, 16/32/64 = Override)."
+        },
+        "flowsight.stackBudgetBytes": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "description": "Optional default stack budget (bytes) for Studio overflow risk assessment (0 = Auto-detect from RTOS/linker/kernel heuristics)."
         },
         "flowsight.enableCodeLens": {
           "type": "boolean",
@@ -308,7 +350,8 @@
   },
   "scripts": {
     "compile": "tsc -p ./",
-    "watch": "tsc -watch -p ./"
+    "watch": "tsc -watch -p ./",
+    "test": "npm run compile && node --test out/tests/*.test.js"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

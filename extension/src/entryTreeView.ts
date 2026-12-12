@@ -34,6 +34,7 @@ export class EntryTreeProvider implements vscode.TreeDataProvider<TreeNode>, vsc
   private readyInfo: IndexReadyPayload | null = null;
   private entries: FeatureEntryDto[] = [];
   private sortMode: EntrySortMode = "category";
+  private filterQuery = "";
   private errorMessage: string | null = null;
 
   public updateData(ready: IndexReadyPayload | null, entries: FeatureEntryDto[]): void {
@@ -41,6 +42,15 @@ export class EntryTreeProvider implements vscode.TreeDataProvider<TreeNode>, vsc
     this.entries = entries;
     this.errorMessage = null;
     this._onDidChangeTreeData.fire();
+  }
+
+  public setFilter(query: string): void {
+    this.filterQuery = query.trim().toLowerCase();
+    this._onDidChangeTreeData.fire();
+  }
+
+  public getFilter(): string {
+    return this.filterQuery;
   }
 
   public setError(message: string): void {
@@ -154,22 +164,49 @@ export class EntryTreeProvider implements vscode.TreeDataProvider<TreeNode>, vsc
         return roots;
       }
 
-      if (this.entries.length === 0) {
+      const visibleEntries = this.filterQuery
+        ? this.entries.filter(
+            (e) =>
+              e.displayName.toLowerCase().includes(this.filterQuery) ||
+              e.name.toLowerCase().includes(this.filterQuery) ||
+              e.file.toLowerCase().includes(this.filterQuery)
+          )
+        : this.entries;
+
+      if (this.filterQuery) {
         roots.push({
           kind: "meta",
-          label: "未发现特征入口函数",
-          description: "可直接点击编辑器函数或搜索符号",
-          icon: "info",
+          label: `筛选: "${this.filterQuery}" (${visibleEntries.length}/${this.entries.length})`,
+          description: "点击修改或清空",
+          icon: "filter-filled",
           command: {
-            command: "flowsight.searchSymbol",
-            title: "Search Symbol",
+            command: "flowsight.filterEntries",
+            title: "Filter Entries",
           },
+        });
+      }
+
+      if (visibleEntries.length === 0) {
+        roots.push({
+          kind: "meta",
+          label: this.filterQuery ? "无匹配筛选条件的入口" : "未发现特征入口函数",
+          description: this.filterQuery ? "点击清空筛选" : "可直接点击编辑器函数或搜索符号",
+          icon: "info",
+          command: this.filterQuery
+            ? {
+                command: "flowsight.filterEntries",
+                title: "Filter Entries",
+              }
+            : {
+                command: "flowsight.searchSymbol",
+                title: "Search Symbol",
+              },
         });
         return roots;
       }
 
       if (this.sortMode === "nodes") {
-        const sorted = [...this.entries].sort((a, b) => b.nodeCount - a.nodeCount);
+        const sorted = [...visibleEntries].sort((a, b) => b.nodeCount - a.nodeCount);
         for (const entry of sorted) {
           roots.push({ kind: "entry", entry });
         }
@@ -177,7 +214,7 @@ export class EntryTreeProvider implements vscode.TreeDataProvider<TreeNode>, vsc
       }
 
       if (this.sortMode === "stack") {
-        const sorted = [...this.entries].sort(
+        const sorted = [...visibleEntries].sort(
           (a, b) =>
             (b.rtosAllocatedStackBytes ?? 0) - (a.rtosAllocatedStackBytes ?? 0) ||
             b.nodeCount - a.nodeCount
@@ -189,7 +226,7 @@ export class EntryTreeProvider implements vscode.TreeDataProvider<TreeNode>, vsc
       }
 
       const grouped = new Map<EntryCategory, FeatureEntryDto[]>();
-      for (const e of this.entries) {
+      for (const e of visibleEntries) {
         const arr = grouped.get(e.category) ?? [];
         arr.push(e);
         grouped.set(e.category, arr);

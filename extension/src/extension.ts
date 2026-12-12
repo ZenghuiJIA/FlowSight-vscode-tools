@@ -13,8 +13,11 @@ import {
   WorkspaceInitSummary,
 } from "./types";
 
+let activeDaemonRef: DaemonClient | null = null;
+
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
   const daemon = new DaemonClient(context.extensionPath);
+  activeDaemonRef = daemon;
   const editorSync = new EditorSyncManager(daemon);
   const entryTree = new EntryTreeProvider();
   const relationController = new RelationViewController(context, daemon, editorSync);
@@ -73,7 +76,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   };
 
   const resolveCdbOutputDir = (): { outDir?: string; loc: string } => {
-    const folder = getActiveWorkspaceFolder();
+    const folder = vscode.workspace.workspaceFolders?.[0] ?? getActiveWorkspaceFolder();
     const loc = vscode.workspace
       .getConfiguration("flowsight")
       .get<string>("clangd.outputLocation", "storage");
@@ -88,12 +91,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     return { outDir: undefined, loc };
   };
 
-  const applyClangdConfigAndRestart = async (cdbDir: string, queryDriver?: string | null) => {
+  const applyClangdConfigAndRestart = async (
+    cdbDir: string,
+    queryDriver?: string | null
+  ): Promise<{ updated: boolean; clangdInstalled: boolean }> => {
     const sig = `${cdbDir}::${queryDriver ?? ""}`;
     const cfg = vscode.workspace.getConfiguration("clangd");
     const hasWorkspace = Boolean(vscode.workspace.workspaceFolders?.length);
     const inspected = cfg.inspect<string[]>("arguments");
-    // Only edit Workspace-scoped values so user Global clangd.arguments are never copied into .vscode/settings.json
     const baseArgs = hasWorkspace
       ? [...(inspected?.workspaceValue ?? [])]
       : [...(inspected?.globalValue ?? [])];
@@ -113,25 +118,26 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     if (changed) {
       await cfg.update("arguments", filtered, target);
     }
-    if (changed || sig !== lastSyncedCdbSignature) {
+    const clangdExt = vscode.extensions.getExtension("llvm-vs-code-extensions.vscode-clangd");
+    const clangdInstalled = Boolean(clangdExt);
+    if (clangdInstalled && (changed || sig !== lastSyncedCdbSignature)) {
       lastSyncedCdbSignature = sig;
       try {
         await vscode.commands.executeCommand("clangd.restart");
       } catch {
-        // clangd extension may not be installed
+        // clangd may not be activated yet
       }
     }
+    return { updated: changed, clangdInstalled };
   };
 
   const syncCdb = async (interactive: boolean) => {
     try {
       let { outDir, loc } = resolveCdbOutputDir();
-      // Guard against overwriting an existing user/build-system `compile_commands.json` in workspace root
       if (loc === "root" && outDir) {
         const rootCdb = path.join(outDir, "compile_commands.json");
-        if (fs.existsSync(rootCdb) && latestReady?.sourceKind === "COMPILE_COMMANDS") {
+        if (fs.existsSync(rootCdb)) {
           if (!interactive) {
-            // In autoSync mode, never clobber an existing real compile_commands.json — use isolated storage instead
             outDir = undefined;
           } else {
             const choice = await vscode.window.showWarningMessage(
@@ -147,7 +153,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         }
       }
 
-      // Suppress cfgWatcher self-trigger while writing CDB (breaks infinite reindex + clangd.restart loop)
       ignoreCdbWatchUntil = Date.now() + 3500;
       const res = await daemon.request<{
         compileCommandsPath: string;
@@ -155,18 +160,41 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         entryCount: number;
         compilerDriver: string;
         queryDriver?: string | null;
-      }>("workspace/synthesizeCompileCommands", { outputDir: outDir ?? "" }, 15000);
+      }>("workspace/synthesizeCompileCommands", { outputDir: outDir ?? "" }, 20000);
       ignoreCdbWatchUntil = Date.now() + 3000;
 
       if (interactive) {
-        const driverNote = res.queryDriver ? ` · query-driver 已探测` : "";
+        const driverNote = res.queryDriver ? ` · query-driver 已探测` : ` · 未检测到本地交叉编译器(使用 clang 回退)`;
         const action = await vscode.window.showInformationMessage(
-          `FlowSight: 已生成 compile_commands.json (${res.entryCount} 个翻译单元 · ${res.compilerDriver}${driverNote}): ${res.compileCommandsPath}`,
-          "配置 clangd 并重启"
+          `FlowSight: 已生成 compile_commands.json (${res.entryCount} 个翻译单元 · ${res.compilerDriver}${driverNote})`,
+          "配置 clangd 并重启",
+          "打开 CDB 文件",
+          "查看日志"
         );
         if (action === "配置 clangd 并重启") {
-          await applyClangdConfigAndRestart(res.compileCommandsDir, res.queryDriver);
-          vscode.window.showInformationMessage("FlowSight: 已更新 clangd 参数并触发重启。");
+          const { clangdInstalled } = await applyClangdConfigAndRestart(
+            res.compileCommandsDir,
+            res.queryDriver
+          );
+          if (clangdInstalled) {
+            vscode.window.showInformationMessage("FlowSight: 已更新 clangd 参数并触发重启。");
+          } else {
+            const installChoice = await vscode.window.showWarningMessage(
+              "已写入 clangd.arguments 配置，但当前未检测到 vscode-clangd 扩展，请先安装 clangd 插件以启用语义跳转。",
+              "打开扩展市场"
+            );
+            if (installChoice === "打开扩展市场") {
+              await vscode.commands.executeCommand(
+                "workbench.extensions.search",
+                "llvm-vs-code-extensions.vscode-clangd"
+              );
+            }
+          }
+        } else if (action === "打开 CDB 文件") {
+          const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(res.compileCommandsPath));
+          await vscode.window.showTextDocument(doc, { preview: false });
+        } else if (action === "查看日志") {
+          daemon.showOutput();
         }
       } else {
         await applyClangdConfigAndRestart(res.compileCommandsDir, res.queryDriver);
@@ -205,6 +233,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     relationController.setError(null);
     const primary = folders[0];
     const extraRoots = folders.slice(1).map((f) => f.uri.fsPath);
+    const archOverride = vscode.workspace
+      .getConfiguration("flowsight")
+      .get<number>("targetArchBits", 0);
     try {
       await daemon.request<{ summary: WorkspaceInitSummary }>(
         "workspace/initialize",
@@ -213,14 +244,31 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           extraRoots,
           storageDir: context.storageUri?.fsPath ?? "",
           preferredTarget,
+          archBitsOverride: archOverride > 0 ? archOverride : undefined,
         },
-        15000
+        45000
       );
     } catch (err) {
+      const errStr = String(err);
       statusBar.text = "$(warning) FlowSight Offline";
-      statusBar.tooltip = String(err);
-      entryTree.setError(String(err));
-      relationController.setError(String(err));
+      statusBar.tooltip = errStr;
+      entryTree.setError(errStr);
+      relationController.setError(errStr);
+      if (errStr.includes("daemon binary") || errStr.includes("not found")) {
+        void vscode.window
+          .showWarningMessage(
+            `FlowSight 未找到当前平台 (${process.platform}-${process.arch}) 的 Rust 索引引擎。`,
+            "配置 flowsight.daemonPath",
+            "查看日志"
+          )
+          .then((btn) => {
+            if (btn === "配置 flowsight.daemonPath") {
+              void vscode.commands.executeCommand("workbench.action.openSettings", "flowsight.daemonPath");
+            } else if (btn === "查看日志") {
+              daemon.showOutput();
+            }
+          });
+      }
     }
   };
 
@@ -502,6 +550,36 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           // ignore
         }
       }
+    }),
+    vscode.commands.registerCommand("flowsight.restartDaemon", () => {
+      try {
+        daemon.forceRestart();
+        vscode.window.setStatusBarMessage("FlowSight: 正在重启 Rust 索引引擎...", 2500);
+      } catch (err) {
+        vscode.window.showErrorMessage(`重启引擎失败: ${String(err)}`);
+      }
+    }),
+    vscode.commands.registerCommand("flowsight.showOutput", () => {
+      daemon.showOutput();
+    }),
+    vscode.commands.registerCommand("flowsight.filterEntries", async () => {
+      const val = await vscode.window.showInputBox({
+        prompt: "按函数名或文件路径筛选特征入口（留空清空筛选）",
+        value: entryTree.getFilter(),
+        placeHolder: "例如: IRQ / drv_ / main / net/",
+      });
+      if (val !== undefined) {
+        entryTree.setFilter(val);
+      }
+    }),
+    vscode.commands.registerCommand("flowsight.jumpEntrySource", async (node?: TreeNode) => {
+      if (node && node.kind === "entry") {
+        const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? "";
+        const targetPath = path.isAbsolute(node.entry.file)
+          ? node.entry.file
+          : path.join(root, node.entry.file);
+        await editorSync.jumpAndFlash(targetPath, node.entry.lineStart || 1);
+      }
     })
   );
 
@@ -509,6 +587,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   void initWorkspace();
 }
 
-export function deactivate(): void {
-  // Disposed via context.subscriptions
+export async function deactivate(): Promise<void> {
+  if (activeDaemonRef) {
+    const ref = activeDaemonRef;
+    activeDaemonRef = null;
+    await ref.shutdownGracefully(1500);
+  }
 }

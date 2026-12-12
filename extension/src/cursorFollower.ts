@@ -15,6 +15,7 @@ import {
   CursorResolveResponse,
   FeatureChainResponse,
   GlobalVarInspectionDto,
+  HistoryEntryDto,
   IndexProgressPayload,
   IndexReadyPayload,
   PathFinderResponse,
@@ -27,6 +28,10 @@ import {
 export type UiMode = "LIVE_BUTTERFLY" | "STUDIO";
 
 const PINS_STORAGE_KEY = "flowsight.pinnedSymbols.v1";
+const STUDIO_LAYERS_STORAGE_KEY = "flowsight.studioLayerOverrides.v1";
+const STUDIO_POSITIONS_STORAGE_KEY = "flowsight.studioManualPositions.v1";
+const STUDIO_BUDGET_STORAGE_KEY = "flowsight.studioBudgetOverride.v1";
+const EXCLUDED_DIRS_STORAGE_KEY = "flowsight.excludedDirs.v1";
 
 export class RelationViewController
   implements vscode.WebviewViewProvider, vscode.WebviewPanelSerializer, vscode.Disposable
@@ -37,8 +42,9 @@ export class RelationViewController
   private bottomViewReady = false;
 
   private uiMode: UiMode = "LIVE_BUTTERFLY";
+  private returnUiModeAfterInspect: UiMode | null = null;
   private locked = false;
-  private history: string[] = [];
+  private history: HistoryEntryDto[] = [];
   private historyIdx = -1;
   private pinnedSymbols: PinnedSymbolDto[] = [];
 
@@ -52,6 +58,9 @@ export class RelationViewController
   private upstreamDepth = 1;
   private downstreamDepth = 2;
   private includeBindEdges = true;
+  private hideNoiseEnabled = true;
+  private excludeExternal = false;
+  private excludedDirs: string[] = [];
   private expandedUpstreamIds = new Set<string>();
   private expandedDownstreamIds = new Set<string>();
   private lastLspHints: {
@@ -62,7 +71,9 @@ export class RelationViewController
 
   private studioChain: FeatureChainResponse | null = null;
   private studioLayerOverrides: Record<string, ArchLayer> = {};
+  private studioManualPositions: Record<string, Record<string, { x: number; y: number }>> = {};
   private studioSuText = "";
+  private studioBudgetOverride: number | null = null;
 
   private readyInfo: IndexReadyPayload | null = null;
   private progressInfo: IndexProgressPayload | null = null;
@@ -89,6 +100,20 @@ export class RelationViewController
     private readonly editorSync: EditorSyncManager
   ) {
     this.pinnedSymbols = this.context.workspaceState.get<PinnedSymbolDto[]>(PINS_STORAGE_KEY, []);
+    this.studioLayerOverrides = this.context.workspaceState.get<Record<string, ArchLayer>>(
+      STUDIO_LAYERS_STORAGE_KEY,
+      {}
+    );
+    this.studioManualPositions = this.context.workspaceState.get<
+      Record<string, Record<string, { x: number; y: number }>>
+    >(STUDIO_POSITIONS_STORAGE_KEY, {});
+    const savedBudget = this.context.workspaceState.get<number | null>(STUDIO_BUDGET_STORAGE_KEY, null);
+    const cfgBudget = vscode.workspace.getConfiguration("flowsight").get<number>("stackBudgetBytes", 0);
+    this.studioBudgetOverride = savedBudget && savedBudget > 0 ? savedBudget : cfgBudget > 0 ? cfgBudget : null;
+    this.excludedDirs = this.context.workspaceState.get<string[]>(EXCLUDED_DIRS_STORAGE_KEY, []);
+    this.hideNoiseEnabled = vscode.workspace
+      .getConfiguration("flowsight")
+      .get<boolean>("hideNoiseByDefault", true);
     this.disposables.push(
       vscode.window.onDidChangeTextEditorSelection((ev) => {
         this.onSelectionChanged(ev);
@@ -147,6 +172,9 @@ export class RelationViewController
     panel.onDidDispose(() => {
       this.sidePanel = null;
       this.sidePanelReady = false;
+      if (this.bottomView) {
+        this.postState();
+      }
     });
     this.sidePanel = panel;
   }
@@ -402,6 +430,13 @@ export class RelationViewController
       this.lastLspHints = null;
     }
     try {
+      const cfg = vscode.workspace.getConfiguration("flowsight");
+      const rawNoise = cfg.get<string[]>("noiseFilterPatterns", []);
+      const preSliceNoise = this.hideNoiseEnabled
+        ? rawNoise
+            .map((p) => p.replace(/^\^/, "").replace(/\$$/, "").replace(/\.\*$/, ""))
+            .filter((p) => p.length >= 2 && !/[\\()[\]|?+*]/.test(p))
+        : [];
       const slice = await this.daemon.request<ButterflySliceResponse>(
         "graph/getButterflySlice",
         {
@@ -412,6 +447,9 @@ export class RelationViewController
           includeBindEdges: this.includeBindEdges,
           extraExpandedUpstream: Array.from(this.expandedUpstreamIds),
           extraExpandedDownstream: Array.from(this.expandedDownstreamIds),
+          excludePatterns: preSliceNoise,
+          excludeDirs: this.excludedDirs,
+          excludeExternal: this.excludeExternal,
         },
         3000
       );
@@ -424,14 +462,11 @@ export class RelationViewController
       this.currentSlice = slice;
 
       if (pushHistory) {
-        if (this.history[this.historyIdx] !== symbolId) {
-          this.history = this.history.slice(0, this.historyIdx + 1);
-          this.history.push(symbolId);
-          if (this.history.length > 50) {
-            this.history.shift();
-          }
-          this.historyIdx = this.history.length - 1;
-        }
+        this.pushHistoryEntry({
+          kind: "FUNCTION",
+          id: symbolId,
+          label: slice.center.qualifiedName || slice.center.name,
+        });
       }
 
       this.postState();
@@ -498,6 +533,82 @@ export class RelationViewController
     }
   }
 
+  private pushHistoryEntry(entry: HistoryEntryDto): void {
+    const cur = this.history[this.historyIdx];
+    if (cur && cur.kind === entry.kind && cur.id === entry.id) {
+      return;
+    }
+    this.history = this.history.slice(0, this.historyIdx + 1);
+    this.history.push(entry);
+    if (this.history.length > 50) {
+      this.history.shift();
+    }
+    this.historyIdx = this.history.length - 1;
+  }
+
+  private async navigateToHistoryEntry(entry: HistoryEntryDto): Promise<void> {
+    if (entry.kind === "FUNCTION") {
+      this.uiMode = "LIVE_BUTTERFLY";
+      await this.focusSymbol(entry.id, false);
+    } else if (entry.kind === "GLOBAL_VAR") {
+      await this.inspectGlobalByName(entry.id, false);
+    } else if (entry.kind === "TYPE_DEF") {
+      await this.inspectTypeByName(entry.id, undefined, false);
+    }
+  }
+
+  private async inspectGlobalByName(name: string, pushHist: boolean): Promise<void> {
+    const seq = ++this.inspectReqSeq;
+    try {
+      const info = await this.daemon.request<GlobalVarInspectionDto>("graph/inspectGlobal", { name }, 2500);
+      if (seq === this.inspectReqSeq && info) {
+        if (this.uiMode === "STUDIO") {
+          this.returnUiModeAfterInspect = "STUDIO";
+          this.uiMode = "LIVE_BUTTERFLY";
+        }
+        this.activeEntityKind = "GLOBAL_VAR";
+        this.globalVarInfo = info;
+        this.typeLayoutInfo = null;
+        if (pushHist) {
+          this.pushHistoryEntry({ kind: "GLOBAL_VAR", id: info.name, label: info.name });
+        }
+        this.postState();
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  private async inspectTypeByName(
+    name: string,
+    archBits: number | undefined,
+    pushHist: boolean
+  ): Promise<void> {
+    const seq = ++this.inspectReqSeq;
+    try {
+      const info = await this.daemon.request<TypeLayoutDto>(
+        "graph/inspectType",
+        { name, archBits: archBits && archBits > 0 ? archBits : undefined },
+        2500
+      );
+      if (seq === this.inspectReqSeq && info) {
+        if (this.uiMode === "STUDIO") {
+          this.returnUiModeAfterInspect = "STUDIO";
+          this.uiMode = "LIVE_BUTTERFLY";
+        }
+        this.activeEntityKind = "TYPE_DEF";
+        this.typeLayoutInfo = info;
+        this.globalVarInfo = null;
+        if (pushHist) {
+          this.pushHistoryEntry({ kind: "TYPE_DEF", id: info.name, label: info.name });
+        }
+        this.postState();
+      }
+    } catch {
+      // ignore
+    }
+  }
+
   private async loadStudioChain(rootSymbolId: string): Promise<void> {
     const seq = ++this.studioReqSeq;
     try {
@@ -508,8 +619,9 @@ export class RelationViewController
           maxDepth: 6,
           layerOverrides: this.studioLayerOverrides,
           suText: this.studioSuText || undefined,
+          budgetStackBytes: this.studioBudgetOverride ?? undefined,
         },
-        5000
+        6000
       );
       if (seq !== this.studioReqSeq) return;
       this.studioChain = chain;
@@ -573,6 +685,13 @@ export class RelationViewController
       this.activeEntityKind = "FUNCTION";
       this.globalVarInfo = null;
       this.typeLayoutInfo = null;
+      if (this.returnUiModeAfterInspect === "STUDIO" && this.studioChain) {
+        this.uiMode = "STUDIO";
+        this.returnUiModeAfterInspect = null;
+        this.postState();
+        return;
+      }
+      this.returnUiModeAfterInspect = null;
       if (!this.currentSlice && this.currentEnclosingId) {
         await this.focusSymbol(this.currentEnclosingId, true);
       } else {
@@ -583,35 +702,85 @@ export class RelationViewController
     if (type === "INSPECT_GLOBAL") {
       const name = String(msg.name || "");
       if (name) {
-        const seq = ++this.inspectReqSeq;
-        try {
-          const info = await this.daemon.request<GlobalVarInspectionDto>("graph/inspectGlobal", { name }, 2000);
-          if (seq === this.inspectReqSeq && info) {
-            this.activeEntityKind = "GLOBAL_VAR";
-            this.globalVarInfo = info;
-            this.typeLayoutInfo = null;
-            this.postState();
-          }
-        } catch {
-          // ignore
-        }
+        await this.inspectGlobalByName(name, true);
       }
       return;
     }
     if (type === "INSPECT_TYPE") {
       const name = String(msg.name || "");
+      const archBits = typeof msg.archBits === "number" ? msg.archBits : undefined;
+      const pushHist = msg.archBits === undefined;
       if (name) {
-        const seq = ++this.inspectReqSeq;
+        await this.inspectTypeByName(name, archBits, pushHist);
+      }
+      return;
+    }
+    if (type === "SHOW_OUTPUT") {
+      this.daemon.showOutput();
+      return;
+    }
+    if (type === "OPEN_SEARCH_PICKER") {
+      await vscode.commands.executeCommand("flowsight.searchSymbol");
+      return;
+    }
+    if (type === "COPY_TEXT") {
+      const text = String(msg.text || "");
+      const label = String(msg.label || "内容");
+      if (text) {
+        await vscode.env.clipboard.writeText(text);
+        vscode.window.setStatusBarMessage(`FlowSight: 已复制${label}到剪贴板`, 2500);
+      }
+      return;
+    }
+    if (type === "SET_SLICE_FILTERS") {
+      if (typeof msg.hideNoise === "boolean") this.hideNoiseEnabled = msg.hideNoise;
+      if (typeof msg.excludeExternal === "boolean") this.excludeExternal = msg.excludeExternal;
+      if (Array.isArray(msg.excludedDirs)) {
+        this.excludedDirs = (msg.excludedDirs as unknown[]).map((x) => String(x)).filter(Boolean);
+        await this.context.workspaceState.update(EXCLUDED_DIRS_STORAGE_KEY, this.excludedDirs);
+      }
+      if (this.currentFocusId) {
+        await this.focusSymbol(this.currentFocusId, false);
+      } else {
+        this.postState();
+      }
+      return;
+    }
+    if (type === "ADD_EXCLUDED_DIR") {
+      const dir = String(msg.dir || "").trim().replace(/\\/g, "/");
+      if (dir && !this.excludedDirs.includes(dir)) {
+        this.excludedDirs = [...this.excludedDirs, dir];
+        await this.context.workspaceState.update(EXCLUDED_DIRS_STORAGE_KEY, this.excludedDirs);
+        if (this.currentFocusId) {
+          await this.focusSymbol(this.currentFocusId, false);
+        } else {
+          this.postState();
+        }
+        vscode.window.setStatusBarMessage(`FlowSight: 已屏蔽目录 ${dir}`, 2500);
+      }
+      return;
+    }
+    if (type === "EXPORT_PNG") {
+      const dataUrl = String(msg.dataUrl || "");
+      const defaultName = String(msg.fileName || "flowsight-graph.png");
+      const base64 = dataUrl.replace(/^data:image\/png;base64,/, "");
+      if (base64) {
         try {
-          const info = await this.daemon.request<TypeLayoutDto>("graph/inspectType", { name }, 2000);
-          if (seq === this.inspectReqSeq && info) {
-            this.activeEntityKind = "TYPE_DEF";
-            this.typeLayoutInfo = info;
-            this.globalVarInfo = null;
-            this.postState();
+          const uri = await vscode.window.showSaveDialog({
+            defaultUri: vscode.Uri.file(
+              path.join(
+                vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? "",
+                defaultName
+              )
+            ),
+            filters: { "PNG Image": ["png"] },
+          });
+          if (uri) {
+            fs.writeFileSync(uri.fsPath, Buffer.from(base64, "base64"));
+            vscode.window.showInformationMessage(`FlowSight: 已保存高清 PNG 架构图至 ${uri.fsPath}`);
           }
-        } catch {
-          // ignore
+        } catch (err) {
+          vscode.window.showErrorMessage(`保存 PNG 失败: ${String(err)}`);
         }
       }
       return;
@@ -813,14 +982,22 @@ export class RelationViewController
     if (type === "HISTORY_BACK") {
       if (this.historyIdx > 0) {
         this.historyIdx--;
-        await this.focusSymbol(this.history[this.historyIdx], false);
+        await this.navigateToHistoryEntry(this.history[this.historyIdx]);
       }
       return;
     }
     if (type === "HISTORY_FORWARD") {
       if (this.historyIdx + 1 < this.history.length) {
         this.historyIdx++;
-        await this.focusSymbol(this.history[this.historyIdx], false);
+        await this.navigateToHistoryEntry(this.history[this.historyIdx]);
+      }
+      return;
+    }
+    if (type === "NAVIGATE_HISTORY_INDEX") {
+      const idx = Number(msg.index);
+      if (Number.isInteger(idx) && idx >= 0 && idx < this.history.length) {
+        this.historyIdx = idx;
+        await this.navigateToHistoryEntry(this.history[this.historyIdx]);
       }
       return;
     }
@@ -847,6 +1024,21 @@ export class RelationViewController
       const layer = msg.layer as ArchLayer;
       if (nodeId && layer) {
         this.studioLayerOverrides[nodeId] = layer;
+        await this.context.workspaceState.update(STUDIO_LAYERS_STORAGE_KEY, this.studioLayerOverrides);
+        if (this.studioChain) {
+          await this.loadStudioChain(this.studioChain.rootSymbolId);
+        }
+      }
+      return;
+    }
+    if (type === "SET_BATCH_LAYER_OVERRIDE") {
+      const nodeIds = Array.isArray(msg.nodeIds) ? (msg.nodeIds as string[]) : [];
+      const layer = msg.layer as ArchLayer;
+      if (nodeIds.length > 0 && layer) {
+        for (const nid of nodeIds) {
+          this.studioLayerOverrides[nid] = layer;
+        }
+        await this.context.workspaceState.update(STUDIO_LAYERS_STORAGE_KEY, this.studioLayerOverrides);
         if (this.studioChain) {
           await this.loadStudioChain(this.studioChain.rootSymbolId);
         }
@@ -855,8 +1047,87 @@ export class RelationViewController
     }
     if (type === "RESET_LAYER_OVERRIDES") {
       this.studioLayerOverrides = {};
+      await this.context.workspaceState.update(STUDIO_LAYERS_STORAGE_KEY, this.studioLayerOverrides);
       if (this.studioChain) {
         await this.loadStudioChain(this.studioChain.rootSymbolId);
+      }
+      return;
+    }
+    if (type === "SAVE_STUDIO_POSITIONS") {
+      const rootId = String(msg.rootSymbolId || "");
+      const positions = msg.positions as Record<string, { x: number; y: number }> | undefined;
+      if (rootId && positions && typeof positions === "object") {
+        this.studioManualPositions[rootId] = positions;
+        await this.context.workspaceState.update(
+          STUDIO_POSITIONS_STORAGE_KEY,
+          this.studioManualPositions
+        );
+      }
+      return;
+    }
+    if (type === "RESET_STUDIO_POSITIONS") {
+      const rootId = String(msg.rootSymbolId || "");
+      if (rootId) {
+        delete this.studioManualPositions[rootId];
+        await this.context.workspaceState.update(
+          STUDIO_POSITIONS_STORAGE_KEY,
+          this.studioManualPositions
+        );
+        this.postState();
+      }
+      return;
+    }
+    if (type === "SET_STACK_BUDGET") {
+      const val = Number(msg.budgetBytes || 0);
+      this.studioBudgetOverride = val > 0 ? Math.round(val) : null;
+      await this.context.workspaceState.update(STUDIO_BUDGET_STORAGE_KEY, this.studioBudgetOverride);
+      if (this.studioChain) {
+        await this.loadStudioChain(this.studioChain.rootSymbolId);
+      } else {
+        this.postState();
+      }
+      return;
+    }
+    if (type === "PICK_SU_FILE") {
+      const uris = await vscode.window.showOpenDialog({
+        canSelectFiles: true,
+        canSelectMany: true,
+        openLabel: "加载 .su / .htm 栈报告",
+        filters: { "Stack Reports": ["su", "htm", "html", "txt"] },
+      });
+      if (uris && uris.length > 0) {
+        const chunks: string[] = [];
+        for (const u of uris) {
+          try {
+            chunks.push(fs.readFileSync(u.fsPath, "utf8"));
+          } catch {
+            // ignore
+          }
+        }
+        this.studioSuText = chunks.join("\n");
+        if (this.studioChain) {
+          await this.loadStudioChain(this.studioChain.rootSymbolId);
+        } else {
+          this.postState();
+        }
+      }
+      return;
+    }
+    if (type === "PREVIEW_PORTING_CHECKLIST") {
+      const rootId = this.studioChain?.rootSymbolId || this.currentFocusId;
+      if (!rootId) return;
+      try {
+        const bundle = await this.daemon.request<PortingBundleResponse>("porting/generateBundle", {
+          rootSymbolId: rootId,
+          layerOverrides: this.studioLayerOverrides,
+        });
+        const doc = await vscode.workspace.openTextDocument({
+          language: "markdown",
+          content: bundle.portingChecklistMd,
+        });
+        await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.One });
+      } catch (err) {
+        vscode.window.showErrorMessage(`预览移植清单失败: ${String(err)}`);
       }
       return;
     }
@@ -948,6 +1219,12 @@ export class RelationViewController
         locked: this.locked,
         canGoBack: this.historyIdx > 0,
         canGoForward: this.historyIdx + 1 < this.history.length,
+        historyEntries: this.history.slice(-12),
+        historyIndex:
+          this.history.length > 12
+            ? Math.max(0, this.historyIdx - (this.history.length - 12))
+            : this.historyIdx,
+        returnUiModeAfterInspect: this.returnUiModeAfterInspect,
         includeBindEdges: this.includeBindEdges,
         upstreamDepth: this.upstreamDepth,
         downstreamDepth: this.downstreamDepth,
@@ -959,6 +1236,9 @@ export class RelationViewController
         butterfly: this.currentSlice,
         studio: this.studioChain,
         studioSuText: this.studioSuText,
+        studioBudgetOverride: this.studioBudgetOverride,
+        studioManualPositions:
+          this.studioChain ? this.studioManualPositions[this.studioChain.rootSymbolId] ?? {} : {},
         readyInfo: this.readyInfo,
         progressInfo: this.progressInfo,
         errorMessage: this.errorMessage,
@@ -971,7 +1251,9 @@ export class RelationViewController
         expandedUpstreamIds: Array.from(this.expandedUpstreamIds),
         expandedDownstreamIds: Array.from(this.expandedDownstreamIds),
         noisePatterns,
-        hideNoiseByDefault,
+        hideNoiseByDefault: this.hideNoiseEnabled,
+        excludeExternal: this.excludeExternal,
+        excludedDirs: this.excludedDirs,
       },
     });
   }

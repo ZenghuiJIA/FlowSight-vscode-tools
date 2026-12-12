@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vscode from "vscode";
 import { IndexProgressPayload, IndexReadyPayload } from "./types";
+import { extractFramesFromChunks } from "./rpcFraming";
 
 interface PendingRequest {
   resolve: (value: unknown) => void;
@@ -12,11 +13,13 @@ interface PendingRequest {
 
 export class DaemonClient implements vscode.Disposable {
   private proc: ChildProcessWithoutNullStreams | null = null;
-  private buffer = Buffer.alloc(0);
+  private chunks: Buffer[] = [];
+  private bufferedLen = 0;
   private nextId = 1;
   private pending = new Map<number, PendingRequest>();
   private disposed = false;
   private restartCount = 0;
+  private consecutiveTimeouts = 0;
   private restartTimer: NodeJS.Timeout | null = null;
 
   public readonly output: vscode.OutputChannel;
@@ -45,7 +48,36 @@ export class DaemonClient implements vscode.Disposable {
 
   public resetRestartBudget(): void {
     this.restartCount = 0;
+    this.consecutiveTimeouts = 0;
     this.offlineReason = null;
+  }
+
+  public showOutput(): void {
+    this.output.show(true);
+  }
+
+  public forceRestart(): void {
+    this.resetRestartBudget();
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = null;
+    }
+    const oldProc = this.proc;
+    this.proc = null;
+    for (const [id, req] of this.pending.entries()) {
+      clearTimeout(req.timer);
+      req.reject(new Error("Daemon restarting"));
+      this.pending.delete(id);
+    }
+    if (oldProc && !oldProc.killed) {
+      try {
+        oldProc.kill();
+      } catch {
+        // ignore
+      }
+    }
+    this.ensureStarted();
+    this._onDidRestart.fire();
   }
 
   public log(line: string): void {
@@ -97,7 +129,9 @@ export class DaemonClient implements vscode.Disposable {
     });
     this.proc = child;
     this.offlineReason = null;
-    this.buffer = Buffer.alloc(0);
+    this.chunks = [];
+    this.bufferedLen = 0;
+    this.consecutiveTimeouts = 0;
 
     child.on("error", (err) => {
       this.log(`flowsightd spawn error: ${String(err)}`);
@@ -118,7 +152,8 @@ export class DaemonClient implements vscode.Disposable {
     });
 
     child.stdout.on("data", (chunk: Buffer) => {
-      this.buffer = Buffer.concat([this.buffer, chunk]);
+      this.chunks.push(chunk);
+      this.bufferedLen += chunk.length;
       this.drainMessages();
     });
 
@@ -163,31 +198,16 @@ export class DaemonClient implements vscode.Disposable {
   }
 
   private drainMessages(): void {
-    while (true) {
-      const sepIdx = this.buffer.indexOf("\r\n\r\n");
-      if (sepIdx < 0) {
-        return;
-      }
-      const headerStr = this.buffer.subarray(0, sepIdx).toString("utf8");
-      const match = /Content-Length:\s*(\d+)/i.exec(headerStr);
-      if (!match) {
-        this.buffer = this.buffer.subarray(sepIdx + 4);
-        continue;
-      }
-      const bodyLen = parseInt(match[1], 10);
-      const totalLen = sepIdx + 4 + bodyLen;
-      if (this.buffer.length < totalLen) {
-        return;
-      }
-      const bodyBytes = this.buffer.subarray(sepIdx + 4, totalLen);
-      this.buffer = this.buffer.subarray(totalLen);
-
-      try {
-        const msg = JSON.parse(bodyBytes.toString("utf8"));
-        this.handleMessage(msg);
-      } catch (err) {
-        this.log(`Malformed JSON frame from daemon: ${String(err)}`);
-      }
+    if (this.chunks.length === 0) return;
+    const { messages, remainder, errors } = extractFramesFromChunks(this.chunks, this.bufferedLen);
+    this.chunks = remainder.length > 0 ? [remainder] : [];
+    this.bufferedLen = remainder.length;
+    for (const err of errors) {
+      this.log(`Malformed JSON frame from daemon: ${err}`);
+    }
+    for (const msg of messages) {
+      this.consecutiveTimeouts = 0;
+      this.handleMessage(msg as Record<string, unknown>);
     }
   }
 
@@ -262,6 +282,16 @@ export class DaemonClient implements vscode.Disposable {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         this.notify("$/cancelRequest", { id });
+        this.consecutiveTimeouts += 1;
+        if (this.consecutiveTimeouts >= 3 && !this.disposed && this.proc) {
+          this.log(`Daemon appears hung (${this.consecutiveTimeouts} consecutive timeouts); forcing restart...`);
+          this.consecutiveTimeouts = 0;
+          try {
+            this.proc.kill();
+          } catch {
+            // ignore
+          }
+        }
         reject(new Error(`RPC timeout (${timeoutMs}ms): ${method}`));
       }, timeoutMs);
 
@@ -281,39 +311,61 @@ export class DaemonClient implements vscode.Disposable {
     });
   }
 
-  public dispose(): void {
+  public async shutdownGracefully(timeoutMs = 1500): Promise<void> {
     this.disposed = true;
     if (this.restartTimer) {
       clearTimeout(this.restartTimer);
       this.restartTimer = null;
     }
-    this._onProgress.dispose();
-    this._onReady.dispose();
-    this._onDidRestart.dispose();
-    this._onOffline.dispose();
     for (const req of this.pending.values()) {
       clearTimeout(req.timer);
       req.reject(new Error("Disposed"));
     }
     this.pending.clear();
-    if (this.proc) {
-      const procRef = this.proc;
-      this.proc = null;
-      try {
-        const shutdownPayload = JSON.stringify({ jsonrpc: "2.0", id: 0, method: "shutdown", params: {} });
-        const frame = `Content-Length: ${Buffer.byteLength(shutdownPayload, "utf8")}\r\n\r\n${shutdownPayload}`;
-        procRef.stdin.write(frame);
-      } catch {
-        // ignore
-      }
-      setTimeout(() => {
+    const procRef = this.proc;
+    this.proc = null;
+    if (procRef && !procRef.killed) {
+      await new Promise<void>((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(killTimer);
+          resolve();
+        };
+        procRef.once("exit", finish);
+        const killTimer = setTimeout(() => {
+          try {
+            if (!procRef.killed) procRef.kill();
+          } catch {
+            // ignore
+          }
+          finish();
+        }, timeoutMs);
         try {
-          if (!procRef.killed) procRef.kill();
+          const shutdownPayload = JSON.stringify({ jsonrpc: "2.0", id: 0, method: "shutdown", params: {} });
+          const frame = `Content-Length: ${Buffer.byteLength(shutdownPayload, "utf8")}\r\n\r\n${shutdownPayload}`;
+          procRef.stdin.write(frame);
         } catch {
-          // ignore
+          try {
+            if (!procRef.killed) procRef.kill();
+          } catch {
+            // ignore
+          }
+          finish();
         }
-      }, 300);
+      });
     }
+  }
+
+  public dispose(): void {
+    if (!this.disposed) {
+      void this.shutdownGracefully(300);
+    }
+    this._onProgress.dispose();
+    this._onReady.dispose();
+    this._onDidRestart.dispose();
+    this._onOffline.dispose();
     this.output.dispose();
   }
 }
