@@ -4,6 +4,7 @@ export type ProjectSourceKind =
   | "COMPILE_COMMANDS"
   | "LINUX_KBUILD"
   | "CMAKE_STATIC"
+  | "QMAKE_PRO"
   | "KEIL_UVPROJX"
   | "IAR_EWP"
   | "EIDE_YML"

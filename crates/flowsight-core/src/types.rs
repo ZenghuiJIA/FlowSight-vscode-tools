@@ -16,6 +16,7 @@ pub enum ProjectSourceKind {
     CompileCommands,
     LinuxKbuild,
     CmakeStatic,
+    QmakePro,
     KeilUvprojx,
     IarEwp,
     EideYml,
@@ -182,11 +183,23 @@ pub struct AstLocalDecl {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AstLambdaCall {
+    pub callee: String,
+    pub qualifier: Option<String>,
+    pub receiver_var: Option<String>,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AstCallArg {
     pub index: usize,
     pub raw_text: String,
     pub ident: Option<String>,
     pub address_of_ident: Option<String>,
+    #[serde(default)]
+    pub is_lambda: bool,
+    #[serde(default)]
+    pub lambda_calls: Vec<AstLambdaCall>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,6 +220,8 @@ pub struct AstDirectCall {
     pub is_explicit_qualified: bool,
     #[serde(default)]
     pub is_value_receiver: bool,
+    #[serde(default)]
+    pub is_emit: bool,
     pub conditions: Vec<String>,
 }
 
@@ -274,6 +289,8 @@ pub struct MethodDeclSummary {
     pub name: String,
     pub qualified_name: String,
     pub class_name: String,
+    #[serde(default)]
+    pub rel_file: String,
     pub param_type_sig: Vec<String>,
     pub min_arity: usize,
     pub max_arity: usize,
@@ -283,6 +300,10 @@ pub struct MethodDeclSummary {
     pub is_override: bool,
     pub is_final: bool,
     pub is_static: bool,
+    #[serde(default)]
+    pub is_signal: bool,
+    #[serde(default)]
+    pub is_slot: bool,
     pub line_start: usize,
     pub signature: String,
 }
@@ -341,6 +362,10 @@ pub struct FuncSummary {
     pub is_final: bool,
     #[serde(default)]
     pub is_const_method: bool,
+    #[serde(default)]
+    pub is_signal: bool,
+    #[serde(default)]
+    pub is_slot: bool,
     pub is_isr: bool,
     pub initcall_kind: Option<String>,
     pub doc_brief: Option<String>,

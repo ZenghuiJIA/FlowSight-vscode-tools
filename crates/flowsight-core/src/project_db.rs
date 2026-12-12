@@ -133,9 +133,10 @@ pub fn discover_project_model(root_path: &Path) -> WorkspaceProjectModel {
 
     let (msp_bytes, msp_source) = detect_linker_or_startup_stack(&root_canon);
 
-    // 1. Existing compile_commands.json (no full workspace WalkDir needed)
+    // 1. Existing compile_commands.json (supplement when partial CDB misses Qt/C++ subprojects)
     if let Some(cdb_path) = find_compile_commands_json(&root_canon) {
         if let Some(mut model) = parse_compile_commands_json(&root_canon, &cdb_path) {
+            supplement_partial_cdb_model(&root_canon, &mut model, &mut scanned);
             attach_msp_info(&mut model, msp_bytes, msp_source);
             return model;
         }
@@ -179,6 +180,15 @@ pub fn discover_project_model(root_path: &Path) -> WorkspaceProjectModel {
     if cmake_root.is_file() {
         let (all_sources, all_headers) = ensure_scanned(&mut scanned, &root_canon);
         if let Some(mut model) = parse_cmake_static(&root_canon, all_sources, all_headers) {
+            attach_msp_info(&mut model, msp_bytes, msp_source);
+            return model;
+        }
+    }
+
+    // 6b. Qt qmake (.pro / .pri / SUBDIRS)
+    let pro_files = find_qmake_pro_files(&root_canon, 3);
+    if !pro_files.is_empty() {
+        if let Some(mut model) = parse_qmake_project(&root_canon, &pro_files) {
             attach_msp_info(&mut model, msp_bytes, msp_source);
             return model;
         }
@@ -844,6 +854,622 @@ fn parse_compile_commands_json(
         active_target_index: 0,
         all_source_files: sources,
         all_header_files: Vec::new(),
+    })
+}
+
+/// Detect hybrid repositories where `compile_commands.json` only covers a small subset
+/// (or misses sibling Qt `.pro` subprojects). Preserves the original CDB target while
+/// appending discovered `.pro` targets and a combined workspace target when coverage is low.
+fn supplement_partial_cdb_model(
+    root: &Path,
+    model: &mut WorkspaceProjectModel,
+    scanned: &mut Option<(Vec<PathBuf>, Vec<PathBuf>)>,
+) {
+    let Some(cdb_target) = model.targets.first().cloned() else {
+        return;
+    };
+    let cdb_set: HashSet<PathBuf> = cdb_target.sources.iter().cloned().collect();
+    let pro_files = find_qmake_pro_files(root, 3);
+    let qmake_model = if !pro_files.is_empty() {
+        parse_qmake_project(root, &pro_files)
+    } else {
+        None
+    };
+
+    let has_uncovered_qmake = qmake_model.as_ref().map(|qm| {
+        qm.all_source_files
+            .iter()
+            .any(|s| !cdb_set.contains(s))
+    }).unwrap_or(false);
+
+    // Avoid full WalkDir on large single-CDB workspaces unless CDB is small or has uncovered qmake
+    let mut uncovered_sources: Vec<PathBuf> = Vec::new();
+    let mut extra_headers: Vec<PathBuf> = Vec::new();
+    let mut low_coverage = false;
+
+    if has_uncovered_qmake || cdb_target.sources.len() <= 200 {
+        let (all_sources, all_headers) = ensure_scanned(scanned, root);
+        for s in all_sources {
+            if !cdb_set.contains(s) {
+                uncovered_sources.push(s.clone());
+            }
+        }
+        extra_headers.extend(all_headers.iter().cloned());
+        if !all_sources.is_empty() && uncovered_sources.len() >= 2 {
+            let coverage = cdb_target.sources.len() as f64 / all_sources.len() as f64;
+            if coverage < 0.60 {
+                low_coverage = true;
+            }
+        }
+    }
+
+    if !has_uncovered_qmake && !low_coverage {
+        return;
+    }
+
+    let mut merged_sources = cdb_target.sources.clone();
+    let mut seen_src: HashSet<PathBuf> = merged_sources.iter().cloned().collect();
+    let mut merged_headers = cdb_target.headers.clone();
+    let mut seen_hdr: HashSet<PathBuf> = merged_headers.iter().cloned().collect();
+    let mut merged_incs = cdb_target.include_dirs.clone();
+    let mut seen_inc: HashSet<PathBuf> = merged_incs.iter().cloned().collect();
+    let mut merged_defs = cdb_target.defines.clone();
+    let mut seen_def: HashSet<String> = merged_defs.iter().map(|(k, _)| k.clone()).collect();
+
+    if let Some(qm) = qmake_model {
+        for qt_target in qm.targets {
+            for s in &qt_target.sources {
+                if seen_src.insert(s.clone()) {
+                    merged_sources.push(s.clone());
+                }
+            }
+            for h in &qt_target.headers {
+                if seen_hdr.insert(h.clone()) {
+                    merged_headers.push(h.clone());
+                }
+            }
+            for inc in &qt_target.include_dirs {
+                if seen_inc.insert(inc.clone()) {
+                    merged_incs.push(inc.clone());
+                }
+            }
+            for (k, v) in &qt_target.defines {
+                if seen_def.insert(k.clone()) {
+                    merged_defs.push((k.clone(), v.clone()));
+                }
+            }
+            model.targets.push(qt_target);
+        }
+    }
+
+    for s in &uncovered_sources {
+        if seen_src.insert(s.clone()) {
+            merged_sources.push(s.clone());
+        }
+    }
+    for h in &extra_headers {
+        if seen_hdr.insert(h.clone()) {
+            merged_headers.push(h.clone());
+        }
+    }
+
+    for inc in infer_include_dirs_from_sources(root, &merged_sources, &merged_headers) {
+        if seen_inc.insert(inc.clone()) {
+            merged_incs.push(inc);
+        }
+    }
+
+    let combined_idx = model.targets.len();
+    model.targets.push(BuildTarget {
+        name: "Workspace (CDB + Supplement)".to_string(),
+        project_file: cdb_target.project_file.clone(),
+        compiler_flavor: cdb_target.compiler_flavor,
+        arch_bits: cdb_target.arch_bits,
+        sources: merged_sources.clone(),
+        headers: merged_headers.clone(),
+        include_dirs: merged_incs,
+        defines: merged_defs,
+        excluded_files: Vec::new(),
+        per_file_flags: cdb_target.per_file_flags,
+        msp_stack_bytes: cdb_target.msp_stack_bytes,
+        msp_stack_source: cdb_target.msp_stack_source,
+    });
+    model.active_target_index = combined_idx;
+    model.all_source_files = merged_sources;
+    model.all_header_files = merged_headers;
+}
+
+// ============================================================================
+// 6b. Qt qmake (.pro / .pri / SUBDIRS) Static Parser
+// ============================================================================
+
+fn find_qmake_pro_files(root: &Path, max_depth: usize) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = WalkDir::new(root)
+        .max_depth(max_depth)
+        .into_iter()
+        .filter_entry(|e| {
+            e.depth() == 0
+                || !e.file_type().is_dir()
+                || !is_ignored_dir_name(&e.file_name().to_string_lossy())
+        })
+        .flatten()
+        .filter(|e| {
+            e.file_type().is_file()
+                && e.path()
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|ext| ext.eq_ignore_ascii_case("pro"))
+                    .unwrap_or(false)
+        })
+        .map(|e| fs::canonicalize(e.path()).unwrap_or_else(|_| e.path().to_path_buf()))
+        .collect();
+    found.sort_by_key(|p| (p.components().count(), p.clone()));
+    found.dedup();
+    found
+}
+
+#[derive(Default)]
+struct QmakeEvalAcc {
+    template: String,
+    sources: Vec<PathBuf>,
+    headers: Vec<PathBuf>,
+    include_dirs: Vec<PathBuf>,
+    defines: Vec<(String, Option<String>)>,
+    qt_modules: Vec<String>,
+    subdirs: Vec<PathBuf>,
+    vars: HashMap<String, Vec<String>>,
+    visited_files: HashSet<PathBuf>,
+}
+
+fn expand_qmake_vars(token: &str, pro_dir: &Path, vars: &HashMap<String, Vec<String>>) -> String {
+    let dir_str = normalize_slash(pro_dir);
+    let mut out = token
+        .trim_matches('"')
+        .trim_matches('\'')
+        .replace("$${PWD}", &dir_str)
+        .replace("$$PWD", &dir_str)
+        .replace("$${_PRO_FILE_PWD_}", &dir_str)
+        .replace("$$_PRO_FILE_PWD_", &dir_str)
+        .replace("$${PRO_FILE_PWD}", &dir_str)
+        .replace("$$PRO_FILE_PWD", &dir_str)
+        .replace("$${OUT_PWD}", &dir_str)
+        .replace("$$OUT_PWD", &dir_str);
+    for (k, vals) in vars {
+        if vals.is_empty() {
+            continue;
+        }
+        let joined = vals.join(" ");
+        let brace_pat = format!("$${{{}}}", k);
+        let plain_pat = format!("$${}", k);
+        if out.contains(&brace_pat) {
+            out = out.replace(&brace_pat, &joined);
+        }
+        if out.contains(&plain_pat) {
+            out = out.replace(&plain_pat, &joined);
+        }
+    }
+    out
+}
+
+fn join_qmake_continuations(text: &str) -> Vec<String> {
+    let mut logical = Vec::new();
+    let mut cur = String::new();
+    for raw_line in text.lines() {
+        let without_comment = strip_qmake_comment(raw_line);
+        let trimmed = without_comment.trim();
+        if trimmed.is_empty() {
+            if !cur.is_empty() {
+                logical.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        if let Some(prefix) = trimmed.strip_suffix('\\') {
+            if !cur.is_empty() {
+                cur.push(' ');
+            }
+            cur.push_str(prefix.trim());
+        } else {
+            if !cur.is_empty() {
+                cur.push(' ');
+            }
+            cur.push_str(trimmed);
+            logical.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        logical.push(cur);
+    }
+    logical
+}
+
+fn strip_qmake_comment(line: &str) -> &str {
+    let mut in_sq = false;
+    let mut in_dq = false;
+    for (idx, ch) in line.char_indices() {
+        match ch {
+            '\'' if !in_dq => in_sq = !in_sq,
+            '"' if !in_sq => in_dq = !in_dq,
+            '#' if !in_sq && !in_dq => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn parse_qmake_file_into(file_path: &Path, acc: &mut QmakeEvalAcc) {
+    let canon = fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
+    if !acc.visited_files.insert(canon.clone()) {
+        return;
+    }
+    let Some(text) = read_text_auto(&canon) else {
+        return;
+    };
+    let pro_dir = canon.parent().unwrap_or(Path::new("."));
+    let mut subdir_overrides: HashMap<String, String> = HashMap::new();
+    let mut raw_subdirs: Vec<String> = Vec::new();
+
+    for line in join_qmake_continuations(&text) {
+        // Strip leading conditional scope prefixes like `win32:` / `unix: !macx:` or trailing `{` / `}`
+        let mut stmt = line.trim().trim_matches('{').trim_matches('}').trim();
+        if stmt.is_empty() {
+            continue;
+        }
+        // Handle `include(foo.pri)` anywhere on statement
+        if let Some(inc_pos) = stmt.find("include(") {
+            let after = &stmt[inc_pos + "include(".len()..];
+            if let Some(close) = after.find(')') {
+                let raw_inc = after[..close].trim();
+                let expanded = expand_qmake_vars(raw_inc, pro_dir, &acc.vars);
+                if let Some(inc_path) = resolve_existing_path(pro_dir, &expanded) {
+                    parse_qmake_file_into(&inc_path, acc);
+                }
+            }
+            continue;
+        }
+        // Peel scope prefix `cond: VAR += val` (avoid splitting Windows drive letters `C:\...`)
+        loop {
+            let Some(colon_idx) = stmt.find(':') else {
+                break;
+            };
+            let lhs = stmt[..colon_idx].trim();
+            let rhs = stmt[colon_idx + 1..].trim();
+            if lhs.len() <= 1 || lhs.contains('=') || lhs.contains('/') || lhs.contains('\\') {
+                break;
+            }
+            if rhs.contains('=') || rhs.starts_with("include(") {
+                stmt = rhs;
+            } else {
+                break;
+            }
+        }
+        if let Some(inc_pos) = stmt.find("include(") {
+            let after = &stmt[inc_pos + "include(".len()..];
+            if let Some(close) = after.find(')') {
+                let raw_inc = after[..close].trim();
+                let expanded = expand_qmake_vars(raw_inc, pro_dir, &acc.vars);
+                if let Some(inc_path) = resolve_existing_path(pro_dir, &expanded) {
+                    parse_qmake_file_into(&inc_path, acc);
+                }
+            }
+            continue;
+        }
+
+        // Parse assignment: VAR (+= | -= | *= | =) VALUES
+        let (var_raw, op, val_raw) = if let Some(idx) = stmt.find("+=") {
+            (&stmt[..idx], "+=", &stmt[idx + 2..])
+        } else if let Some(idx) = stmt.find("-=") {
+            (&stmt[..idx], "-=", &stmt[idx + 2..])
+        } else if let Some(idx) = stmt.find("*=") {
+            (&stmt[..idx], "*=", &stmt[idx + 2..])
+        } else if let Some(idx) = stmt.find('=') {
+            (&stmt[..idx], "=", &stmt[idx + 1..])
+        } else {
+            continue;
+        };
+
+        let var_name = var_raw.trim();
+        let vals: Vec<String> = shell_split(val_raw.trim())
+            .into_iter()
+            .map(|t| expand_qmake_vars(&t, pro_dir, &acc.vars))
+            .filter(|t| !t.is_empty())
+            .collect();
+
+        // Track `subname.file = ...` / `subname.subdir = ...`
+        if let Some((sub_key, attr)) = var_name.rsplit_once('.') {
+            if matches!(attr, "file" | "subdir") {
+                if let Some(v) = vals.first() {
+                    subdir_overrides.insert(sub_key.trim().to_string(), v.clone());
+                }
+                continue;
+            }
+        }
+
+        match var_name {
+            "TEMPLATE" => {
+                if let Some(t) = vals.first() {
+                    acc.template = t.to_ascii_lowercase();
+                }
+            }
+            "SOURCES" => {
+                for v in &vals {
+                    if let Some(p) = resolve_existing_path(pro_dir, v) {
+                        if op == "-=" {
+                            acc.sources.retain(|x| x != &p);
+                        } else if !acc.sources.contains(&p) {
+                            acc.sources.push(p);
+                        }
+                    }
+                }
+            }
+            "HEADERS" => {
+                for v in &vals {
+                    if let Some(p) = resolve_existing_path(pro_dir, v) {
+                        if op == "-=" {
+                            acc.headers.retain(|x| x != &p);
+                        } else if !acc.headers.contains(&p) {
+                            acc.headers.push(p);
+                        }
+                    }
+                }
+            }
+            "INCLUDEPATH" | "DEPENDPATH" => {
+                for v in &vals {
+                    if let Some(p) = resolve_existing_path(pro_dir, v) {
+                        if p.is_dir() {
+                            if op == "-=" {
+                                acc.include_dirs.retain(|x| x != &p);
+                            } else if !acc.include_dirs.contains(&p) {
+                                acc.include_dirs.push(p);
+                            }
+                        }
+                    }
+                }
+            }
+            "DEFINES" => {
+                for v in &vals {
+                    if let Some((k, dv)) = parse_define_token(v) {
+                        if op == "-=" {
+                            acc.defines.retain(|(ek, _)| ek != &k);
+                        } else if !acc.defines.iter().any(|(ek, _)| ek == &k) {
+                            acc.defines.push((k, dv));
+                        }
+                    }
+                }
+            }
+            "QT" => {
+                for v in &vals {
+                    let mod_name = v.to_ascii_lowercase();
+                    if op == "-=" {
+                        acc.qt_modules.retain(|m| m != &mod_name);
+                    } else if !acc.qt_modules.contains(&mod_name) {
+                        acc.qt_modules.push(mod_name);
+                    }
+                }
+            }
+            "SUBDIRS" => {
+                for v in &vals {
+                    if op == "-=" {
+                        raw_subdirs.retain(|x| x != v);
+                    } else if !raw_subdirs.contains(v) {
+                        raw_subdirs.push(v.clone());
+                    }
+                }
+            }
+            _ => {
+                if op == "=" {
+                    acc.vars.insert(var_name.to_string(), vals);
+                } else if op == "+=" || op == "*=" {
+                    acc.vars.entry(var_name.to_string()).or_default().extend(vals);
+                }
+            }
+        }
+    }
+
+    for sub in raw_subdirs {
+        let target_ref = subdir_overrides.get(&sub).cloned().unwrap_or(sub);
+        if let Some(resolved) = resolve_existing_path(pro_dir, &target_ref) {
+            if resolved.is_file() {
+                if !acc.subdirs.contains(&resolved) {
+                    acc.subdirs.push(resolved);
+                }
+            } else if resolved.is_dir() {
+                let expected_name = resolved
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|n| format!("{}.pro", n));
+                let candidate = expected_name
+                    .as_deref()
+                    .map(|n| resolved.join(n))
+                    .filter(|p| p.is_file())
+                    .or_else(|| {
+                        fs::read_dir(&resolved).ok().and_then(|rd| {
+                            rd.flatten()
+                                .map(|e| e.path())
+                                .find(|p| {
+                                    p.extension()
+                                        .and_then(|s| s.to_str())
+                                        .map(|e| e.eq_ignore_ascii_case("pro"))
+                                        .unwrap_or(false)
+                                })
+                        })
+                    });
+                if let Some(sub_pro) = candidate {
+                    let sub_canon = fs::canonicalize(&sub_pro).unwrap_or(sub_pro);
+                    if !acc.subdirs.contains(&sub_canon) {
+                        acc.subdirs.push(sub_canon);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn build_qmake_target_from_pro(root: &Path, pro_path: &Path) -> Option<(BuildTarget, Vec<PathBuf>)> {
+    let mut acc = QmakeEvalAcc::default();
+    parse_qmake_file_into(pro_path, &mut acc);
+
+    if acc.template == "subdirs" && !acc.subdirs.is_empty() && acc.sources.is_empty() {
+        let sub_list = acc.subdirs.clone();
+        return Some((
+            BuildTarget {
+                name: String::new(),
+                project_file: Some(pro_path.to_path_buf()),
+                compiler_flavor: CompilerFlavor::Gcc,
+                arch_bits: 64,
+                sources: Vec::new(),
+                headers: Vec::new(),
+                include_dirs: Vec::new(),
+                defines: Vec::new(),
+                excluded_files: Vec::new(),
+                per_file_flags: HashMap::new(),
+                msp_stack_bytes: None,
+                msp_stack_source: None,
+            },
+            sub_list,
+        ));
+    }
+
+    if acc.sources.is_empty() && acc.headers.is_empty() {
+        return None;
+    }
+
+    // Add pro_dir and header parent dirs into include_dirs
+    if let Some(pro_dir) = pro_path.parent() {
+        let pd = fs::canonicalize(pro_dir).unwrap_or_else(|_| pro_dir.to_path_buf());
+        if !acc.include_dirs.contains(&pd) {
+            acc.include_dirs.push(pd);
+        }
+    }
+    for h in &acc.headers {
+        if let Some(hp) = h.parent() {
+            let hc = fs::canonicalize(hp).unwrap_or_else(|_| hp.to_path_buf());
+            if !acc.include_dirs.contains(&hc) {
+                acc.include_dirs.push(hc);
+            }
+        }
+    }
+    for inc in infer_include_dirs_from_sources(root, &acc.sources, &acc.headers) {
+        if !acc.include_dirs.contains(&inc) {
+            acc.include_dirs.push(inc);
+        }
+    }
+
+    // Standard Qt module defines
+    for qt_mod in &acc.qt_modules {
+        let def_name = format!("QT_{}_LIB", qt_mod.to_ascii_uppercase());
+        if !acc.defines.iter().any(|(k, _)| k == &def_name) {
+            acc.defines.push((def_name, Some("1".to_string())));
+        }
+    }
+
+    let name = pro_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| format!("qmake ({})", s))
+        .unwrap_or_else(|| "qmake".to_string());
+
+    Some((
+        BuildTarget {
+            name,
+            project_file: Some(pro_path.to_path_buf()),
+            compiler_flavor: CompilerFlavor::Gcc,
+            arch_bits: 64,
+            sources: acc.sources,
+            headers: acc.headers,
+            include_dirs: acc.include_dirs,
+            defines: acc.defines,
+            excluded_files: Vec::new(),
+            per_file_flags: HashMap::new(),
+            msp_stack_bytes: None,
+            msp_stack_source: None,
+        },
+        acc.subdirs,
+    ))
+}
+
+fn parse_qmake_project(root: &Path, pro_files: &[PathBuf]) -> Option<WorkspaceProjectModel> {
+    let mut queue: std::collections::VecDeque<PathBuf> = pro_files.iter().cloned().collect();
+    let mut visited: HashSet<PathBuf> = HashSet::new();
+    let mut targets: Vec<BuildTarget> = Vec::new();
+    let mut all_sources: Vec<PathBuf> = Vec::new();
+    let mut seen_src: HashSet<PathBuf> = HashSet::new();
+    let mut all_headers: Vec<PathBuf> = Vec::new();
+    let mut seen_hdr: HashSet<PathBuf> = HashSet::new();
+
+    while let Some(pro) = queue.pop_front() {
+        let canon = fs::canonicalize(&pro).unwrap_or(pro);
+        if !visited.insert(canon.clone()) {
+            continue;
+        }
+        if let Some((target, sub_pros)) = build_qmake_target_from_pro(root, &canon) {
+            for sp in sub_pros {
+                if !visited.contains(&sp) {
+                    queue.push_back(sp);
+                }
+            }
+            if !target.sources.is_empty() || !target.headers.is_empty() {
+                for s in &target.sources {
+                    if seen_src.insert(s.clone()) {
+                        all_sources.push(s.clone());
+                    }
+                }
+                for h in &target.headers {
+                    if seen_hdr.insert(h.clone()) {
+                        all_headers.push(h.clone());
+                    }
+                }
+                targets.push(target);
+            }
+        }
+    }
+
+    if targets.is_empty() {
+        return None;
+    }
+
+    let mut active_target_index = 0;
+    if targets.len() > 1 {
+        let mut merged_incs = Vec::new();
+        let mut seen_inc = HashSet::new();
+        let mut merged_defs = Vec::new();
+        let mut seen_def = HashSet::new();
+        for t in &targets {
+            for inc in &t.include_dirs {
+                if seen_inc.insert(inc.clone()) {
+                    merged_incs.push(inc.clone());
+                }
+            }
+            for (k, v) in &t.defines {
+                if seen_def.insert(k.clone()) {
+                    merged_defs.push((k.clone(), v.clone()));
+                }
+            }
+        }
+        active_target_index = targets.len();
+        targets.push(BuildTarget {
+            name: "qmake (All Subprojects)".to_string(),
+            project_file: pro_files.first().cloned(),
+            compiler_flavor: CompilerFlavor::Gcc,
+            arch_bits: 64,
+            sources: all_sources.clone(),
+            headers: all_headers.clone(),
+            include_dirs: merged_incs,
+            defines: merged_defs,
+            excluded_files: Vec::new(),
+            per_file_flags: HashMap::new(),
+            msp_stack_bytes: None,
+            msp_stack_source: None,
+        });
+    }
+
+    Some(WorkspaceProjectModel {
+        root_dir: root.to_path_buf(),
+        domain_profile: DomainProfile::GeneralCcpp,
+        source_kind: ProjectSourceKind::QmakePro,
+        targets,
+        active_target_index,
+        all_source_files: all_sources,
+        all_header_files: all_headers,
     })
 }
 
@@ -2108,5 +2734,99 @@ mod tests {
         assert_eq!(model.source_kind, ProjectSourceKind::IncludeInferred);
         let t = model.active_target().unwrap();
         assert_eq!(t.sources.len(), 1);
+    }
+
+    #[test]
+    fn test_qmake_pro_pri_and_subdirs_discovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("app/inc")).unwrap();
+        fs::create_dir_all(root.join("core")).unwrap();
+
+        fs::write(
+            root.join("workspace.pro"),
+            "TEMPLATE = subdirs\nSUBDIRS += \\\n    core \\\n    app\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("core/core.pro"),
+            "QT += core\nDEFINES += CORE_ENABLED=1\nHEADERS += base.h\nSOURCES += base.cpp\n",
+        )
+        .unwrap();
+        fs::write(root.join("core/base.h"), "class Base {};\n").unwrap();
+        fs::write(root.join("core/base.cpp"), "#include \"base.h\"\n").unwrap();
+
+        fs::write(
+            root.join("app/common.pri"),
+            "INCLUDEPATH += $$PWD/inc\nDEFINES += APP_PRI_FLAG\nSOURCES += helper.cpp\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("app/app.pro"),
+            "QT += core widgets\ninclude($$PWD/common.pri)\nHEADERS += main_window.h\nSOURCES += main_window.cpp\n",
+        )
+        .unwrap();
+        fs::write(root.join("app/inc/cfg.h"), "#define CFG 1\n").unwrap();
+        fs::write(root.join("app/main_window.h"), "class MainWindow {};\n").unwrap();
+        fs::write(root.join("app/main_window.cpp"), "#include \"main_window.h\"\n").unwrap();
+        fs::write(root.join("app/helper.cpp"), "void helper() {}\n").unwrap();
+
+        let model = discover_project_model(root);
+        assert_eq!(model.source_kind, ProjectSourceKind::QmakePro);
+        let t = model.active_target().unwrap();
+        let src_names: Vec<String> = t
+            .sources
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert!(src_names.contains(&"base.cpp".to_string()));
+        assert!(src_names.contains(&"main_window.cpp".to_string()));
+        assert!(src_names.contains(&"helper.cpp".to_string()));
+        assert!(t.defines.iter().any(|(k, _)| k == "QT_WIDGETS_LIB"));
+        assert!(t.defines.iter().any(|(k, _)| k == "APP_PRI_FLAG"));
+        assert!(t.defines.iter().any(|(k, _)| k == "CORE_ENABLED"));
+        let app_inc = fs::canonicalize(root.join("app/inc")).unwrap();
+        assert!(t.include_dirs.contains(&app_inc));
+    }
+
+    #[test]
+    fn test_partial_compile_commands_supplements_qt_subproject() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("firmware")).unwrap();
+        fs::create_dir_all(root.join("qt_tool")).unwrap();
+
+        let fw_c = root.join("firmware/fw.c");
+        fs::write(&fw_c, "int fw_main(void) { return 0; }\n").unwrap();
+        let cdb = serde_json::json!([{
+            "directory": root.to_string_lossy(),
+            "file": fw_c.to_string_lossy(),
+            "arguments": ["gcc", "-DFW_ONLY", "-c", "firmware/fw.c"]
+        }]);
+        fs::write(root.join("compile_commands.json"), cdb.to_string()).unwrap();
+
+        fs::write(
+            root.join("qt_tool/qt_tool.pro"),
+            "QT += widgets\nHEADERS += ui.h\nSOURCES += ui.cpp worker.cpp\n",
+        )
+        .unwrap();
+        fs::write(root.join("qt_tool/ui.h"), "class Ui {};\n").unwrap();
+        fs::write(root.join("qt_tool/ui.cpp"), "#include \"ui.h\"\nvoid ui_run() {}\n").unwrap();
+        fs::write(root.join("qt_tool/worker.cpp"), "void worker_run() {}\n").unwrap();
+
+        let model = discover_project_model(root);
+        assert!(
+            model.targets.len() >= 3,
+            "Hybrid repo should preserve CDB target, add qmake target, and create merged target"
+        );
+        let active = model.active_target().unwrap();
+        let names: Vec<String> = active
+            .sources
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert!(names.contains(&"fw.c".to_string()));
+        assert!(names.contains(&"ui.cpp".to_string()));
+        assert!(names.contains(&"worker.cpp".to_string()));
     }
 }

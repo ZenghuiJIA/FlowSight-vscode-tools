@@ -40,7 +40,7 @@ pub struct SymbolGraph {
     weak_ids: HashSet<String>,
     active_sources: HashSet<String>,
     header_decls: HashMap<String, HashSet<String>>,
-    all_bases: HashMap<String, HashSet<String>>,
+    all_bases: HashMap<String, Vec<String>>,
     file_using_ns: HashMap<String, Vec<String>>,
     global_writers: HashMap<String, Vec<String>>,
     global_readers: HashMap<String, Vec<String>>,
@@ -100,8 +100,8 @@ impl SymbolGraph {
             }
         }
 
-        // Build transitive base-class map (CHA) and member declaration index
-        let mut all_bases: HashMap<String, HashSet<String>> = HashMap::new();
+        // Build transitive base-class map (CHA, BFS-ordered by inheritance distance) and member declaration index
+        let mut all_bases: HashMap<String, Vec<String>> = HashMap::new();
         let mut method_decls_idx: HashMap<(String, String), Vec<crate::types::MethodDeclSummary>> =
             HashMap::new();
         for (cls_name, td) in &type_map {
@@ -112,11 +112,13 @@ impl SymbolGraph {
                     .or_default()
                     .push(m.clone());
             }
-            let mut bases = HashSet::new();
+            let mut bases_seen = HashSet::new();
+            let mut bases_ordered = Vec::new();
             let mut q: VecDeque<String> = td.base_classes.iter().cloned().collect();
             while let Some(b) = q.pop_front() {
                 let short_b = b.rsplit("::").next().unwrap_or(&b).to_string();
-                if bases.insert(short_b.clone()) {
+                if short_b != short_cls && bases_seen.insert(short_b.clone()) {
+                    bases_ordered.push(short_b.clone());
                     if let Some(btd) = type_map.get(&short_b).or_else(|| type_map.get(&b)) {
                         for bb in &btd.base_classes {
                             q.push_back(bb.clone());
@@ -124,8 +126,26 @@ impl SymbolGraph {
                     }
                 }
             }
-            if !bases.is_empty() {
-                all_bases.insert(short_cls, bases);
+            if !bases_ordered.is_empty() {
+                all_bases.insert(short_cls, bases_ordered);
+            }
+        }
+
+        // Pre-collect defined virtual methods by (short_cls, fn_name) for implicit override propagation
+        let mut virtual_method_keys: HashSet<(String, String)> = HashSet::new();
+        for ((cls_k, m_k), decls) in &method_decls_idx {
+            if decls.iter().any(|m| m.is_virtual || m.is_pure_virtual) {
+                virtual_method_keys.insert((cls_k.clone(), m_k.clone()));
+            }
+        }
+        for sum in summaries.values() {
+            for f in &sum.functions {
+                if f.is_virtual {
+                    if let Some(ref cls) = f.class_name {
+                        let short_cls = cls.rsplit("::").next().unwrap_or(cls).to_string();
+                        virtual_method_keys.insert((short_cls, f.name.clone()));
+                    }
+                }
             }
         }
 
@@ -136,7 +156,7 @@ impl SymbolGraph {
             }
         }
 
-        // 3. Index all functions with unique SymbolId (backfilling virtual/override/final from header decls)
+        // 3. Index all functions with unique SymbolId (backfilling virtual/override/final/signal/slot from header decls & base classes)
         let mut func_meta: HashMap<String, FuncSummary> = HashMap::new();
         let mut file_to_symbols: HashMap<String, Vec<String>> = HashMap::new();
         let mut name_to_ids: HashMap<String, Vec<String>> = HashMap::new();
@@ -148,15 +168,28 @@ impl SymbolGraph {
                 let mut f = f_orig.clone();
                 if let Some(ref cls) = f.class_name {
                     let short_cls = cls.rsplit("::").next().unwrap_or(cls).to_string();
-                    if let Some(decls) = method_decls_idx.get(&(short_cls, f.name.clone())) {
+                    if let Some(decls) = method_decls_idx.get(&(short_cls.clone(), f.name.clone())) {
                         if let Some(matched) = decls
                             .iter()
                             .find(|m| m.param_type_sig == f.param_type_sig && m.is_const == f.is_const_method)
                             .or_else(|| decls.iter().find(|m| m.max_arity == f.params.len()))
+                            .or_else(|| decls.first())
                         {
                             f.is_virtual |= matched.is_virtual;
                             f.is_override |= matched.is_override;
                             f.is_final |= matched.is_final;
+                            f.is_signal |= matched.is_signal;
+                            f.is_slot |= matched.is_slot;
+                        }
+                    }
+                    // C++ rule: overriding any base virtual method implicitly makes this method virtual & override
+                    if let Some(bases) = all_bases.get(&short_cls) {
+                        if bases
+                            .iter()
+                            .any(|b| virtual_method_keys.contains(&(b.clone(), f.name.clone())))
+                        {
+                            f.is_virtual = true;
+                            f.is_override = true;
                         }
                     }
                 }
@@ -221,34 +254,91 @@ impl SymbolGraph {
 
         let transitive_cache: std::cell::RefCell<HashMap<String, HashSet<String>>> =
             std::cell::RefCell::new(HashMap::new());
-        let resolve_cache: std::cell::RefCell<HashMap<(String, String, Option<String>), Option<String>>> =
-            std::cell::RefCell::new(HashMap::new());
+        let resolve_cache: std::cell::RefCell<
+            HashMap<(String, String, Option<String>, Option<String>), Option<String>>,
+        > = std::cell::RefCell::new(HashMap::new());
 
         let resolve_callee_ctx = |caller_file: &str,
                                   callee_name: &str,
                                   qualifier: Option<&str>,
+                                  caller_class: Option<&str>,
                                   call_arity: Option<usize>,
                                   arg_types: &[Option<String>]|
          -> Option<String> {
-            // Level 1: TU-local static or same-file function
+            // Level 1: TU-local static or same-file function (strictly isolated by class scope)
             if qualifier.is_none() {
-                if let Some(local_sids) = tu_name_lookup.get(&(caller_file.to_string(), callee_name.to_string())) {
-                    if local_sids.len() == 1 {
-                        return Some(local_sids[0].clone());
-                    }
-                    if let Some(arity) = call_arity {
-                        let mut scored_local: Vec<(&String, i32)> = local_sids
+                if let Some(local_sids) =
+                    tu_name_lookup.get(&(caller_file.to_string(), callee_name.to_string()))
+                {
+                    let scoped_local: Vec<&String> = if let Some(c_cls) = caller_class {
+                        let c_short = c_cls.rsplit("::").next().unwrap_or(c_cls);
+                        let c_bases = all_bases.get(c_short);
+                        let same_or_base: Vec<&String> = local_sids
                             .iter()
+                            .filter(|sid| {
+                                func_meta_ref
+                                    .get(*sid)
+                                    .and_then(|fm| fm.class_name.as_deref())
+                                    .map(|mcls| {
+                                        let ms = mcls.rsplit("::").next().unwrap_or(mcls);
+                                        ms == c_short
+                                            || c_bases
+                                                .map(|bs| bs.iter().any(|b| b == ms))
+                                                .unwrap_or(false)
+                                    })
+                                    .unwrap_or(false)
+                            })
+                            .collect();
+                        if !same_or_base.is_empty() {
+                            same_or_base
+                        } else {
+                            // Do not cross-bind to an unrelated class in the same file;
+                            // only keep free/non-member functions if no class method matches globally later.
+                            Vec::new()
+                        }
+                    } else {
+                        // Free-function caller: prefer free functions in the same TU
+                        local_sids
+                            .iter()
+                            .filter(|sid| {
+                                func_meta_ref
+                                    .get(*sid)
+                                    .map(|fm| fm.class_name.is_none())
+                                    .unwrap_or(false)
+                            })
+                            .collect()
+                    };
+
+                    if scoped_local.len() == 1 {
+                        return Some(scoped_local[0].clone());
+                    }
+                    if scoped_local.len() > 1 {
+                        let c_short = caller_class.map(|c| c.rsplit("::").next().unwrap_or(c));
+                        let c_bases = c_short.and_then(|cs| all_bases.get(cs));
+                        let mut scored_local: Vec<(&String, i32)> = scoped_local
+                            .into_iter()
                             .filter_map(|sid| {
                                 let fm = func_meta_ref.get(sid)?;
                                 let mut s = 0i32;
-                                if arity >= fm.min_arity && arity <= fm.params.len() {
-                                    s += 100;
+                                if let (Some(cs), Some(ref mcls)) = (c_short, &fm.class_name) {
+                                    let ms = mcls.rsplit("::").next().unwrap_or(mcls.as_str());
+                                    if ms == cs {
+                                        s += 120;
+                                    } else if let Some(dist) =
+                                        c_bases.and_then(|bs| bs.iter().position(|b| b == ms))
+                                    {
+                                        s += 80 - (dist.min(5) as i32) * 10;
+                                    }
                                 }
-                                for (idx, at_opt) in arg_types.iter().enumerate() {
-                                    if let (Some(at), Some(pt)) = (at_opt, fm.param_type_sig.get(idx)) {
-                                        if param_type_matches(at, pt) {
-                                            s += 25;
+                                if let Some(arity) = call_arity {
+                                    if arity >= fm.min_arity && arity <= fm.params.len() {
+                                        s += 100;
+                                    }
+                                    for (idx, at_opt) in arg_types.iter().enumerate() {
+                                        if let (Some(at), Some(pt)) = (at_opt, fm.param_type_sig.get(idx)) {
+                                            if param_type_matches(at, pt) {
+                                                s += 25;
+                                            }
                                         }
                                     }
                                 }
@@ -267,6 +357,7 @@ impl SymbolGraph {
                 caller_file.to_string(),
                 callee_name.to_string(),
                 qualifier.map(|s| s.to_string()),
+                caller_class.map(|s| s.to_string()),
             );
             if call_arity.is_none() {
                 if let Some(cached) = resolve_cache.borrow().get(&cache_key) {
@@ -278,8 +369,10 @@ impl SymbolGraph {
                 let candidates = name_to_ids.get(callee_name)?;
                 let q_short = qualifier.map(|q| q.rsplit("::").next().unwrap_or(q));
                 let q_bases = q_short.and_then(|qs| all_bases.get(qs));
+                let c_short = caller_class.map(|c| c.rsplit("::").next().unwrap_or(c));
+                let c_bases = c_short.and_then(|cs| all_bases.get(cs));
 
-                let visible: Vec<&String> = candidates
+                let mut visible: Vec<&String> = candidates
                     .iter()
                     .filter(|id| {
                         let Some(fm) = func_meta_ref.get(*id) else {
@@ -293,7 +386,9 @@ impl SymbolGraph {
                             if let Some(ref cls) = fm.class_name {
                                 let cls_short = cls.rsplit("::").next().unwrap_or(cls.as_str());
                                 let exact = cls == q || cls_short == qs || fm.qualified_name.starts_with(q);
-                                let in_base = q_bases.map(|bs| bs.contains(cls_short)).unwrap_or(false);
+                                let in_base = q_bases
+                                    .map(|bs| bs.iter().any(|b| b == cls_short))
+                                    .unwrap_or(false);
                                 if !exact && !in_base {
                                     return false;
                                 }
@@ -304,6 +399,56 @@ impl SymbolGraph {
                         true
                     })
                     .collect();
+
+                // When unqualified bare call happens inside a C++ member function:
+                // 1) Prefer methods of `caller_class` or its ancestor chain (`all_bases`).
+                // 2) Otherwise only allow free/non-member functions (never cross-bind to unrelated classes!).
+                if qualifier.is_none() {
+                    if let Some(cs) = c_short {
+                        let class_scoped: Vec<&String> = visible
+                            .iter()
+                            .copied()
+                            .filter(|id| {
+                                func_meta_ref
+                                    .get(*id)
+                                    .and_then(|fm| fm.class_name.as_deref())
+                                    .map(|mcls| {
+                                        let ms = mcls.rsplit("::").next().unwrap_or(mcls);
+                                        ms == cs
+                                            || c_bases
+                                                .map(|bs| bs.iter().any(|b| b == ms))
+                                                .unwrap_or(false)
+                                    })
+                                    .unwrap_or(false)
+                            })
+                            .collect();
+                        if !class_scoped.is_empty() {
+                            visible = class_scoped;
+                        } else {
+                            visible.retain(|id| {
+                                func_meta_ref
+                                    .get(*id)
+                                    .map(|fm| fm.class_name.is_none())
+                                    .unwrap_or(false)
+                            });
+                        }
+                    } else {
+                        // Unqualified call from a free function: prefer free functions over random class methods
+                        let free_only: Vec<&String> = visible
+                            .iter()
+                            .copied()
+                            .filter(|id| {
+                                func_meta_ref
+                                    .get(*id)
+                                    .map(|fm| fm.class_name.is_none())
+                                    .unwrap_or(false)
+                            })
+                            .collect();
+                        if !free_only.is_empty() {
+                            visible = free_only;
+                        }
+                    }
+                }
 
                 if visible.is_empty() {
                     return None;
@@ -318,6 +463,9 @@ impl SymbolGraph {
                     .entry(caller_file.to_string())
                     .or_insert_with(|| collect_transitive_headers(caller_file, &file_includes_resolved));
                 let caller_using = file_using_ns.get(caller_file);
+
+                let eff_cls_short = q_short.or(c_short);
+                let eff_cls_bases = if q_short.is_some() { q_bases } else { c_bases };
 
                 let mut scored: Vec<(&String, i32)> = visible
                     .into_iter()
@@ -338,14 +486,17 @@ impl SymbolGraph {
                             }
                         }
 
-                        if let Some(q) = qualifier {
-                            let qs = q_short.unwrap_or(q);
+                        if let Some(target_cs) = eff_cls_short {
                             if let Some(ref cls) = fm.class_name {
                                 let cls_short = cls.rsplit("::").next().unwrap_or(cls.as_str());
-                                if cls == q || cls_short == qs {
-                                    score += 80;
-                                } else {
-                                    score += 45;
+                                if cls_short == target_cs
+                                    || qualifier.map(|q| cls == q).unwrap_or(false)
+                                {
+                                    score += 120;
+                                } else if let Some(dist) = eff_cls_bases
+                                    .and_then(|bs| bs.iter().position(|b| b == cls_short))
+                                {
+                                    score += 80 - (dist.min(5) as i32) * 10;
                                 }
                             }
                         }
@@ -396,12 +547,22 @@ impl SymbolGraph {
             computed
         };
 
-        let resolve_callee = |caller_file: &str, callee_name: &str, qualifier: Option<&str>| -> Option<String> {
-            resolve_callee_ctx(caller_file, callee_name, qualifier, None, &[])
+        let resolve_callee = |caller_file: &str,
+                              callee_name: &str,
+                              qualifier: Option<&str>,
+                              caller_class: Option<&str>|
+         -> Option<String> {
+            resolve_callee_ctx(caller_file, callee_name, qualifier, caller_class, None, &[])
         };
 
-        // 5. Solve callbacks & async flows across MCU / Linux Kernel / C++
-        let cb_res = solve_all_callbacks(summaries, &func_meta_ref, &type_map, &resolve_callee);
+        // 5. Solve callbacks & async flows across MCU / Linux Kernel / C++ / Qt
+        let cb_res = solve_all_callbacks(
+            summaries,
+            &func_meta_ref,
+            &type_map,
+            &all_bases,
+            &resolve_callee,
+        );
 
         // 6. Build nodes map (including real AST stack bytes & .su calibration)
         let mut nodes: HashMap<String, SymbolNodeDto> = HashMap::new();
@@ -463,11 +624,17 @@ impl SymbolGraph {
             );
         }
 
-        // Insert virtual framework/IRQ trigger nodes + index pure-virtual C++ interface nodes
+        // Insert virtual framework/IRQ trigger nodes + index pure-virtual C++ interface & Qt signal nodes
         let mut iface_nodes_by_class_method: HashMap<(String, String), Vec<String>> = HashMap::new();
         for vn in cb_res.virtual_nodes {
-            let abs_path = normalize_slash(&model.root_dir.join(&vn.file));
-            if vn.id.starts_with("virt:iface:") {
+            let abs_path = if vn.file.is_empty() {
+                String::new()
+            } else {
+                normalize_slash(&model.root_dir.join(&vn.file))
+            };
+            let is_iface_or_signal =
+                vn.id.starts_with("virt:iface:") || vn.id.starts_with("virt:signal:");
+            if is_iface_or_signal {
                 if let Some((q_part, m_name)) = vn.name.rsplit_once("::") {
                     let short_cls = q_part.rsplit("::").next().unwrap_or(q_part).to_string();
                     iface_nodes_by_class_method
@@ -476,21 +643,26 @@ impl SymbolGraph {
                         .push(vn.id.clone());
                 }
             }
+            let line = vn.line_start.max(1);
             nodes.insert(
                 vn.id.clone(),
                 SymbolNodeDto {
                     id: vn.id,
-                    name: vn.name,
-                    qualified_name: String::new(),
+                    name: vn.name.clone(),
+                    qualified_name: vn.name,
                     signature: vn.signature,
                     file: vn.file,
                     abs_path,
-                    line_start: 1,
-                    line_end: 1,
-                    name_line: 1,
+                    line_start: line,
+                    line_end: line,
+                    name_line: line,
                     name_col: 0,
-                    layer: ArchLayer::Callback,
-                    is_external: true,
+                    layer: if is_iface_or_signal {
+                        ArchLayer::Core
+                    } else {
+                        ArchLayer::Callback
+                    },
+                    is_external: !is_iface_or_signal,
                     is_static: false,
                     is_weak: false,
                     is_callback: vn.is_callback,
@@ -572,17 +744,22 @@ impl SymbolGraph {
                     &f.rel_file,
                     &call.callee,
                     eff_qual,
+                    f.class_name.as_deref(),
                     Some(call.args.len()),
                     &call.arg_types,
                 );
                 if resolved_id.is_none() {
-                    if let Some(q) = eff_qual {
+                    if let Some(q) = eff_qual.or(f.class_name.as_deref()) {
                         let qs = q.rsplit("::").next().unwrap_or(q);
-                        if let Some(vids) = iface_nodes_by_class_method.get(&(qs.to_string(), call.callee.clone())) {
+                        if let Some(vids) =
+                            iface_nodes_by_class_method.get(&(qs.to_string(), call.callee.clone()))
+                        {
                             resolved_id = vids.first().cloned();
                         } else if let Some(bases) = all_bases.get(qs) {
                             for b in bases {
-                                if let Some(vids) = iface_nodes_by_class_method.get(&(b.clone(), call.callee.clone())) {
+                                if let Some(vids) =
+                                    iface_nodes_by_class_method.get(&(b.clone(), call.callee.clone()))
+                                {
                                     resolved_id = vids.first().cloned();
                                     break;
                                 }
@@ -590,27 +767,38 @@ impl SymbolGraph {
                         }
                     }
                 }
-                if let Some(callee_id) = resolved_id
-                {
-                    let is_wk = weak_ids.contains(&callee_id)
+                if let Some(callee_id) = resolved_id {
+                    let is_signal_target = callee_id.starts_with("virt:signal:")
                         || func_meta
                             .get(&callee_id)
-                            .map(|cf| cf.is_weak)
+                            .map(|cf| cf.is_signal)
                             .unwrap_or(false);
+                    let is_wk = !is_signal_target
+                        && (weak_ids.contains(&callee_id)
+                            || func_meta
+                                .get(&callee_id)
+                                .map(|cf| cf.is_weak)
+                                .unwrap_or(false));
                     pending_edges.push((
                         caller_id.clone(),
                         callee_id,
-                        if is_wk {
+                        if call.is_emit || is_signal_target {
+                            EdgeKind::AsyncCallback
+                        } else if is_wk {
                             EdgeKind::WeakOverride
                         } else {
                             EdgeKind::Direct
                         },
-                        if is_wk {
+                        if call.is_emit || is_signal_target {
+                            EdgeRelationType::InvokeCb
+                        } else if is_wk {
                             EdgeRelationType::WeakHook
                         } else {
                             EdgeRelationType::Call
                         },
-                        if is_wk {
+                        if call.is_emit || is_signal_target {
+                            Some(format!("emit {}", call.callee))
+                        } else if is_wk {
                             Some("__weak 回调".to_string())
                         } else {
                             None
@@ -624,7 +812,9 @@ impl SymbolGraph {
                 } else if let Some(macro_callees) = macro_calls_map.get(&call.callee) {
                     // Macro-body call penetration: `#define DRV_CALL(d) low_fn(d)`
                     for inner in macro_callees {
-                        if let Some(inner_id) = resolve_callee(&f.rel_file, inner, None) {
+                        if let Some(inner_id) =
+                            resolve_callee(&f.rel_file, inner, None, f.class_name.as_deref())
+                        {
                             pending_edges.push((
                                 caller_id.clone(),
                                 inner_id,
@@ -1044,6 +1234,7 @@ impl SymbolGraph {
                     &f.rel_file,
                     &call.callee,
                     call.qualifier.as_deref(),
+                    f.class_name.as_deref(),
                     &included_headers,
                 ) {
                     if callee_id == *sid || !self.nodes.contains_key(&callee_id) {
@@ -1215,6 +1406,7 @@ impl SymbolGraph {
         caller_file: &str,
         callee_name: &str,
         qualifier: Option<&str>,
+        caller_class: Option<&str>,
         included_headers: &HashSet<String>,
     ) -> Option<String> {
         if qualifier.is_none() {
@@ -1222,15 +1414,47 @@ impl SymbolGraph {
                 .tu_name_lookup
                 .get(&(caller_file.to_string(), callee_name.to_string()))
             {
-                if local_sids.len() == 1 {
-                    return Some(local_sids[0].clone());
+                let scoped: Vec<&String> = if let Some(c_cls) = caller_class {
+                    let c_short = c_cls.rsplit("::").next().unwrap_or(c_cls);
+                    let c_bases = self.all_bases.get(c_short);
+                    local_sids
+                        .iter()
+                        .filter(|sid| {
+                            self.func_meta
+                                .get(*sid)
+                                .and_then(|fm| fm.class_name.as_deref())
+                                .map(|mcls| {
+                                    let ms = mcls.rsplit("::").next().unwrap_or(mcls);
+                                    ms == c_short
+                                        || c_bases
+                                            .map(|bs| bs.iter().any(|b| b == ms))
+                                            .unwrap_or(false)
+                                })
+                                .unwrap_or(false)
+                        })
+                        .collect()
+                } else {
+                    local_sids
+                        .iter()
+                        .filter(|sid| {
+                            self.func_meta
+                                .get(*sid)
+                                .map(|fm| fm.class_name.is_none())
+                                .unwrap_or(false)
+                        })
+                        .collect()
+                };
+                if scoped.len() == 1 {
+                    return Some(scoped[0].clone());
                 }
             }
         }
         let candidates = self.name_to_ids.get(callee_name)?;
         let q_short = qualifier.map(|q| q.rsplit("::").next().unwrap_or(q));
         let q_bases = q_short.and_then(|qs| self.all_bases.get(qs));
-        let visible: Vec<&String> = candidates
+        let c_short = caller_class.map(|c| c.rsplit("::").next().unwrap_or(c));
+        let c_bases = c_short.and_then(|cs| self.all_bases.get(cs));
+        let mut visible: Vec<&String> = candidates
             .iter()
             .filter(|id| {
                 let Some(fm) = self.func_meta.get(*id) else {
@@ -1244,7 +1468,9 @@ impl SymbolGraph {
                     if let Some(ref cls) = fm.class_name {
                         let cls_short = cls.rsplit("::").next().unwrap_or(cls.as_str());
                         let exact = cls == q || cls_short == qs || fm.qualified_name.starts_with(q);
-                        let in_base = q_bases.map(|bs| bs.contains(cls_short)).unwrap_or(false);
+                        let in_base = q_bases
+                            .map(|bs| bs.iter().any(|b| b == cls_short))
+                            .unwrap_or(false);
                         if !exact && !in_base {
                             return false;
                         }
@@ -1255,6 +1481,38 @@ impl SymbolGraph {
                 true
             })
             .collect();
+
+        if qualifier.is_none() {
+            if let Some(cs) = c_short {
+                let class_scoped: Vec<&String> = visible
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        self.func_meta
+                            .get(*id)
+                            .and_then(|fm| fm.class_name.as_deref())
+                            .map(|mcls| {
+                                let ms = mcls.rsplit("::").next().unwrap_or(mcls);
+                                ms == cs
+                                    || c_bases
+                                        .map(|bs| bs.iter().any(|b| b == ms))
+                                        .unwrap_or(false)
+                            })
+                            .unwrap_or(false)
+                    })
+                    .collect();
+                if !class_scoped.is_empty() {
+                    visible = class_scoped;
+                } else {
+                    visible.retain(|id| {
+                        self.func_meta
+                            .get(*id)
+                            .map(|fm| fm.class_name.is_none())
+                            .unwrap_or(false)
+                    });
+                }
+            }
+        }
 
         if visible.is_empty() {
             return None;
@@ -2410,7 +2668,7 @@ fn resolve_member_field_type(
     cls: &str,
     field_name: &str,
     type_map: &HashMap<String, TypeDefSummary>,
-    all_bases: &HashMap<String, HashSet<String>>,
+    all_bases: &HashMap<String, Vec<String>>,
 ) -> Option<String> {
     let short_cls = cls.rsplit("::").next().unwrap_or(cls);
     if let Some(td) = type_map.get(short_cls).or_else(|| type_map.get(cls)) {

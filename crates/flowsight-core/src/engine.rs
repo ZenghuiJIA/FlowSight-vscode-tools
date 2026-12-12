@@ -1137,7 +1137,7 @@ fn resolve_include_path(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{DomainProfile, EdgeRelationType};
+    use crate::types::{DomainProfile, EdgeKind, EdgeRelationType};
     use std::fs;
 
     #[test]
@@ -2255,5 +2255,464 @@ void run_pipeline() {
             .nodes
             .values()
             .any(|n| n.name == "newly_added_fn"));
+    }
+
+    #[test]
+    fn test_issue3_qt_meta_pure_virtual_polymorphism_and_signal_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+
+        fs::write(
+            root.join("qt_demo.pro"),
+            r#"QT += core widgets
+INCLUDEPATH += $$PWD/src
+HEADERS += \
+    src/base_interface.h \
+    src/sub_impl_a.h \
+    src/sub_impl_b.h \
+    src/main_window.h
+SOURCES += \
+    src/sub_impl_a.cpp \
+    src/sub_impl_b.cpp \
+    src/main_window.cpp
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("src/base_interface.h"),
+            r#"#pragma once
+class BaseInterface : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(int state READ state)
+public:
+    virtual void connectDevice() = 0;
+    virtual void commonStep() {}
+signals:
+    void progressUpdated(int value);
+};
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("src/sub_impl_a.h"),
+            r#"#pragma once
+#include "base_interface.h"
+class SubImplA : public BaseInterface {
+    Q_OBJECT
+public:
+    virtual void connectDevice() override;
+};
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("src/sub_impl_a.cpp"),
+            r#"#include "sub_impl_a.h"
+void SubImplA::connectDevice() {
+    commonStep();
+    emit progressUpdated(100);
+}
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("src/sub_impl_b.h"),
+            r#"#pragma once
+#include "base_interface.h"
+class SubImplB : public BaseInterface {
+    Q_OBJECT
+public:
+    void connectDevice();
+};
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("src/sub_impl_b.cpp"),
+            r#"#include "sub_impl_b.h"
+void SubImplB::connectDevice() {
+    commonStep();
+}
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("src/main_window.h"),
+            r#"#pragma once
+#include "base_interface.h"
+class QAction;
+class MainWindow : public QMainWindow {
+    Q_OBJECT
+private:
+    BaseInterface *iface = nullptr;
+    QAction *btn = nullptr;
+    QAction *btn2 = nullptr;
+    QAction *btn3 = nullptr;
+public:
+    void init();
+private slots:
+    void onConnectClicked();
+    void onProgressUpdated(int value);
+    void onLambdaAction();
+};
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("src/main_window.cpp"),
+            r#"#include "main_window.h"
+void MainWindow::init() {
+    connect(btn, &QAction::triggered, this, &MainWindow::onConnectClicked);
+    connect(btn2, SIGNAL(triggered()), this, SLOT(onConnectClicked()));
+    connect(iface, &BaseInterface::progressUpdated, this, &MainWindow::onProgressUpdated);
+    connect(btn3, &QAction::triggered, this, [this]() {
+        onLambdaAction();
+    });
+}
+
+void MainWindow::onConnectClicked() {
+    iface->connectDevice();
+}
+
+void MainWindow::onProgressUpdated(int value) {
+    (void)value;
+}
+
+void MainWindow::onLambdaAction() {
+    iface->commonStep();
+}
+"#,
+        )
+        .unwrap();
+
+        let storage = dir.path().join("storage");
+        let (model, cache_dir, _) =
+            WorkspaceEngine::prepare_model(root, Some(&storage), None, None);
+        assert_eq!(model.source_kind, ProjectSourceKind::QmakePro);
+        let (engine, _) = WorkspaceEngine::build_from_model(model, cache_dir, |_| {});
+
+        // 1. Pure virtual BaseInterface::connectDevice node exists with real header file & line
+        let pure_virt = engine
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.id.starts_with("virt:iface:") && n.name.contains("BaseInterface::connectDevice"))
+            .expect("Pure virtual BaseInterface::connectDevice node must exist");
+        assert!(
+            pure_virt.file.ends_with("base_interface.h"),
+            "Pure virtual node must preserve real header path, got: {}",
+            pure_virt.file
+        );
+        assert_eq!(pure_virt.line_start, 6, "Qt normalizer must preserve exact line number");
+
+        // 2. MainWindow::onConnectClicked -> BaseInterface::connectDevice (via member `iface`)
+        let on_click = engine
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.qualified_name.contains("MainWindow::onConnectClicked"))
+            .expect("MainWindow::onConnectClicked")
+            .id
+            .clone();
+        let sub_a_conn = engine
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.qualified_name.contains("SubImplA::connectDevice"))
+            .expect("SubImplA::connectDevice")
+            .id
+            .clone();
+        let sub_b_conn = engine
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.qualified_name.contains("SubImplB::connectDevice"))
+            .expect("SubImplB::connectDevice")
+            .id
+            .clone();
+
+        assert!(
+            engine
+                .graph
+                .edges
+                .values()
+                .any(|e| e.source == on_click && e.target == pure_virt.id),
+            "iface->connectDevice() must resolve to BaseInterface::connectDevice pure virtual node"
+        );
+        // Both SubImplA and SubImplB must receive VirtualDispatch edges (even though SubImplB omitted virtual/override)
+        assert!(
+            engine.graph.edges.values().any(|e| {
+                e.source == pure_virt.id
+                    && e.target == sub_a_conn
+                    && e.kind == EdgeKind::VirtualDispatch
+            }),
+            "BaseInterface::connectDevice must dispatch to SubImplA::connectDevice"
+        );
+        assert!(
+            engine.graph.edges.values().any(|e| {
+                e.source == pure_virt.id
+                    && e.target == sub_b_conn
+                    && e.kind == EdgeKind::VirtualDispatch
+            }),
+            "BaseInterface::connectDevice must dispatch to SubImplB::connectDevice"
+        );
+
+        // 3. SubImplA::connectDevice -> BaseInterface::commonStep (inherited method call)
+        let common_step = engine
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.qualified_name.contains("BaseInterface::commonStep"))
+            .expect("BaseInterface::commonStep")
+            .id
+            .clone();
+        assert!(
+            engine
+                .graph
+                .edges
+                .values()
+                .any(|e| e.source == sub_a_conn && e.target == common_step),
+            "SubImplA calling inherited commonStep() must link to BaseInterface::commonStep"
+        );
+
+        // 4. Qt signal-slot links: Qt5 fn-ptr, Qt4 SIGNAL/SLOT, Lambda slot, and emit -> signal -> slot
+        let init_id = engine
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.qualified_name.contains("MainWindow::init"))
+            .expect("MainWindow::init")
+            .id
+            .clone();
+        let on_prog = engine
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.qualified_name.contains("MainWindow::onProgressUpdated"))
+            .expect("MainWindow::onProgressUpdated")
+            .id
+            .clone();
+        let on_lambda = engine
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.qualified_name.contains("MainWindow::onLambdaAction"))
+            .expect("MainWindow::onLambdaAction")
+            .id
+            .clone();
+        let sig_node = engine
+            .graph
+            .nodes
+            .values()
+            .find(|n| {
+                n.id.starts_with("virt:signal:") && n.name.contains("BaseInterface::progressUpdated")
+            })
+            .expect("BaseInterface::progressUpdated signal node must exist")
+            .id
+            .clone();
+
+        assert!(
+            engine.graph.edges.values().any(|e| {
+                e.source == init_id && e.target == on_click && e.kind == EdgeKind::AsyncCallback
+            }),
+            "Qt5/Qt4 connect must bind MainWindow::init -> MainWindow::onConnectClicked"
+        );
+        assert!(
+            engine.graph.edges.values().any(|e| {
+                e.source == init_id && e.target == on_prog && e.kind == EdgeKind::AsyncCallback
+            }),
+            "Qt5 connect must bind MainWindow::init -> MainWindow::onProgressUpdated"
+        );
+        assert!(
+            engine.graph.edges.values().any(|e| {
+                e.source == init_id && e.target == on_lambda && e.kind == EdgeKind::AsyncCallback
+            }),
+            "Qt lambda connect must bind MainWindow::init -> MainWindow::onLambdaAction"
+        );
+        assert!(
+            engine.graph.edges.values().any(|e| {
+                e.source == sub_a_conn && e.target == sig_node && e.kind == EdgeKind::AsyncCallback
+            }),
+            "emit progressUpdated(100) in SubImplA must link to BaseInterface::progressUpdated signal"
+        );
+        assert!(
+            engine.graph.edges.values().any(|e| {
+                e.source == sig_node && e.target == on_prog && e.kind == EdgeKind::AsyncCallback
+            }),
+            "BaseInterface::progressUpdated signal must flow to MainWindow::onProgressUpdated slot"
+        );
+    }
+
+    #[test]
+    fn test_issue3_multilevel_inheritance_and_class_scope_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+
+        fs::write(
+            root.join("src/hierarchy.h"),
+            r#"#pragma once
+namespace core {
+class GrandBase {
+public:
+    virtual void work() = 0;
+    void grandOnly() {}
+    void sharedLevel() {}
+};
+}
+template <typename T>
+class Mixin {};
+
+class MidBase : public core::GrandBase, public Mixin<int> {
+public:
+    void work() override;
+    void sharedLevel();
+};
+
+class Leaf : public MidBase {
+public:
+    void work() override;
+    void run();
+};
+
+class Alpha {
+public:
+    void init();
+    void boot();
+};
+
+class Beta {
+public:
+    void init();
+    void boot();
+};
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("src/hierarchy.cpp"),
+            r#"#include "hierarchy.h"
+
+void MidBase::work() {}
+void MidBase::sharedLevel() {}
+
+void Leaf::work() {}
+void Leaf::run() {
+    grandOnly();
+    sharedLevel();
+}
+
+void Alpha::init() {}
+void Alpha::boot() {
+    init();
+}
+
+void Beta::init() {}
+void Beta::boot() {
+    init();
+}
+
+void dispatch_grand(core::GrandBase *g) {
+    g->work();
+}
+"#,
+        )
+        .unwrap();
+
+        let storage = dir.path().join("storage");
+        let (model, cache_dir, _) =
+            WorkspaceEngine::prepare_model(root, Some(&storage), None, None);
+        let (engine, _) = WorkspaceEngine::build_from_model(model, cache_dir, |_| {});
+
+        let find_id = |needle: &str| -> String {
+            engine
+                .graph
+                .nodes
+                .values()
+                .find(|n| n.qualified_name.contains(needle) || n.name.contains(needle))
+                .unwrap_or_else(|| panic!("Missing symbol containing {}", needle))
+                .id
+                .clone()
+        };
+
+        let grand_work = find_id("GrandBase::work");
+        let mid_work = find_id("MidBase::work");
+        let leaf_work = find_id("Leaf::work");
+        let leaf_run = find_id("Leaf::run");
+        let grand_only = find_id("GrandBase::grandOnly");
+        let mid_shared = find_id("MidBase::sharedLevel");
+        let grand_shared = find_id("GrandBase::sharedLevel");
+        let alpha_init = find_id("Alpha::init");
+        let alpha_boot = find_id("Alpha::boot");
+        let beta_init = find_id("Beta::init");
+        let beta_boot = find_id("Beta::boot");
+
+        // Transitive CHA across namespace & template bases
+        assert!(engine.graph.edges.values().any(|e| {
+            e.source == grand_work && e.target == mid_work && e.kind == EdgeKind::VirtualDispatch
+        }));
+        assert!(engine.graph.edges.values().any(|e| {
+            e.source == grand_work && e.target == leaf_work && e.kind == EdgeKind::VirtualDispatch
+        }));
+        assert!(engine.graph.edges.values().any(|e| {
+            e.source == mid_work && e.target == leaf_work && e.kind == EdgeKind::VirtualDispatch
+        }));
+
+        // Multi-level ancestor method lookup & closest-base precedence
+        assert!(
+            engine
+                .graph
+                .edges
+                .values()
+                .any(|e| e.source == leaf_run && e.target == grand_only),
+            "Leaf::run calling grandOnly() must walk up to GrandBase::grandOnly"
+        );
+        assert!(
+            engine
+                .graph
+                .edges
+                .values()
+                .any(|e| e.source == leaf_run && e.target == mid_shared),
+            "Leaf::run calling sharedLevel() must prefer closer MidBase::sharedLevel"
+        );
+        assert!(
+            !engine
+                .graph
+                .edges
+                .values()
+                .any(|e| e.source == leaf_run && e.target == grand_shared),
+            "Leaf::run calling sharedLevel() must not skip MidBase to GrandBase"
+        );
+
+        // Same-file class scope isolation: Alpha::boot -> Alpha::init ONLY, Beta::boot -> Beta::init ONLY
+        assert!(engine
+            .graph
+            .edges
+            .values()
+            .any(|e| e.source == alpha_boot && e.target == alpha_init));
+        assert!(!engine
+            .graph
+            .edges
+            .values()
+            .any(|e| e.source == alpha_boot && e.target == beta_init));
+        assert!(engine
+            .graph
+            .edges
+            .values()
+            .any(|e| e.source == beta_boot && e.target == beta_init));
+        assert!(!engine
+            .graph
+            .edges
+            .values()
+            .any(|e| e.source == beta_boot && e.target == alpha_init));
     }
 }
