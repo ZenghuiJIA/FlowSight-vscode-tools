@@ -143,6 +143,26 @@ export interface TypeFieldLayoutDto {
   arrayDims: string[];
 }
 
+export interface MethodDeclSummaryDto {
+  name: string;
+  qualifiedName: string;
+  className: string;
+  relFile?: string;
+  paramTypeSig: string[];
+  minArity: number;
+  maxArity: number;
+  isConst: boolean;
+  isVirtual: boolean;
+  isPureVirtual: boolean;
+  isOverride: boolean;
+  isFinal: boolean;
+  isStatic: boolean;
+  isSignal?: boolean;
+  isSlot?: boolean;
+  lineStart: number;
+  signature: string;
+}
+
 export interface TypeLayoutDto {
   name: string;
   kind: string;
@@ -150,11 +170,22 @@ export interface TypeLayoutDto {
   alignBytes: number;
   tailPaddingBytes: number;
   archBits: number;
+  file?: string;
+  absPath?: string;
+  line?: number;
+  isPacked?: boolean;
   baseClasses: string[];
   derivedClasses: string[];
   fields: TypeFieldLayoutDto[];
-  methods: unknown[];
+  methods: MethodDeclSummaryDto[];
   usedBy: SymbolRefDto[];
+}
+
+export interface PinnedSymbolDto {
+  id: string;
+  name: string;
+  qualifiedName?: string;
+  file: string;
 }
 
 export interface HoverInfoDto {

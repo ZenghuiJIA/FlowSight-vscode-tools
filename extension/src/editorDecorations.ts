@@ -6,7 +6,7 @@ export class EditorSyncManager
   implements vscode.CodeLensProvider, vscode.HoverProvider, vscode.Disposable
 {
   private readonly highlightDecoration: vscode.TextEditorDecorationType;
-  private clearTimer: NodeJS.Timeout | null = null;
+  private readonly clearTimers = new Map<vscode.TextEditor, NodeJS.Timeout>();
   private lastSourceColumn: vscode.ViewColumn | undefined;
   private readonly editorChangeDisp: vscode.Disposable;
   private readonly _onDidChangeCodeLenses = new vscode.EventEmitter<void>();
@@ -38,7 +38,8 @@ export class EditorSyncManager
   public async jumpAndFlash(
     absPath: string,
     line1Based: number,
-    conditionHint?: string
+    conditionHint?: string,
+    preserveFocus = false
   ): Promise<void> {
     if (!absPath) return;
     try {
@@ -46,7 +47,7 @@ export class EditorSyncManager
       const doc = await vscode.workspace.openTextDocument(uri);
       const editor = await vscode.window.showTextDocument(doc, {
         viewColumn: this.lastSourceColumn ?? vscode.ViewColumn.One,
-        preserveFocus: false,
+        preserveFocus,
       });
 
       const lineIdx = Math.max(0, Math.min(doc.lineCount - 1, line1Based - 1));
@@ -67,22 +68,26 @@ export class EditorSyncManager
         : { range };
 
       editor.setDecorations(this.highlightDecoration, [decoOpts]);
-      if (this.clearTimer) clearTimeout(this.clearTimer);
-      this.clearTimer = setTimeout(() => {
+      const prevTimer = this.clearTimers.get(editor);
+      if (prevTimer) clearTimeout(prevTimer);
+      const timer = setTimeout(() => {
         editor.setDecorations(this.highlightDecoration, []);
+        this.clearTimers.delete(editor);
       }, 2200);
+      this.clearTimers.set(editor, timer);
     } catch {
       // ignore invalid file path (e.g. virtual external boundary)
     }
   }
 
   public async provideCodeLenses(
-    document: vscode.TextDocument
+    document: vscode.TextDocument,
+    token?: vscode.CancellationToken
   ): Promise<vscode.CodeLens[]> {
     const enabled = vscode.workspace
       .getConfiguration("flowsight")
       .get<boolean>("enableCodeLens", true);
-    if (!enabled) {
+    if (!enabled || token?.isCancellationRequested) {
       return [];
     }
     if (!["c", "cpp"].includes(document.languageId)) {
@@ -95,7 +100,7 @@ export class EditorSyncManager
         { filePath: document.uri.fsPath },
         1500
       );
-      if (!res?.items?.length) {
+      if (token?.isCancellationRequested || !res?.items?.length) {
         return [];
       }
 
@@ -130,12 +135,13 @@ export class EditorSyncManager
 
   public async provideHover(
     document: vscode.TextDocument,
-    position: vscode.Position
+    position: vscode.Position,
+    token?: vscode.CancellationToken
   ): Promise<vscode.Hover | null> {
     const enabled = vscode.workspace
       .getConfiguration("flowsight")
       .get<boolean>("enableHoverInfo", true);
-    if (!enabled || !["c", "cpp"].includes(document.languageId)) {
+    if (!enabled || token?.isCancellationRequested || !["c", "cpp"].includes(document.languageId)) {
       return null;
     }
     const wordRange = document.getWordRangeAtPosition(position, /[A-Za-z_][A-Za-z0-9_]*/);
@@ -143,7 +149,7 @@ export class EditorSyncManager
       return null;
     }
     const word = document.getText(wordRange);
-    if (!word || word.length < 2) {
+    if (!word) {
       return null;
     }
     try {
@@ -155,9 +161,9 @@ export class EditorSyncManager
           column0Based: position.character,
           word,
         },
-        400
+        600
       );
-      if (!info?.markdown) {
+      if (token?.isCancellationRequested || !info?.markdown) {
         return null;
       }
       const md = new vscode.MarkdownString(info.markdown);
@@ -169,7 +175,10 @@ export class EditorSyncManager
   }
 
   public dispose(): void {
-    if (this.clearTimer) clearTimeout(this.clearTimer);
+    for (const timer of this.clearTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.clearTimers.clear();
     this.editorChangeDisp.dispose();
     this.highlightDecoration.dispose();
     this._onDidChangeCodeLenses.dispose();

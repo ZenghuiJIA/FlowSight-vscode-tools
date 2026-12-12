@@ -1,10 +1,17 @@
+import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vscode from "vscode";
 import { DaemonClient } from "./daemonClient";
 import { EditorSyncManager } from "./editorDecorations";
 import { EntryTreeProvider, TreeNode } from "./entryTreeView";
 import { RelationViewController } from "./cursorFollower";
-import { FeatureEntryDto, IndexReadyPayload, SymbolNodeDto, WorkspaceInitSummary } from "./types";
+import {
+  CursorResolveResponse,
+  FeatureEntryDto,
+  IndexReadyPayload,
+  SymbolNodeDto,
+  WorkspaceInitSummary,
+} from "./types";
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
   const daemon = new DaemonClient(context.extensionPath);
@@ -21,12 +28,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   context.subscriptions.push(
     daemon,
     editorSync,
+    entryTree,
     relationController,
     statusBar,
     vscode.window.registerTreeDataProvider("flowsight.entriesView", entryTree),
     vscode.window.registerWebviewViewProvider("flowsight.bottomRelationView", relationController, {
       webviewOptions: { retainContextWhenHidden: true },
     }),
+    vscode.window.registerWebviewPanelSerializer("flowsight.liveRelation", relationController),
     vscode.languages.registerCodeLensProvider(
       [{ language: "c" }, { language: "cpp" }],
       editorSync
@@ -38,28 +47,57 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   );
 
   let latestReady: IndexReadyPayload | null = null;
+  let ignoreCdbWatchUntil = 0;
+  let lastSyncedCdbSignature = "";
 
   daemon.onProgress((prog) => {
     statusBar.text = `$(sync~spin) FlowSight ${prog.percent}%`;
     statusBar.tooltip = `${prog.stage} ${prog.detail}`;
+    relationController.setProgress(prog);
   });
 
-  const resolveCdbOutputDir = (): string | undefined => {
-    const folder = vscode.workspace.workspaceFolders?.[0];
+  daemon.onOffline((reason) => {
+    statusBar.text = "$(warning) FlowSight Offline";
+    statusBar.tooltip = reason;
+    entryTree.setError(reason);
+    relationController.setError(reason);
+  });
+
+  const getActiveWorkspaceFolder = (): vscode.WorkspaceFolder | undefined => {
+    const activeUri = vscode.window.activeTextEditor?.document.uri;
+    if (activeUri) {
+      const matched = vscode.workspace.getWorkspaceFolder(activeUri);
+      if (matched) return matched;
+    }
+    return vscode.workspace.workspaceFolders?.[0];
+  };
+
+  const resolveCdbOutputDir = (): { outDir?: string; loc: string } => {
+    const folder = getActiveWorkspaceFolder();
     const loc = vscode.workspace
       .getConfiguration("flowsight")
       .get<string>("clangd.outputLocation", "storage");
     if (folder) {
-      if (loc === "vscode") return path.join(folder.uri.fsPath, ".vscode", "flowsight");
-      if (loc === "root") return folder.uri.fsPath;
+      if (loc === "vscode") {
+        return { outDir: path.join(folder.uri.fsPath, ".vscode", "flowsight"), loc };
+      }
+      if (loc === "root") {
+        return { outDir: folder.uri.fsPath, loc };
+      }
     }
-    return undefined;
+    return { outDir: undefined, loc };
   };
 
   const applyClangdConfigAndRestart = async (cdbDir: string, queryDriver?: string | null) => {
+    const sig = `${cdbDir}::${queryDriver ?? ""}`;
     const cfg = vscode.workspace.getConfiguration("clangd");
-    const currentArgs = cfg.get<string[]>("arguments", []);
-    const filtered = currentArgs.filter(
+    const hasWorkspace = Boolean(vscode.workspace.workspaceFolders?.length);
+    const inspected = cfg.inspect<string[]>("arguments");
+    // Only edit Workspace-scoped values so user Global clangd.arguments are never copied into .vscode/settings.json
+    const baseArgs = hasWorkspace
+      ? [...(inspected?.workspaceValue ?? [])]
+      : [...(inspected?.globalValue ?? [])];
+    const filtered = baseArgs.filter(
       (a) =>
         !a.startsWith("--compile-commands-dir=") &&
         (!queryDriver || !a.startsWith("--query-driver="))
@@ -68,24 +106,57 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     if (queryDriver) {
       filtered.push(`--query-driver=${queryDriver}`);
     }
-    await cfg.update("arguments", filtered, vscode.ConfigurationTarget.Workspace);
-    try {
-      await vscode.commands.executeCommand("clangd.restart");
-    } catch {
-      // clangd extension may not be installed
+    const target = hasWorkspace
+      ? vscode.ConfigurationTarget.Workspace
+      : vscode.ConfigurationTarget.Global;
+    const changed = JSON.stringify(baseArgs) !== JSON.stringify(filtered);
+    if (changed) {
+      await cfg.update("arguments", filtered, target);
+    }
+    if (changed || sig !== lastSyncedCdbSignature) {
+      lastSyncedCdbSignature = sig;
+      try {
+        await vscode.commands.executeCommand("clangd.restart");
+      } catch {
+        // clangd extension may not be installed
+      }
     }
   };
 
   const syncCdb = async (interactive: boolean) => {
     try {
-      const outDir = resolveCdbOutputDir();
+      let { outDir, loc } = resolveCdbOutputDir();
+      // Guard against overwriting an existing user/build-system `compile_commands.json` in workspace root
+      if (loc === "root" && outDir) {
+        const rootCdb = path.join(outDir, "compile_commands.json");
+        if (fs.existsSync(rootCdb) && latestReady?.sourceKind === "COMPILE_COMMANDS") {
+          if (!interactive) {
+            // In autoSync mode, never clobber an existing real compile_commands.json — use isolated storage instead
+            outDir = undefined;
+          } else {
+            const choice = await vscode.window.showWarningMessage(
+              "工作区根目录已存在 compile_commands.json，是否改为生成到隔离存储目录以避免覆盖原构建产物？",
+              "写入隔离目录 (推荐)",
+              "仍覆盖根目录"
+            );
+            if (!choice) return;
+            if (choice.startsWith("写入隔离")) {
+              outDir = undefined;
+            }
+          }
+        }
+      }
+
+      // Suppress cfgWatcher self-trigger while writing CDB (breaks infinite reindex + clangd.restart loop)
+      ignoreCdbWatchUntil = Date.now() + 3500;
       const res = await daemon.request<{
         compileCommandsPath: string;
         compileCommandsDir: string;
         entryCount: number;
         compilerDriver: string;
         queryDriver?: string | null;
-      }>("workspace/synthesizeCompileCommands", { outputDir: outDir ?? "" }, 5000);
+      }>("workspace/synthesizeCompileCommands", { outputDir: outDir ?? "" }, 15000);
+      ignoreCdbWatchUntil = Date.now() + 3000;
 
       if (interactive) {
         const driverNote = res.queryDriver ? ` · query-driver 已探测` : "";
@@ -101,6 +172,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         await applyClangdConfigAndRestart(res.compileCommandsDir, res.queryDriver);
       }
     } catch (err) {
+      daemon.log(`syncCdb failed: ${String(err)}`);
       if (interactive) {
         vscode.window.showErrorMessage(`生成失败: ${String(err)}`);
       }
@@ -129,6 +201,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   const initWorkspace = async (preferredTarget?: string) => {
     const folders = vscode.workspace.workspaceFolders;
     if (!folders || folders.length === 0) return;
+    daemon.resetRestartBudget();
+    relationController.setError(null);
     const primary = folders[0];
     const extraRoots = folders.slice(1).map((f) => f.uri.fsPath);
     try {
@@ -140,11 +214,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           storageDir: context.storageUri?.fsPath ?? "",
           preferredTarget,
         },
-        10000
+        15000
       );
     } catch (err) {
       statusBar.text = "$(warning) FlowSight Offline";
       statusBar.tooltip = String(err);
+      entryTree.setError(String(err));
+      relationController.setError(String(err));
     }
   };
 
@@ -153,12 +229,17 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   });
 
   // FileSystemWatcher for created/deleted C/C++ files & build config changes
-  const codeWatcher = vscode.workspace.createFileSystemWatcher("**/*.{c,cc,cpp,cxx,h,hh,hpp}");
+  const codeWatcher = vscode.workspace.createFileSystemWatcher("**/*.{c,cc,cpp,cxx,h,hh,hpp,hxx}");
   const cfgWatcher = vscode.workspace.createFileSystemWatcher(
-    "**/{CMakeLists.txt,compile_commands.json,.config,*.uvprojx,*.ewp}"
+    "**/{CMakeLists.txt,compile_commands.json,.config,*.uvprojx,*.ewp,*.pro}"
   );
   let cfgDebounce: NodeJS.Timeout | null = null;
-  const triggerConfigReindex = () => {
+  const triggerConfigReindex = (uri?: vscode.Uri) => {
+    if (uri && path.basename(uri.fsPath).toLowerCase() === "compile_commands.json") {
+      if (Date.now() < ignoreCdbWatchUntil) {
+        return;
+      }
+    }
     if (cfgDebounce) clearTimeout(cfgDebounce);
     cfgDebounce = setTimeout(() => {
       daemon.log("Project configuration changed, triggering workspace reindex...");
@@ -184,38 +265,61 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         // ignore
       }
     }),
-    cfgWatcher.onDidChange(triggerConfigReindex),
-    cfgWatcher.onDidCreate(triggerConfigReindex),
+    cfgWatcher.onDidChange((uri) => triggerConfigReindex(uri)),
+    cfgWatcher.onDidCreate((uri) => triggerConfigReindex(uri)),
     vscode.workspace.onDidChangeWorkspaceFolders(() => {
       void initWorkspace(latestReady?.activeTarget);
+    }),
+    vscode.workspace.onDidChangeConfiguration((ev) => {
+      if (ev.affectsConfiguration("flowsight")) {
+        editorSync.refreshCodeLenses();
+        relationController.refreshConfig();
+      }
     })
   );
 
-  // Incremental reparse on save (< 5ms) + debounced unsaved buffer sync (600ms)
-  let editDebounce: NodeJS.Timeout | null = null;
+  // Per-file debounced unsaved buffer sync (600ms) + immediate save sync (cancels pending debounce)
+  const editTimers = new Map<string, NodeJS.Timeout>();
   context.subscriptions.push(
+    new vscode.Disposable(() => {
+      for (const t of editTimers.values()) clearTimeout(t);
+      editTimers.clear();
+      if (cfgDebounce) clearTimeout(cfgDebounce);
+    }),
     vscode.workspace.onDidChangeTextDocument((ev) => {
       if (!["c", "cpp"].includes(ev.document.languageId)) return;
       if (ev.contentChanges.length === 0) return;
-      if (editDebounce) clearTimeout(editDebounce);
       const doc = ev.document;
-      editDebounce = setTimeout(async () => {
-        try {
-          await daemon.request(
-            "workspace/didChangeFile",
-            { filePath: doc.uri.fsPath, content: doc.getText() },
-            3000
-          );
-          editorSync.refreshCodeLenses();
-        } catch {
-          // ignore
-        }
-      }, 600);
+      const key = doc.uri.fsPath;
+      const prev = editTimers.get(key);
+      if (prev) clearTimeout(prev);
+      editTimers.set(
+        key,
+        setTimeout(async () => {
+          editTimers.delete(key);
+          try {
+            await daemon.request(
+              "workspace/didChangeFile",
+              { filePath: key, content: doc.getText() },
+              3000
+            );
+            editorSync.refreshCodeLenses();
+          } catch {
+            // ignore
+          }
+        }, 600)
+      );
     }),
     vscode.workspace.onDidSaveTextDocument(async (doc) => {
       if (!["c", "cpp"].includes(doc.languageId)) return;
+      const key = doc.uri.fsPath;
+      const pending = editTimers.get(key);
+      if (pending) {
+        clearTimeout(pending);
+        editTimers.delete(key);
+      }
       try {
-        await daemon.request("workspace/didChangeFile", { filePath: doc.uri.fsPath }, 3000);
+        await daemon.request("workspace/didChangeFile", { filePath: key }, 3000);
         editorSync.refreshCodeLenses();
         if (latestReady) {
           const res = await daemon.request<{ entries: FeatureEntryDto[] }>("entries/list", {}, 3000);
@@ -254,30 +358,40 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       const qp = vscode.window.createQuickPick<
         vscode.QuickPickItem & { symbol?: SymbolNodeDto }
       >();
-      qp.placeholder = "输入 C/C++ 函数名或文件路径搜索调用链...";
+      qp.placeholder = "输入 C/C++ 函数名、Class::method 或文件路径搜索调用链...";
       qp.matchOnDescription = true;
       qp.matchOnDetail = true;
 
+      let reqSeq = 0;
+      let debounce: NodeJS.Timeout | null = null;
       const fetchItems = async (q: string) => {
+        const mySeq = ++reqSeq;
+        qp.busy = true;
         try {
           const res = await daemon.request<{ symbols: SymbolNodeDto[] }>(
             "workspace/searchSymbols",
             { query: q, limit: 40 },
             2000
           );
+          if (mySeq !== reqSeq) return;
           qp.items = (res?.symbols ?? []).map((s) => ({
-            label: `$(symbol-function) ${s.name}()`,
+            label: `$(symbol-function) ${s.qualifiedName || s.name}()`,
             description: `${s.file}:${s.lineStart} · ~${s.stackBytes}B`,
             detail: s.brief,
             symbol: s,
           }));
         } catch {
-          qp.items = [];
+          if (mySeq === reqSeq) qp.items = [];
+        } finally {
+          if (mySeq === reqSeq) qp.busy = false;
         }
       };
 
       void fetchItems("");
-      qp.onDidChangeValue((val) => void fetchItems(val));
+      qp.onDidChangeValue((val) => {
+        if (debounce) clearTimeout(debounce);
+        debounce = setTimeout(() => void fetchItems(val), 100);
+      });
       qp.onDidAccept(async () => {
         const picked = qp.selectedItems[0]?.symbol;
         qp.hide();
@@ -285,6 +399,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           await editorSync.jumpAndFlash(picked.absPath, picked.lineStart);
           await relationController.openSymbol(picked.id, false, true);
         }
+      });
+      qp.onDidHide(() => {
+        if (debounce) clearTimeout(debounce);
+        qp.dispose();
       });
       qp.show();
     }),
@@ -317,20 +435,72 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         await relationController.openSymbol(node.entry.entryNodeId, false, true);
       }
     }),
-    vscode.commands.registerCommand("flowsight.setPathStart", (node?: TreeNode) => {
+    vscode.commands.registerCommand("flowsight.setPathStart", async (node?: TreeNode) => {
       if (node && node.kind === "entry") {
         relationController.openPathFinderWithSymbol("start", {
           id: node.entry.entryNodeId,
           name: node.entry.name,
         });
+        return;
+      }
+      const ed = vscode.window.activeTextEditor;
+      if (ed && ["c", "cpp"].includes(ed.document.languageId)) {
+        try {
+          const pos = ed.selection.active;
+          const wr = ed.document.getWordRangeAtPosition(pos, /[A-Za-z_][A-Za-z0-9_]*/);
+          const res = await daemon.request<CursorResolveResponse>(
+            "graph/resolveAtCursor",
+            {
+              filePath: ed.document.uri.fsPath,
+              line1Based: pos.line + 1,
+              column0Based: pos.character,
+              wordAtCursor: wr ? ed.document.getText(wr) : undefined,
+            },
+            1500
+          );
+          if (res?.focusSymbol) {
+            relationController.openPathFinderWithSymbol("start", {
+              id: res.focusSymbol.id,
+              name: res.focusSymbol.qualifiedName || res.focusSymbol.name,
+            });
+          }
+        } catch {
+          // ignore
+        }
       }
     }),
-    vscode.commands.registerCommand("flowsight.setPathEnd", (node?: TreeNode) => {
+    vscode.commands.registerCommand("flowsight.setPathEnd", async (node?: TreeNode) => {
       if (node && node.kind === "entry") {
         relationController.openPathFinderWithSymbol("end", {
           id: node.entry.entryNodeId,
           name: node.entry.name,
         });
+        return;
+      }
+      const ed = vscode.window.activeTextEditor;
+      if (ed && ["c", "cpp"].includes(ed.document.languageId)) {
+        try {
+          const pos = ed.selection.active;
+          const wr = ed.document.getWordRangeAtPosition(pos, /[A-Za-z_][A-Za-z0-9_]*/);
+          const res = await daemon.request<CursorResolveResponse>(
+            "graph/resolveAtCursor",
+            {
+              filePath: ed.document.uri.fsPath,
+              line1Based: pos.line + 1,
+              column0Based: pos.character,
+              wordAtCursor: wr ? ed.document.getText(wr) : undefined,
+            },
+            1500
+          );
+          if (res?.focusSymbol) {
+            relationController.openPathFinderWithSymbol("end", {
+              id: res.focusSymbol.id,
+              name: res.focusSymbol.qualifiedName || res.focusSymbol.name,
+            });
+          }
+        } catch {
+          // ignore
+        }
       }
     })
   );

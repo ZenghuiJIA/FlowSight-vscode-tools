@@ -10,18 +10,16 @@ export interface LspCallCandidate {
 }
 
 /**
- * Optional non-blocking enrichment using VS Code's active C/C++ LSP (clangd or ms-vscode.cpptools).
- * Strictly bounded by a 400ms wall-clock budget and silently no-ops if no LSP provider is active.
+ * Single `prepareCallHierarchy` round-trip that fetches both outgoing & incoming calls in parallel.
  */
-export async function queryActiveLspCalls(
-  symbol: SymbolNodeDto,
-  direction: "outgoing" | "incoming"
-): Promise<LspCallCandidate[]> {
+export async function queryActiveLspAllCalls(
+  symbol: SymbolNodeDto
+): Promise<{ outgoing: LspCallCandidate[]; incoming: LspCallCandidate[] }> {
   const enabled = vscode.workspace
     .getConfiguration("flowsight")
     .get<boolean>("enableLspEnrichment", true);
   if (!enabled || !symbol.absPath || symbol.isExternal) {
-    return [];
+    return { outgoing: [], incoming: [] };
   }
 
   const uri = vscode.Uri.file(symbol.absPath);
@@ -40,42 +38,62 @@ export async function queryActiveLspCalls(
       400
     );
     if (!items || items.length === 0) {
-      return [];
+      return { outgoing: [], incoming: [] };
     }
 
-    const command =
-      direction === "outgoing"
-        ? "vscode.provideOutgoingCalls"
-        : "vscode.provideIncomingCalls";
+    const [outRaw, inRaw] = await Promise.all([
+      withTimeout(
+        vscode.commands.executeCommand<vscode.CallHierarchyOutgoingCall[]>(
+          "vscode.provideOutgoingCalls",
+          items[0]
+        ),
+        400
+      ),
+      withTimeout(
+        vscode.commands.executeCommand<vscode.CallHierarchyIncomingCall[]>(
+          "vscode.provideIncomingCalls",
+          items[0]
+        ),
+        400
+      ),
+    ]);
 
-    const calls = await withTimeout(
-      vscode.commands.executeCommand<
-        Array<vscode.CallHierarchyOutgoingCall | vscode.CallHierarchyIncomingCall>
-      >(command, items[0]),
-      400
-    );
-    if (!calls || calls.length === 0) {
-      return [];
-    }
+    const mapCalls = (
+      calls: Array<vscode.CallHierarchyOutgoingCall | vscode.CallHierarchyIncomingCall> | undefined,
+      direction: "outgoing" | "incoming"
+    ): LspCallCandidate[] => {
+      if (!calls || calls.length === 0) return [];
+      const out: LspCallCandidate[] = [];
+      for (const c of calls) {
+        const targetItem = "to" in c ? c.to : (c as vscode.CallHierarchyIncomingCall).from;
+        if (!targetItem) continue;
+        const cleanName = targetItem.name.split("(")[0].trim();
+        out.push({
+          name: cleanName,
+          filePath: targetItem.uri.fsPath,
+          line1Based: targetItem.selectionRange.start.line + 1,
+          direction,
+          detail: targetItem.detail || undefined,
+        });
+      }
+      return out;
+    };
 
-    const out: LspCallCandidate[] = [];
-    for (const c of calls) {
-      const targetItem =
-        "to" in c ? c.to : (c as vscode.CallHierarchyIncomingCall).from;
-      if (!targetItem) continue;
-      const cleanName = targetItem.name.split("(")[0].trim();
-      out.push({
-        name: cleanName,
-        filePath: targetItem.uri.fsPath,
-        line1Based: targetItem.selectionRange.start.line + 1,
-        direction,
-        detail: targetItem.detail || undefined,
-      });
-    }
-    return out;
+    return {
+      outgoing: mapCalls(outRaw, "outgoing"),
+      incoming: mapCalls(inRaw, "incoming"),
+    };
   } catch {
-    return [];
+    return { outgoing: [], incoming: [] };
   }
+}
+
+export async function queryActiveLspCalls(
+  symbol: SymbolNodeDto,
+  direction: "outgoing" | "incoming"
+): Promise<LspCallCandidate[]> {
+  const all = await queryActiveLspAllCalls(symbol);
+  return direction === "outgoing" ? all.outgoing : all.incoming;
 }
 
 export async function queryLspDefinitionAtPosition(
@@ -127,10 +145,25 @@ export async function queryLspTypeSubtypes(
   }
 
   const uri = vscode.Uri.file(symbol.absPath);
-  const pos = new vscode.Position(
-    Math.max(0, (symbol.nameLine || symbol.lineStart) - 1),
-    Math.max(0, symbol.nameCol || 0)
-  );
+  const lineIdx = Math.max(0, (symbol.nameLine || symbol.lineStart) - 1);
+  let targetCol = Math.max(0, symbol.nameCol || 0);
+  try {
+    const openDoc = vscode.workspace.textDocuments.find(
+      (d) => d.uri.fsPath.toLowerCase() === symbol.absPath.toLowerCase()
+    );
+    if (openDoc && lineIdx < openDoc.lineCount) {
+      const lineText = openDoc.lineAt(lineIdx).text;
+      const clsParts = symbol.qualifiedName.split("::");
+      const clsName = clsParts.length >= 2 ? clsParts[clsParts.length - 2] : "";
+      const clsCol = clsName ? lineText.indexOf(`${clsName}::`) : -1;
+      if (clsCol >= 0) {
+        targetCol = clsCol;
+      }
+    }
+  } catch {
+    // fallback to nameCol
+  }
+  const pos = new vscode.Position(lineIdx, targetCol);
 
   try {
     const items = await withTimeout(

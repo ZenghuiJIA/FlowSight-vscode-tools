@@ -30,8 +30,22 @@ export class DaemonClient implements vscode.Disposable {
   private readonly _onDidRestart = new vscode.EventEmitter<void>();
   public readonly onDidRestart = this._onDidRestart.event;
 
+  private readonly _onOffline = new vscode.EventEmitter<string>();
+  public readonly onOffline = this._onOffline.event;
+
+  private offlineReason: string | null = null;
+
   constructor(private readonly extensionPath: string) {
     this.output = vscode.window.createOutputChannel("FlowSight");
+  }
+
+  public isOffline(): boolean {
+    return this.offlineReason !== null;
+  }
+
+  public resetRestartBudget(): void {
+    this.restartCount = 0;
+    this.offlineReason = null;
   }
 
   public log(line: string): void {
@@ -40,6 +54,13 @@ export class DaemonClient implements vscode.Disposable {
   }
 
   public resolveBinaryPath(): string {
+    const customPath = vscode.workspace
+      .getConfiguration("flowsight")
+      .get<string>("daemonPath", "")
+      .trim();
+    if (customPath && fs.existsSync(customPath)) {
+      return customPath;
+    }
     const exe = process.platform === "win32" ? "flowsightd.exe" : "flowsightd";
     const platKey = `${process.platform}-${process.arch}`;
     const candidates = [
@@ -61,36 +82,57 @@ export class DaemonClient implements vscode.Disposable {
       }
     }
     throw new Error(
-      `FlowSight daemon binary (${exe}) not found in extension/bin/${platKey}/ or target/release/.`
+      `FlowSight daemon binary (${exe}) not found in extension/bin/${platKey}/ or target/release/. Set "flowsight.daemonPath" in Settings if using a custom build.`
     );
   }
 
   public ensureStarted(): void {
-    if (this.proc && !this.proc.killed) {
+    if (this.proc && !this.proc.killed && !this.proc.stdin.destroyed && this.proc.stdin.writable) {
       return;
     }
     const binPath = this.resolveBinaryPath();
     this.log(`Starting flowsightd: ${binPath}`);
-    this.proc = spawn(binPath, [], {
+    const child = spawn(binPath, [], {
       stdio: ["pipe", "pipe", "pipe"],
     });
-
+    this.proc = child;
+    this.offlineReason = null;
     this.buffer = Buffer.alloc(0);
 
-    this.proc.stdout.on("data", (chunk: Buffer) => {
+    child.on("error", (err) => {
+      this.log(`flowsightd spawn error: ${String(err)}`);
+      if (this.proc === child) {
+        this.proc = null;
+      }
+      this.offlineReason = String(err);
+      this._onOffline.fire(this.offlineReason);
+      for (const [id, req] of this.pending.entries()) {
+        clearTimeout(req.timer);
+        req.reject(err);
+        this.pending.delete(id);
+      }
+    });
+
+    child.stdin.on("error", (err) => {
+      this.log(`flowsightd stdin error: ${String(err)}`);
+    });
+
+    child.stdout.on("data", (chunk: Buffer) => {
       this.buffer = Buffer.concat([this.buffer, chunk]);
       this.drainMessages();
     });
 
-    this.proc.stderr.on("data", (chunk: Buffer) => {
+    child.stderr.on("data", (chunk: Buffer) => {
       const msg = chunk.toString("utf8").trim();
       if (msg) {
         this.log(`[stderr] ${msg}`);
       }
     });
 
-    this.proc.on("exit", (code, signal) => {
-      this.proc = null;
+    child.on("exit", (code, signal) => {
+      if (this.proc === child) {
+        this.proc = null;
+      }
       this.log(`flowsightd exited (code=${code}, signal=${signal})`);
       for (const [id, req] of this.pending.entries()) {
         clearTimeout(req.timer);
@@ -108,9 +150,14 @@ export class DaemonClient implements vscode.Disposable {
             this.ensureStarted();
             this._onDidRestart.fire();
           } catch (err) {
+            this.offlineReason = String(err);
+            this._onOffline.fire(this.offlineReason);
             this.log(`Restart failed: ${String(err)}`);
           }
         }, delayMs);
+      } else if (!this.disposed) {
+        this.offlineReason = `flowsightd repeatedly exited (code=${code}, signal=${signal}). Click Reindex to retry.`;
+        this._onOffline.fire(this.offlineReason);
       }
     });
   }
@@ -138,8 +185,8 @@ export class DaemonClient implements vscode.Disposable {
       try {
         const msg = JSON.parse(bodyBytes.toString("utf8"));
         this.handleMessage(msg);
-      } catch {
-        // ignore malformed frame
+      } catch (err) {
+        this.log(`Malformed JSON frame from daemon: ${String(err)}`);
       }
     }
   }
@@ -192,7 +239,16 @@ export class DaemonClient implements vscode.Disposable {
     if (this.disposed) {
       return Promise.reject(new Error("DaemonClient disposed"));
     }
-    this.ensureStarted();
+    if (this.offlineReason && method !== "workspace/initialize") {
+      return Promise.reject(new Error(this.offlineReason));
+    }
+    try {
+      this.ensureStarted();
+    } catch (err) {
+      this.offlineReason = String(err);
+      this._onOffline.fire(this.offlineReason);
+      return Promise.reject(err);
+    }
     const id = this.nextId++;
     const payload = JSON.stringify({
       jsonrpc: "2.0",
@@ -234,6 +290,7 @@ export class DaemonClient implements vscode.Disposable {
     this._onProgress.dispose();
     this._onReady.dispose();
     this._onDidRestart.dispose();
+    this._onOffline.dispose();
     for (const req of this.pending.values()) {
       clearTimeout(req.timer);
       req.reject(new Error("Disposed"));

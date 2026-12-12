@@ -5,7 +5,7 @@ import { DaemonClient } from "./daemonClient";
 import { EditorSyncManager } from "./editorDecorations";
 import {
   LspCallCandidate,
-  queryActiveLspCalls,
+  queryActiveLspAllCalls,
   queryLspDefinitionAtPosition,
   queryLspTypeSubtypes,
 } from "./lspEnricher";
@@ -15,8 +15,10 @@ import {
   CursorResolveResponse,
   FeatureChainResponse,
   GlobalVarInspectionDto,
+  IndexProgressPayload,
   IndexReadyPayload,
   PathFinderResponse,
+  PinnedSymbolDto,
   PortingBundleResponse,
   SymbolNodeDto,
   TypeLayoutDto,
@@ -24,14 +26,21 @@ import {
 
 export type UiMode = "LIVE_BUTTERFLY" | "STUDIO";
 
-export class RelationViewController implements vscode.WebviewViewProvider, vscode.Disposable {
+const PINS_STORAGE_KEY = "flowsight.pinnedSymbols.v1";
+
+export class RelationViewController
+  implements vscode.WebviewViewProvider, vscode.WebviewPanelSerializer, vscode.Disposable
+{
   private sidePanel: vscode.WebviewPanel | null = null;
   private bottomView: vscode.WebviewView | null = null;
+  private sidePanelReady = false;
+  private bottomViewReady = false;
 
   private uiMode: UiMode = "LIVE_BUTTERFLY";
   private locked = false;
   private history: string[] = [];
   private historyIdx = -1;
+  private pinnedSymbols: PinnedSymbolDto[] = [];
 
   private currentFocusId: string | null = null;
   private currentEnclosingId: string | null = null;
@@ -45,12 +54,32 @@ export class RelationViewController implements vscode.WebviewViewProvider, vscod
   private includeBindEdges = true;
   private expandedUpstreamIds = new Set<string>();
   private expandedDownstreamIds = new Set<string>();
+  private lastLspHints: {
+    centerSymbolId: string;
+    lspOutgoingHints: LspCallCandidate[];
+    lspIncomingHints: LspCallCandidate[];
+  } | null = null;
 
   private studioChain: FeatureChainResponse | null = null;
   private studioLayerOverrides: Record<string, ArchLayer> = {};
   private studioSuText = "";
 
   private readyInfo: IndexReadyPayload | null = null;
+  private progressInfo: IndexProgressPayload | null = null;
+  private errorMessage: string | null = null;
+  private pendingPresetPath: { role: "start" | "end"; symbol: { id: string; name: string } } | null =
+    null;
+
+  // Monotonic sequence counters to prevent stale async RPCs from overwriting newer UI state
+  private cursorReqSeq = 0;
+  private focusReqSeq = 0;
+  private studioReqSeq = 0;
+  private inspectReqSeq = 0;
+  private pathReqSeq = 0;
+  private searchReqSeq = 0;
+  // Suppress cursor-follow right after FlowSight itself jumps to source
+  private suppressFollowUntil = 0;
+
   private debounceTimer: NodeJS.Timeout | null = null;
   private disposables: vscode.Disposable[] = [];
 
@@ -59,6 +88,7 @@ export class RelationViewController implements vscode.WebviewViewProvider, vscod
     private readonly daemon: DaemonClient,
     private readonly editorSync: EditorSyncManager
   ) {
+    this.pinnedSymbols = this.context.workspaceState.get<PinnedSymbolDto[]>(PINS_STORAGE_KEY, []);
     this.disposables.push(
       vscode.window.onDidChangeTextEditorSelection((ev) => {
         this.onSelectionChanged(ev);
@@ -66,14 +96,59 @@ export class RelationViewController implements vscode.WebviewViewProvider, vscod
     );
   }
 
+  public setProgress(prog: IndexProgressPayload): void {
+    this.progressInfo = prog;
+    this.errorMessage = null;
+    this.postState();
+  }
+
+  public setError(message: string | null): void {
+    this.errorMessage = message;
+    if (message) {
+      this.progressInfo = null;
+    }
+    this.postState();
+  }
+
+  public refreshConfig(): void {
+    this.postState();
+  }
+
   public setReadyInfo(info: IndexReadyPayload): void {
     this.readyInfo = info;
+    this.progressInfo = null;
+    this.errorMessage = null;
     this.postState();
-    // Auto-resolve current active C/C++ editor when index finishes
     const active = vscode.window.activeTextEditor;
-    if (active && this.isCppDoc(active.document) && !this.locked) {
+    if (active && this.isCppDoc(active.document) && !this.locked && this.isViewVisible()) {
       void this.resolveEditorCursor(active);
     }
+  }
+
+  private isViewVisible(): boolean {
+    return Boolean(this.sidePanel?.visible || this.bottomView?.visible);
+  }
+
+  public async deserializeWebviewPanel(panel: vscode.WebviewPanel): Promise<void> {
+    this.bindSidePanel(panel);
+  }
+
+  private bindSidePanel(panel: vscode.WebviewPanel): void {
+    panel.iconPath = vscode.Uri.file(
+      path.join(this.context.extensionPath, "resources", "flowsight-icon.svg")
+    );
+    panel.webview.options = {
+      enableScripts: true,
+      localResourceRoots: [vscode.Uri.file(path.join(this.context.extensionPath, "media"))],
+    };
+    this.sidePanelReady = false;
+    panel.webview.html = this.getWebviewHtml(panel.webview);
+    panel.webview.onDidReceiveMessage((msg) => void this.handleWebviewMessage(msg, "side"));
+    panel.onDidDispose(() => {
+      this.sidePanel = null;
+      this.sidePanelReady = false;
+    });
+    this.sidePanel = panel;
   }
 
   public async openSideSplit(): Promise<void> {
@@ -90,15 +165,7 @@ export class RelationViewController implements vscode.WebviewViewProvider, vscod
           localResourceRoots: [vscode.Uri.file(path.join(this.context.extensionPath, "media"))],
         }
       );
-      panel.iconPath = vscode.Uri.file(
-        path.join(this.context.extensionPath, "resources", "flowsight-icon.svg")
-      );
-      panel.webview.html = this.getWebviewHtml(panel.webview);
-      panel.webview.onDidReceiveMessage((msg) => void this.handleWebviewMessage(msg));
-      panel.onDidDispose(() => {
-        this.sidePanel = null;
-      });
-      this.sidePanel = panel;
+      this.bindSidePanel(panel);
     }
 
     const active = vscode.window.activeTextEditor;
@@ -113,6 +180,7 @@ export class RelationViewController implements vscode.WebviewViewProvider, vscod
     if (this.sidePanel) {
       this.sidePanel.dispose();
       this.sidePanel = null;
+      this.sidePanelReady = false;
     }
     await vscode.commands.executeCommand("flowsight.bottomRelationView.focus");
     this.postState();
@@ -120,14 +188,16 @@ export class RelationViewController implements vscode.WebviewViewProvider, vscod
 
   public resolveWebviewView(webviewView: vscode.WebviewView): void {
     this.bottomView = webviewView;
+    this.bottomViewReady = false;
     webviewView.webview.options = {
       enableScripts: true,
       localResourceRoots: [vscode.Uri.file(path.join(this.context.extensionPath, "media"))],
     };
     webviewView.webview.html = this.getWebviewHtml(webviewView.webview);
-    webviewView.webview.onDidReceiveMessage((msg) => void this.handleWebviewMessage(msg));
+    webviewView.webview.onDidReceiveMessage((msg) => void this.handleWebviewMessage(msg, "bottom"));
     webviewView.onDidDispose(() => {
       this.bottomView = null;
+      this.bottomViewReady = false;
     });
     this.postState();
   }
@@ -136,6 +206,11 @@ export class RelationViewController implements vscode.WebviewViewProvider, vscod
     if (this.sidePanel) {
       this.sidePanel.dispose();
       this.sidePanel = null;
+      this.sidePanelReady = false;
+      return;
+    }
+    if (this.bottomView?.visible) {
+      await vscode.commands.executeCommand("workbench.action.closePanel");
       return;
     }
     const dockMode = vscode.workspace
@@ -223,7 +298,10 @@ export class RelationViewController implements vscode.WebviewViewProvider, vscod
     if (this.locked || this.uiMode !== "LIVE_BUTTERFLY") {
       return;
     }
-    if (!this.sidePanel && !this.bottomView) {
+    if (Date.now() < this.suppressFollowUntil) {
+      return;
+    }
+    if (!this.isViewVisible()) {
       return;
     }
     if (!this.isCppDoc(ev.textEditor.document)) {
@@ -243,6 +321,7 @@ export class RelationViewController implements vscode.WebviewViewProvider, vscod
   }
 
   private async resolveEditorCursor(editor: vscode.TextEditor): Promise<void> {
+    const seq = ++this.cursorReqSeq;
     const pos = editor.selection.active;
     const wordRange = editor.document.getWordRangeAtPosition(pos, /[A-Za-z_][A-Za-z0-9_]*/);
     const wordAtCursor = wordRange ? editor.document.getText(wordRange) : undefined;
@@ -257,6 +336,7 @@ export class RelationViewController implements vscode.WebviewViewProvider, vscod
         },
         1500
       );
+      if (seq !== this.cursorReqSeq) return;
       if (res?.entityKind === "GLOBAL_VAR" && res.globalVarInfo) {
         this.activeEntityKind = "GLOBAL_VAR";
         this.globalVarInfo = res.globalVarInfo;
@@ -286,6 +366,7 @@ export class RelationViewController implements vscode.WebviewViewProvider, vscod
           res.focusSymbol.candidates.length > 1
         ) {
           const defLoc = await queryLspDefinitionAtPosition(editor.document.uri, pos);
+          if (seq !== this.cursorReqSeq) return;
           if (defLoc) {
             const normDef = defLoc.filePath.replace(/\\/g, "/").toLowerCase();
             const matchedCand = res.focusSymbol.candidates.find((cid) => {
@@ -313,9 +394,12 @@ export class RelationViewController implements vscode.WebviewViewProvider, vscod
   }
 
   private async focusSymbol(symbolId: string, pushHistory: boolean): Promise<void> {
-    if (symbolId !== this.currentFocusId) {
+    const seq = ++this.focusReqSeq;
+    const isNewFocus = symbolId !== this.currentFocusId;
+    if (isNewFocus) {
       this.expandedUpstreamIds.clear();
       this.expandedDownstreamIds.clear();
+      this.lastLspHints = null;
     }
     try {
       const slice = await this.daemon.request<ButterflySliceResponse>(
@@ -331,7 +415,7 @@ export class RelationViewController implements vscode.WebviewViewProvider, vscod
         },
         3000
       );
-      if (!slice) return;
+      if (seq !== this.focusReqSeq || !slice) return;
 
       this.activeEntityKind = "FUNCTION";
       this.globalVarInfo = null;
@@ -352,46 +436,58 @@ export class RelationViewController implements vscode.WebviewViewProvider, vscod
 
       this.postState();
 
-      // Non-blocking optional LSP enrichment for outgoing calls
-      void this.tryEnrichWithLsp(slice);
+      // Non-blocking optional LSP enrichment (single prepareCallHierarchy + subtypes)
+      void this.tryEnrichWithLsp(slice, seq);
     } catch {
       // ignore missing symbol
     }
   }
 
-  private async tryEnrichWithLsp(slice: ButterflySliceResponse): Promise<void> {
-    const [outgoingCalls, incomingCalls, subtypeCalls] = await Promise.all([
-      queryActiveLspCalls(slice.center, "outgoing"),
-      queryActiveLspCalls(slice.center, "incoming"),
+  private async tryEnrichWithLsp(slice: ButterflySliceResponse, seq: number): Promise<void> {
+    const [callRes, subtypeCalls] = await Promise.all([
+      queryActiveLspAllCalls(slice.center),
       queryLspTypeSubtypes(slice.center),
     ]);
-    if (this.currentFocusId !== slice.center.id) {
+    if (seq !== this.focusReqSeq || this.currentFocusId !== slice.center.id) {
       return;
     }
 
-    const normLocKey = (fp: string, line: number) =>
-      `${fp.replace(/\\/g, "/").toLowerCase()}#${line}`;
+    const normFile = (fp: string) => fp.replace(/\\/g, "/").toLowerCase();
+    const hasNearLoc = (nodes: SymbolNodeDto[], fp: string, line: number, name: string) => {
+      const nf = normFile(fp);
+      return nodes.some((n) => {
+        const nfp = normFile(n.absPath || n.file);
+        const sameFile = nfp === nf || nf.endsWith(nfp) || nfp.endsWith(nf);
+        if (!sameFile) return false;
+        const nearStart = Math.abs((n.lineStart || 0) - line) <= 3;
+        const nearName = n.nameLine ? Math.abs(n.nameLine - line) <= 3 : false;
+        return nearStart || nearName || n.name === name;
+      });
+    };
 
-    const existingOutLocs = new Set(
-      slice.downstreamNodes.map((n) => normLocKey(n.absPath || n.file, n.lineStart))
-    );
-    const existingInLocs = new Set(
-      slice.upstreamNodes.map((n) => normLocKey(n.absPath || n.file, n.lineStart))
-    );
-
-    const dedup = (items: LspCallCandidate[], existing: Set<string>) => {
+    const dedup = (items: LspCallCandidate[], existingNodes: SymbolNodeDto[]) => {
       const seen = new Set<string>();
       return items.filter((c) => {
-        const key = normLocKey(c.filePath, c.line1Based);
-        if (existing.has(key) || seen.has(key)) return false;
+        const key = `${normFile(c.filePath)}#${c.line1Based}#${c.name}`;
+        if (seen.has(key) || hasNearLoc(existingNodes, c.filePath, c.line1Based, c.name)) {
+          return false;
+        }
         seen.add(key);
         return true;
       });
     };
 
-    const lspOutgoingHints = dedup([...outgoingCalls, ...subtypeCalls], existingOutLocs);
-    const lspIncomingHints = dedup(incomingCalls, existingInLocs);
+    const lspOutgoingHints = dedup(
+      [...callRes.outgoing, ...subtypeCalls],
+      slice.downstreamNodes
+    );
+    const lspIncomingHints = dedup(callRes.incoming, slice.upstreamNodes);
 
+    this.lastLspHints = {
+      centerSymbolId: slice.center.id,
+      lspOutgoingHints,
+      lspIncomingHints,
+    };
     if (lspOutgoingHints.length > 0 || lspIncomingHints.length > 0) {
       this.postMessage({
         type: "LSP_HINTS",
@@ -403,6 +499,7 @@ export class RelationViewController implements vscode.WebviewViewProvider, vscod
   }
 
   private async loadStudioChain(rootSymbolId: string): Promise<void> {
+    const seq = ++this.studioReqSeq;
     try {
       const chain = await this.daemon.request<FeatureChainResponse>(
         "studio/getFeatureChain",
@@ -414,25 +511,53 @@ export class RelationViewController implements vscode.WebviewViewProvider, vscod
         },
         5000
       );
+      if (seq !== this.studioReqSeq) return;
       this.studioChain = chain;
       this.currentFocusId = rootSymbolId;
       this.postState();
     } catch (err) {
-      vscode.window.showErrorMessage(`FlowSight 生成全景链路失败: ${String(err)}`);
+      if (seq === this.studioReqSeq) {
+        vscode.window.showErrorMessage(`FlowSight 生成全景链路失败: ${String(err)}`);
+      }
     }
   }
 
-  private async handleWebviewMessage(msg: Record<string, unknown>): Promise<void> {
+  private async handleWebviewMessage(
+    msg: Record<string, unknown>,
+    source: "side" | "bottom" = "side"
+  ): Promise<void> {
     const type = msg.type;
     if (type === "WEBVIEW_READY") {
+      if (source === "side") this.sidePanelReady = true;
+      else this.bottomViewReady = true;
       this.postState();
+      if (this.pendingPresetPath) {
+        const preset = this.pendingPresetPath;
+        this.pendingPresetPath = null;
+        this.postMessage({ type: "PRESET_PATH_ENDPOINT", role: preset.role, symbol: preset.symbol });
+      }
       return;
     }
     if (type === "JUMP_TO_SOURCE") {
       const absPath = String(msg.absPath || "");
       const line = Number(msg.line || 1);
       const cond = typeof msg.conditionHint === "string" ? msg.conditionHint : undefined;
-      await this.editorSync.jumpAndFlash(absPath, line, cond);
+      const preserveFocus = Boolean(msg.preserveFocus);
+      // Suppress cursor-follow feedback loop so single-clicking or tree ↑↓ never hijacks focus!
+      this.suppressFollowUntil = Date.now() + 700;
+      await this.editorSync.jumpAndFlash(absPath, line, cond, preserveFocus);
+      return;
+    }
+    if (type === "UPDATE_PINS") {
+      if (Array.isArray(msg.pins)) {
+        this.pinnedSymbols = (msg.pins as PinnedSymbolDto[]).slice(-10);
+        await this.context.workspaceState.update(PINS_STORAGE_KEY, this.pinnedSymbols);
+        this.postState();
+      }
+      return;
+    }
+    if (type === "REQUEST_REINDEX") {
+      await vscode.commands.executeCommand("flowsight.reindex");
       return;
     }
     if (type === "FOCUS_SYMBOL") {
@@ -458,9 +583,10 @@ export class RelationViewController implements vscode.WebviewViewProvider, vscod
     if (type === "INSPECT_GLOBAL") {
       const name = String(msg.name || "");
       if (name) {
+        const seq = ++this.inspectReqSeq;
         try {
           const info = await this.daemon.request<GlobalVarInspectionDto>("graph/inspectGlobal", { name }, 2000);
-          if (info) {
+          if (seq === this.inspectReqSeq && info) {
             this.activeEntityKind = "GLOBAL_VAR";
             this.globalVarInfo = info;
             this.typeLayoutInfo = null;
@@ -475,9 +601,10 @@ export class RelationViewController implements vscode.WebviewViewProvider, vscod
     if (type === "INSPECT_TYPE") {
       const name = String(msg.name || "");
       if (name) {
+        const seq = ++this.inspectReqSeq;
         try {
           const info = await this.daemon.request<TypeLayoutDto>("graph/inspectType", { name }, 2000);
-          if (info) {
+          if (seq === this.inspectReqSeq && info) {
             this.activeEntityKind = "TYPE_DEF";
             this.typeLayoutInfo = info;
             this.globalVarInfo = null;
@@ -522,8 +649,9 @@ export class RelationViewController implements vscode.WebviewViewProvider, vscod
     if (type === "FIND_PATHS") {
       const fromSymbolId = String(msg.fromSymbolId || "");
       const toSymbolId = String(msg.toSymbolId || "");
-      const maxHops = Number(msg.maxHops || 10);
+      const maxHops = Math.max(2, Math.min(20, Number(msg.maxHops || 12)));
       if (fromSymbolId && toSymbolId) {
+        const seq = ++this.pathReqSeq;
         try {
           const res = await this.daemon.request<PathFinderResponse>(
             "graph/findPaths",
@@ -536,9 +664,13 @@ export class RelationViewController implements vscode.WebviewViewProvider, vscod
             },
             5000
           );
-          this.postMessage({ type: "PATH_FINDER_RESULT", payload: res });
+          if (seq === this.pathReqSeq) {
+            this.postMessage({ type: "PATH_FINDER_RESULT", payload: res });
+          }
         } catch (err) {
-          this.postMessage({ type: "PATH_FINDER_ERROR", message: String(err) });
+          if (seq === this.pathReqSeq) {
+            this.postMessage({ type: "PATH_FINDER_ERROR", message: String(err) });
+          }
         }
       }
       return;
@@ -546,36 +678,62 @@ export class RelationViewController implements vscode.WebviewViewProvider, vscod
     if (type === "SEARCH_SYMBOLS_FOR_WEBVIEW") {
       const query = String(msg.query || "");
       const slot = String(msg.slot || "target");
+      const seq = ++this.searchReqSeq;
       try {
         const res = await this.daemon.request<{ symbols: SymbolNodeDto[] }>(
           "workspace/searchSymbols",
           { query, limit: 25 },
           2000
         );
-        this.postMessage({
-          type: "SYMBOL_SEARCH_RESULT",
-          slot,
-          symbols: res?.symbols ?? [],
-        });
+        if (seq === this.searchReqSeq) {
+          this.postMessage({
+            type: "SYMBOL_SEARCH_RESULT",
+            slot,
+            symbols: res?.symbols ?? [],
+          });
+        }
       } catch {
-        this.postMessage({ type: "SYMBOL_SEARCH_RESULT", slot, symbols: [] });
+        if (seq === this.searchReqSeq) {
+          this.postMessage({ type: "SYMBOL_SEARCH_RESULT", slot, symbols: [] });
+        }
       }
       return;
     }
     if (type === "ADD_NOISE_FILTER") {
       const name = String(msg.name || "").trim();
       if (name) {
-        const cfg = vscode.workspace.getConfiguration("flowsight");
-        const cur = cfg.get<string[]>("noiseFilterPatterns", []);
-        const escaped = `^${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`;
-        if (!cur.includes(escaped) && !cur.includes(name)) {
-          await cfg.update(
-            "noiseFilterPatterns",
-            [...cur, escaped],
-            vscode.ConfigurationTarget.Workspace
-          );
+        try {
+          const cfg = vscode.workspace.getConfiguration("flowsight");
+          const cur = cfg.get<string[]>("noiseFilterPatterns", []);
+          const escaped = `^${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`;
+          if (!cur.includes(escaped) && !cur.includes(name)) {
+            const target = vscode.workspace.workspaceFolders?.length
+              ? vscode.ConfigurationTarget.Workspace
+              : vscode.ConfigurationTarget.Global;
+            await cfg.update("noiseFilterPatterns", [...cur, escaped], target);
+            this.postState();
+            vscode.window.setStatusBarMessage(`FlowSight: 已将 ${name}() 加入噪点过滤列表`, 2500);
+          }
+        } catch (err) {
+          vscode.window.showErrorMessage(`更新噪点过滤失败: ${String(err)}`);
+        }
+      }
+      return;
+    }
+    if (type === "REMOVE_NOISE_FILTER") {
+      const pat = String(msg.pattern || "").trim();
+      if (pat) {
+        try {
+          const cfg = vscode.workspace.getConfiguration("flowsight");
+          const cur = cfg.get<string[]>("noiseFilterPatterns", []);
+          const next = cur.filter((p) => p !== pat);
+          const target = vscode.workspace.workspaceFolders?.length
+            ? vscode.ConfigurationTarget.Workspace
+            : vscode.ConfigurationTarget.Global;
+          await cfg.update("noiseFilterPatterns", next, target);
           this.postState();
-          vscode.window.setStatusBarMessage(`FlowSight: 已将 ${name}() 加入噪点过滤列表`, 2500);
+        } catch (err) {
+          vscode.window.showErrorMessage(`移除噪点规则失败: ${String(err)}`);
         }
       }
       return;
@@ -583,13 +741,17 @@ export class RelationViewController implements vscode.WebviewViewProvider, vscod
     if (type === "EXPORT_MERMAID") {
       const content = String(msg.content || "");
       if (content) {
-        await vscode.env.clipboard.writeText(content);
-        const doc = await vscode.workspace.openTextDocument({
-          language: "markdown",
-          content,
-        });
-        await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.Beside });
-        vscode.window.showInformationMessage("FlowSight: 已导出 Mermaid 架构图并复制到剪贴板。");
+        try {
+          await vscode.env.clipboard.writeText(content);
+          const doc = await vscode.workspace.openTextDocument({
+            language: "markdown",
+            content,
+          });
+          await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.Beside });
+          vscode.window.showInformationMessage("FlowSight: 已导出 Mermaid 架构图并复制到剪贴板。");
+        } catch (err) {
+          vscode.window.showErrorMessage(`导出 Mermaid 失败: ${String(err)}`);
+        }
       }
       return;
     }
@@ -597,26 +759,41 @@ export class RelationViewController implements vscode.WebviewViewProvider, vscod
       const svgContent = String(msg.svgContent || "");
       const defaultName = String(msg.fileName || "flowsight-graph.svg");
       if (svgContent) {
-        const uri = await vscode.window.showSaveDialog({
-          defaultUri: vscode.Uri.file(
-            path.join(
-              vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? "",
-              defaultName
-            )
-          ),
-          filters: { "SVG Image": ["svg"] },
-        });
-        if (uri) {
-          fs.writeFileSync(uri.fsPath, svgContent, "utf8");
-          vscode.window.showInformationMessage(`FlowSight: 已保存 SVG 架构图至 ${uri.fsPath}`);
+        try {
+          const uri = await vscode.window.showSaveDialog({
+            defaultUri: vscode.Uri.file(
+              path.join(
+                vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? "",
+                defaultName
+              )
+            ),
+            filters: { "SVG Image": ["svg"] },
+          });
+          if (uri) {
+            fs.writeFileSync(uri.fsPath, svgContent, "utf8");
+            vscode.window.showInformationMessage(`FlowSight: 已保存 SVG 架构图至 ${uri.fsPath}`);
+          }
+        } catch (err) {
+          vscode.window.showErrorMessage(`保存 SVG 失败: ${String(err)}`);
         }
       }
       return;
     }
     if (type === "EXPAND_DIRECTION") {
       const dir = msg.direction;
-      if (dir === "UPSTREAM") this.upstreamDepth = Math.min(5, this.upstreamDepth + 1);
-      if (dir === "DOWNSTREAM") this.downstreamDepth = Math.min(6, this.downstreamDepth + 1);
+      const delta = typeof msg.delta === "number" ? msg.delta : 1;
+      if (dir === "UPSTREAM") {
+        this.upstreamDepth = Math.max(1, Math.min(5, this.upstreamDepth + delta));
+      }
+      if (dir === "DOWNSTREAM") {
+        this.downstreamDepth = Math.max(1, Math.min(6, this.downstreamDepth + delta));
+      }
+      if (dir === "RESET") {
+        this.upstreamDepth = 1;
+        this.downstreamDepth = 2;
+        this.expandedUpstreamIds.clear();
+        this.expandedDownstreamIds.clear();
+      }
       if (this.currentFocusId) {
         await this.focusSymbol(this.currentFocusId, false);
       }
@@ -693,26 +870,34 @@ export class RelationViewController implements vscode.WebviewViewProvider, vscod
     if (type === "OPEN_ADAPTER_IN_EDITOR") {
       const rootId = this.studioChain?.rootSymbolId || this.currentFocusId;
       if (!rootId) return;
-      const bundle = await this.daemon.request<PortingBundleResponse>("porting/generateBundle", {
-        rootSymbolId: rootId,
-        layerOverrides: this.studioLayerOverrides,
-      });
-      const doc = await vscode.workspace.openTextDocument({
-        language: "c",
-        content: bundle.adapterCode,
-      });
-      await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.One });
+      try {
+        const bundle = await this.daemon.request<PortingBundleResponse>("porting/generateBundle", {
+          rootSymbolId: rootId,
+          layerOverrides: this.studioLayerOverrides,
+        });
+        const doc = await vscode.workspace.openTextDocument({
+          language: "c",
+          content: bundle.adapterCode,
+        });
+        await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.One });
+      } catch (err) {
+        vscode.window.showErrorMessage(`生成移植桩失败: ${String(err)}`);
+      }
       return;
     }
     if (type === "COPY_AI_PROMPT") {
       const rootId = this.studioChain?.rootSymbolId || this.currentFocusId;
       if (!rootId) return;
-      const bundle = await this.daemon.request<PortingBundleResponse>("porting/generateBundle", {
-        rootSymbolId: rootId,
-        layerOverrides: this.studioLayerOverrides,
-      });
-      await vscode.env.clipboard.writeText(bundle.aiPromptText);
-      vscode.window.showInformationMessage("FlowSight: 已复制结构化 AI 深度移植与分析 Prompt 到剪贴板！");
+      try {
+        const bundle = await this.daemon.request<PortingBundleResponse>("porting/generateBundle", {
+          rootSymbolId: rootId,
+          layerOverrides: this.studioLayerOverrides,
+        });
+        await vscode.env.clipboard.writeText(bundle.aiPromptText);
+        vscode.window.showInformationMessage("FlowSight: 已复制结构化 AI 深度移植与分析 Prompt 到剪贴板！");
+      } catch (err) {
+        vscode.window.showErrorMessage(`复制 AI Prompt 失败: ${String(err)}`);
+      }
       return;
     }
     if (type === "EXPORT_PORTING_BUNDLE") {
@@ -721,10 +906,18 @@ export class RelationViewController implements vscode.WebviewViewProvider, vscod
   }
 
   public openPathFinderWithSymbol(role: "start" | "end", symbol: { id: string; name: string }): void {
-    void this.openSideSplit().then(() => {
+    const useBottom = Boolean(this.bottomView?.visible && !this.sidePanel);
+    const ensureOpen = useBottom ? Promise.resolve() : this.openSideSplit();
+    void ensureOpen.then(() => {
       this.uiMode = "LIVE_BUTTERFLY";
+      this.activeEntityKind = "FUNCTION";
       this.postState();
-      this.postMessage({ type: "PRESET_PATH_ENDPOINT", role, symbol });
+      const targetReady = useBottom ? this.bottomViewReady : this.sidePanelReady;
+      if (targetReady) {
+        this.postMessage({ type: "PRESET_PATH_ENDPOINT", role, symbol });
+      } else {
+        this.pendingPresetPath = { role, symbol };
+      }
     });
   }
 
@@ -756,6 +949,8 @@ export class RelationViewController implements vscode.WebviewViewProvider, vscod
         canGoBack: this.historyIdx > 0,
         canGoForward: this.historyIdx + 1 < this.history.length,
         includeBindEdges: this.includeBindEdges,
+        upstreamDepth: this.upstreamDepth,
+        downstreamDepth: this.downstreamDepth,
         enclosingSymbolId: this.currentEnclosingId,
         matchedBy: this.currentMatchedBy,
         activeEntityKind: this.activeEntityKind,
@@ -763,7 +958,15 @@ export class RelationViewController implements vscode.WebviewViewProvider, vscod
         typeLayoutInfo: this.typeLayoutInfo,
         butterfly: this.currentSlice,
         studio: this.studioChain,
+        studioSuText: this.studioSuText,
         readyInfo: this.readyInfo,
+        progressInfo: this.progressInfo,
+        errorMessage: this.errorMessage,
+        pinnedSymbols: this.pinnedSymbols,
+        lspHints:
+          this.lastLspHints && this.lastLspHints.centerSymbolId === this.currentSlice?.center.id
+            ? this.lastLspHints
+            : null,
         isBottomDocked: Boolean(this.bottomView && !this.sidePanel),
         expandedUpstreamIds: Array.from(this.expandedUpstreamIds),
         expandedDownstreamIds: Array.from(this.expandedDownstreamIds),
@@ -774,8 +977,12 @@ export class RelationViewController implements vscode.WebviewViewProvider, vscod
   }
 
   private postMessage(data: unknown): void {
-    void this.sidePanel?.webview.postMessage(data);
-    void this.bottomView?.webview.postMessage(data);
+    // Route exclusively to sidePanel when open, otherwise bottomView (prevents dual-webview duplicate delivery)
+    if (this.sidePanel) {
+      void this.sidePanel.webview.postMessage(data);
+    } else if (this.bottomView) {
+      void this.bottomView.webview.postMessage(data);
+    }
   }
 
   private getWebviewHtml(webview: vscode.Webview): string {

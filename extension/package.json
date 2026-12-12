@@ -127,15 +127,15 @@
       },
       {
         "command": "flowsight.openEntryInButterfly",
-        "title": "在实时大纲/关系图中打开"
+        "title": "FlowSight: Open in Live Relation Graph"
       },
       {
         "command": "flowsight.setPathStart",
-        "title": "设为 A➔B 路径起点"
+        "title": "FlowSight: Set as A➔B Path Start"
       },
       {
         "command": "flowsight.setPathEnd",
-        "title": "设为 A➔B 路径终点"
+        "title": "FlowSight: Set as A➔B Path End"
       }
     ],
     "menus": {
@@ -190,6 +190,16 @@
           "command": "flowsight.openStudio",
           "when": "editorLangId == c || editorLangId == cpp",
           "group": "navigation"
+        },
+        {
+          "command": "flowsight.setPathStart",
+          "when": "editorLangId == c || editorLangId == cpp",
+          "group": "flowsight_path@1"
+        },
+        {
+          "command": "flowsight.setPathEnd",
+          "when": "editorLangId == c || editorLangId == cpp",
+          "group": "flowsight_path@2"
         }
       ]
     },
@@ -197,17 +207,27 @@
       {
         "command": "flowsight.toggleLiveRelation",
         "key": "alt+r",
-        "when": "editorTextFocus && (editorLangId == c || editorLangId == cpp)"
+        "when": "editorLangId == c || editorLangId == cpp || activeWebviewPanelId == 'flowsight.liveRelation'"
       },
       {
         "command": "flowsight.toggleLock",
         "key": "alt+l",
-        "when": "editorTextFocus && (editorLangId == c || editorLangId == cpp)"
+        "when": "editorLangId == c || editorLangId == cpp || activeWebviewPanelId == 'flowsight.liveRelation'"
+      },
+      {
+        "command": "flowsight.searchSymbol",
+        "key": "alt+shift+f",
+        "when": "editorLangId == c || editorLangId == cpp || activeWebviewPanelId == 'flowsight.liveRelation'"
       }
     ],
     "configuration": {
       "title": "FlowSight",
       "properties": {
+        "flowsight.daemonPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional absolute path to a custom flowsightd executable (useful on non-bundled platforms or custom builds)."
+        },
         "flowsight.enableCodeLens": {
           "type": "boolean",
           "default": true,

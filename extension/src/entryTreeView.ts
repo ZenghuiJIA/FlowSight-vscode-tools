@@ -27,18 +27,29 @@ const SORT_LABELS: Record<EntrySortMode, string> = {
   stack: "按栈预算/节点降序",
 };
 
-export class EntryTreeProvider implements vscode.TreeDataProvider<TreeNode> {
+export class EntryTreeProvider implements vscode.TreeDataProvider<TreeNode>, vscode.Disposable {
   private readonly _onDidChangeTreeData = new vscode.EventEmitter<TreeNode | void>();
   public readonly onDidChangeTreeData = this._onDidChangeTreeData.event;
 
   private readyInfo: IndexReadyPayload | null = null;
   private entries: FeatureEntryDto[] = [];
   private sortMode: EntrySortMode = "category";
+  private errorMessage: string | null = null;
 
   public updateData(ready: IndexReadyPayload | null, entries: FeatureEntryDto[]): void {
     this.readyInfo = ready;
     this.entries = entries;
+    this.errorMessage = null;
     this._onDidChangeTreeData.fire();
+  }
+
+  public setError(message: string): void {
+    this.errorMessage = message;
+    this._onDidChangeTreeData.fire();
+  }
+
+  public dispose(): void {
+    this._onDidChangeTreeData.dispose();
   }
 
   public cycleSortMode(): EntrySortMode {
@@ -121,6 +132,18 @@ export class EntryTreeProvider implements vscode.TreeDataProvider<TreeNode> {
             title: "Cycle Entry Sort Mode",
           },
         });
+      } else if (this.errorMessage) {
+        roots.push({
+          kind: "meta",
+          label: "索引服务离线 / 失败",
+          description: "点击重试",
+          icon: "warning",
+          command: {
+            command: "flowsight.reindex",
+            title: "Retry Workspace Indexing",
+          },
+        });
+        return roots;
       } else {
         roots.push({
           kind: "meta",
@@ -128,6 +151,21 @@ export class EntryTreeProvider implements vscode.TreeDataProvider<TreeNode> {
           description: "FlowSight Rust Daemon",
           icon: "sync~spin",
         });
+        return roots;
+      }
+
+      if (this.entries.length === 0) {
+        roots.push({
+          kind: "meta",
+          label: "未发现特征入口函数",
+          description: "可直接点击编辑器函数或搜索符号",
+          icon: "info",
+          command: {
+            command: "flowsight.searchSymbol",
+            title: "Search Symbol",
+          },
+        });
+        return roots;
       }
 
       if (this.sortMode === "nodes") {
