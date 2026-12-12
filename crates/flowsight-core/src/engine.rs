@@ -8,7 +8,7 @@ use crate::project_db::{
     synthesize_compile_commands,
 };
 use crate::stack_porting::{
-    build_feature_chain, generate_porting_bundle, parse_su_text, scan_su_stack_usage_files,
+    generate_porting_bundle, parse_su_text, scan_su_stack_usage_files,
 };
 use crate::symbol_graph::SymbolGraph;
 use crate::types::{
@@ -138,8 +138,9 @@ impl WorkspaceEngine {
             .active_target()
             .map(|t| t.defines.clone())
             .unwrap_or_default();
-        let defines_map: HashMap<String, Option<String>> = active_defines.iter().cloned().collect();
+        let mut defines_map: HashMap<String, Option<String>> = active_defines.iter().cloned().collect();
         let strict_macros = !defines_map.is_empty();
+        inject_target_builtin_defines(&mut defines_map, &model);
         let def_hash = hash_defines(&active_defines);
 
         let cached_map = load_cache(&cache_dir, def_hash);
@@ -609,6 +610,7 @@ impl WorkspaceEngine {
         let mut effective_defines: HashMap<String, Option<String>> =
             active_defines.iter().cloned().collect();
         let strict_macros = !effective_defines.is_empty();
+        inject_target_builtin_defines(&mut effective_defines, &self.model);
         // Keep `*conf*`/`*cfg*` header defines consistent with cold-start BFS
         // (skip `rel` itself so a config header never self-prunes `#ifndef` defaults/guards).
         for (h_rel, h_sum) in &self.summaries {
@@ -966,6 +968,14 @@ impl WorkspaceEngine {
         self.graph.inspect_type_layout(name)
     }
 
+    pub fn inspect_type_layout_with_arch(
+        &self,
+        name: &str,
+        arch_bits: Option<u8>,
+    ) -> Option<crate::types::TypeLayoutDto> {
+        self.graph.inspect_type_layout_with_arch(name, arch_bits)
+    }
+
     pub fn get_hover_info(
         &self,
         file_path: &str,
@@ -1015,6 +1025,34 @@ impl WorkspaceEngine {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_butterfly_slice_filtered(
+        &self,
+        center_symbol_id: &str,
+        upstream_depth: usize,
+        downstream_depth: usize,
+        max_nodes_per_side: usize,
+        include_bind_edges: bool,
+        extra_expanded_upstream: &[String],
+        extra_expanded_downstream: &[String],
+        exclude_name_substrings: &[String],
+        exclude_dir_prefixes: &[String],
+        exclude_external: bool,
+    ) -> Option<ButterflySliceResponse> {
+        self.graph.get_butterfly_slice_filtered(
+            center_symbol_id,
+            upstream_depth,
+            downstream_depth,
+            max_nodes_per_side,
+            include_bind_edges,
+            extra_expanded_upstream,
+            extra_expanded_downstream,
+            exclude_name_substrings,
+            exclude_dir_prefixes,
+            exclude_external,
+        )
+    }
+
     pub fn find_paths(
         &self,
         from_symbol_id: &str,
@@ -1043,15 +1081,27 @@ impl WorkspaceEngine {
         layer_overrides: &HashMap<String, ArchLayer>,
         su_text: Option<&str>,
     ) -> Result<FeatureChainResponse, String> {
+        self.get_feature_chain_with_budget(root_symbol_id, max_depth, layer_overrides, su_text, None)
+    }
+
+    pub fn get_feature_chain_with_budget(
+        &self,
+        root_symbol_id: &str,
+        max_depth: usize,
+        layer_overrides: &HashMap<String, ArchLayer>,
+        su_text: Option<&str>,
+        budget_override: Option<u32>,
+    ) -> Result<FeatureChainResponse, String> {
         let extra_su = su_text.map(parse_su_text).unwrap_or_default();
-        build_feature_chain(
+        crate::stack_porting::build_feature_chain_with_budget(
             &self.graph,
             &self.model,
             root_symbol_id,
             max_depth,
-            80,
+            120,
             layer_overrides,
             &extra_su,
+            budget_override,
         )
     }
 
@@ -1139,6 +1189,52 @@ fn to_workspace_rel(root_dir: &Path, abs: &Path) -> String {
         }
     }
     norm_abs
+}
+
+fn inject_target_builtin_defines(
+    defines: &mut HashMap<String, Option<String>>,
+    model: &WorkspaceProjectModel,
+) {
+    use crate::types::{CompilerFlavor, DomainProfile};
+    let Some(t) = model.active_target() else {
+        return;
+    };
+    let mut insert_if_absent = |k: &str, v: &str| {
+        defines
+            .entry(k.to_string())
+            .or_insert_with(|| Some(v.to_string()));
+    };
+    match t.compiler_flavor {
+        CompilerFlavor::Gcc | CompilerFlavor::KernelGcc => {
+            insert_if_absent("__GNUC__", "12");
+            insert_if_absent("__GNUC_MINOR__", "2");
+        }
+        CompilerFlavor::Clang | CompilerFlavor::Armclang => {
+            insert_if_absent("__clang__", "1");
+            insert_if_absent("__GNUC__", "4");
+        }
+        CompilerFlavor::Armcc => {
+            insert_if_absent("__CC_ARM", "1");
+        }
+        CompilerFlavor::IarArm | CompilerFlavor::IarRl78 => {
+            insert_if_absent("__ICCARM__", "1");
+        }
+        CompilerFlavor::Msvc => {
+            insert_if_absent("_MSC_VER", "1930");
+            insert_if_absent("_WIN32", "1");
+            if t.arch_bits >= 64 {
+                insert_if_absent("_WIN64", "1");
+            }
+        }
+        CompilerFlavor::Unknown => {}
+    }
+    if t.arch_bits == 32 && matches!(model.domain_profile, DomainProfile::EmbeddedMcu) {
+        insert_if_absent("__arm__", "1");
+    }
+    if matches!(model.domain_profile, DomainProfile::LinuxKernel) {
+        insert_if_absent("__KERNEL__", "1");
+        insert_if_absent("__linux__", "1");
+    }
 }
 
 fn is_header_path(rel: &str) -> bool {
@@ -3066,6 +3162,327 @@ void entry_boot() {
                 .values()
                 .any(|e| e.source == entry_id && e.target == fast_id),
             "Old fast_impl() branch must be pruned after my_cfg.h edit"
+        );
+    }
+
+    #[test]
+    fn test_p0_static_inline_header_fn_and_pointer_return_vs_global_fnptr() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("inc")).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+
+        fs::write(
+            root.join("inc/ll_gpio.h"),
+            r#"#pragma once
+static inline void ll_gpio_toggle(int pin) {
+    (void)pin;
+}
+void *alloc_packet(int n);
+extern void (*g_rx_hook)(int);
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("src/other.c"),
+            r#"static void tu_private_helper(void) {}
+void other_entry(void) { tu_private_helper(); }
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("src/app.c"),
+            r#"#include "ll_gpio.h"
+void (*g_rx_hook)(int) = 0;
+void my_rx_handler(int x) { (void)x; }
+void *alloc_packet(int n) { (void)n; return 0; }
+void app_init(void) {
+    g_rx_hook = my_rx_handler;
+}
+void app_run(void) {
+    ll_gpio_toggle(5);
+    alloc_packet(16);
+    g_rx_hook(1);
+}
+"#,
+        )
+        .unwrap();
+
+        let (model, cache_dir, _) = WorkspaceEngine::prepare_model(root, None, None, Some(32));
+        let (engine, _) = WorkspaceEngine::build_from_model(model, cache_dir, |_| {});
+
+        let app_run_id = engine
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.name == "app_run")
+            .expect("app_run")
+            .id
+            .clone();
+        let ll_id = engine
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.name == "ll_gpio_toggle")
+            .expect("ll_gpio_toggle")
+            .id
+            .clone();
+        let rx_id = engine
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.name == "my_rx_handler")
+            .expect("my_rx_handler")
+            .id
+            .clone();
+
+        assert!(
+            engine
+                .graph
+                .edges
+                .values()
+                .any(|e| e.source == app_run_id && e.target == ll_id),
+            "static inline function in header must be visible across translation units"
+        );
+        assert!(
+            !engine.graph.globals_by_name.contains_key("alloc_packet"),
+            "pointer-returning function declaration `void *alloc_packet(int)` must NOT pollute globals"
+        );
+        assert!(
+            engine.graph.globals_by_name.contains_key("g_rx_hook"),
+            "global function pointer `void (*g_rx_hook)(int)` must be registered as GlobalVarSummary"
+        );
+        assert!(
+            engine
+                .graph
+                .edges
+                .values()
+                .any(|e| e.source == app_run_id && e.target == rx_id),
+            "calling global function pointer g_rx_hook(1) must link to my_rx_handler"
+        );
+    }
+
+    #[test]
+    fn test_p0_strict_macro_keeps_builtin_and_anon_union_abi_and_safe_porting() {
+        // UNC / WSL path normalization
+        let unc = crate::project_db::normalize_slash(Path::new(r"\\?\UNC\wsl.localhost\Ubuntu\home\proj"));
+        assert_eq!(unc, "//wsl.localhost/Ubuntu/home/proj");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("app");
+        let ext_sdk = tmp.path().join("ext_sdk");
+        let out_port = tmp.path().join("port_out");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&ext_sdk).unwrap();
+
+        let sdk_h = ext_sdk.join("sdk_hal.h");
+        let sdk_orig = "#pragma once\nstatic inline void sdk_ping(void) {}\n";
+        fs::write(&sdk_h, sdk_orig).unwrap();
+
+        fs::write(
+            root.join("CMakeLists.txt"),
+            format!(
+                "add_compile_definitions(CONFIG_FEATURE_A=1)\ninclude_directories(\"{}\")\n",
+                ext_sdk.to_string_lossy().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("pkt.cpp"),
+            r#"#include "sdk_hal.h"
+#define MAX_PAYLOAD 64
+struct Packet {
+    uint8_t tag;
+    union {
+        uint32_t raw;
+        uint8_t bytes[4];
+    };
+    uint8_t data[MAX_PAYLOAD];
+    uint64_t ts;
+};
+#if defined(__cplusplus)
+void cpp_only_alive(void) {
+    struct Packet p;
+    (void)p;
+    sdk_ping();
+}
+#endif
+"#,
+        )
+        .unwrap();
+
+        let (model, cache_dir, _) = WorkspaceEngine::prepare_model(&root, None, None, Some(32));
+        let (engine, _) = WorkspaceEngine::build_from_model(model, cache_dir, |_| {});
+
+        let cpp_fn = engine
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.name == "cpp_only_alive")
+            .expect("defined(__cplusplus) must NOT be pruned even when project defines exist");
+
+        // Stack frame must account for `MAX_PAYLOAD` (64B) via const_map, not fallback to 1B!
+        assert!(
+            cpp_fn.stack_bytes >= 80,
+            "Packet stack size should reflect MAX_PAYLOAD=64; got {}B",
+            cpp_fn.stack_bytes
+        );
+
+        // Anonymous union must not be flattened into sequential fields (raw + bytes[4] overlap at 4B, not 8B)
+        // AAPCS32 aligns uint64_t `ts` to 8 bytes!
+        let layout32 = engine
+            .inspect_type_layout_with_arch("Packet", Some(32))
+            .expect("Packet layout 32-bit");
+        let ts_field = layout32.fields.iter().find(|f| f.name == "ts").expect("ts field");
+        assert_eq!(ts_field.align_bytes, 8, "AAPCS32 must align uint64_t to 8 bytes");
+        assert_eq!(ts_field.offset_bytes % 8, 0);
+        let union_field = layout32
+            .fields
+            .iter()
+            .find(|f| f.name == "<anonymous union>")
+            .expect("anonymous union preserved");
+        assert_eq!(union_field.size_bytes, 4, "anonymous union should overlap raw & bytes[4] in 4 bytes");
+
+        // Safe porting bundle export: external SDK file must NEVER be truncated or overwrite itself
+        let bundle = engine
+            .export_porting_bundle(&cpp_fn.id, &HashMap::new(), Some(&out_port))
+            .expect("porting bundle");
+        assert!(bundle.ok);
+        assert_eq!(
+            fs::read_to_string(&sdk_h).unwrap(),
+            sdk_orig,
+            "External SDK file must remain untouched after porting export"
+        );
+    }
+
+    #[test]
+    fn test_p1_multihop_ops_chain_cpp_qt_containers_and_embedded_macros() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        fs::write(
+            root.join("drv.h"),
+            r#"#pragma once
+extern int g_shared_cnt;
+struct file_ops {
+    int (*read)(int fd);
+};
+struct my_dev {
+    struct file_ops *ops;
+};
+#define M_LVL2() real_hw_io()
+#define M_LVL1() M_LVL2()
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("drv.c"),
+            r#"#include "drv.h"
+int g_shared_cnt = 0;
+static int s_local_flag = 0;
+
+void real_hw_io(void) {}
+int drv_read_impl(int fd) {
+    g_shared_cnt |= fd;
+    s_local_flag = 1;
+    M_LVL1();
+    return g_shared_cnt;
+}
+
+static struct file_ops s_fops = { drv_read_impl };
+
+void work_cb(void) { real_hw_io(); }
+DECLARE_WORK(my_work, work_cb);
+
+void dispatch_read(struct my_dev *dev) {
+    dev->ops->read(1);
+}
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("other_mod.c"),
+            r#"static int s_local_flag = 0;
+void other_IRQHandler(void) { s_local_flag = 2; }
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("cpp_mod.cpp"),
+            r#"class Sensor {
+public:
+    void sample() {}
+};
+template<typename T>
+class Box {
+public:
+    void push(T v) { (void)v; }
+};
+void run_cpp(QSharedPointer<Sensor> sp, std::vector<Sensor*> items) {
+    sp->sample();
+    for (auto &it : items) {
+        it->sample();
+    }
+    Box<int> b;
+    b.push(42);
+}
+"#,
+        )
+        .unwrap();
+
+        let (model, cache_dir, _) = WorkspaceEngine::prepare_model(root, None, None, Some(32));
+        let (engine, _) = WorkspaceEngine::build_from_model(model, cache_dir, |_| {});
+
+        let dispatch_id = engine.graph.nodes.values().find(|n| n.name == "dispatch_read").unwrap().id.clone();
+        let read_impl_id = engine.graph.nodes.values().find(|n| n.name == "drv_read_impl").unwrap().id.clone();
+        let hw_io_id = engine.graph.nodes.values().find(|n| n.name == "real_hw_io").unwrap().id.clone();
+        let work_cb_id = engine.graph.nodes.values().find(|n| n.name == "work_cb").unwrap().id.clone();
+        let run_cpp_id = engine.graph.nodes.values().find(|n| n.name == "run_cpp").unwrap().id.clone();
+        let sample_id = engine.graph.nodes.values().find(|n| n.name == "sample").unwrap().id.clone();
+        let push_id = engine.graph.nodes.values().find(|n| n.name == "push").unwrap().id.clone();
+
+        // Multi-hop `dev->ops->read(1)` + positional struct initializer `{ drv_read_impl }`
+        assert!(
+            engine.graph.edges.values().any(|e| e.source == dispatch_id && e.target == read_impl_id),
+            "Multi-hop dev->ops->read() should resolve to drv_read_impl"
+        );
+        // 2-hop macro penetration `M_LVL1() -> M_LVL2() -> real_hw_io()`
+        assert!(
+            engine.graph.edges.values().any(|e| e.source == read_impl_id && e.target == hw_io_id),
+            "Multi-level macro expansion M_LVL1 -> M_LVL2 -> real_hw_io should link"
+        );
+        // Top-level DECLARE_WORK macro
+        assert!(
+            engine.graph.edges.values().any(|e| e.target == work_cb_id && e.source.starts_with("virt:work:")),
+            "DECLARE_WORK should create virtual workqueue edge to work_cb"
+        );
+        // QSharedPointer + range-for container + template class `Box<int>`
+        assert!(
+            engine.graph.edges.values().any(|e| e.source == run_cpp_id && e.target == sample_id),
+            "QSharedPointer & range-for should link to Sensor::sample"
+        );
+        assert!(
+            engine.graph.edges.values().any(|e| e.source == run_cpp_id && e.target == push_id),
+            "Template class instance Box<int>::push should link to Box::push"
+        );
+
+        // Global var: prefer non-extern definition in drv.c + compound assignment records both read & write + access_lines
+        let gv = engine.inspect_global_var("g_shared_cnt").expect("g_shared_cnt");
+        assert!(gv.file.ends_with("drv.c"), "Non-extern definition must beat extern declaration; got {}", gv.file);
+        assert!(gv.writers.iter().any(|w| w.name == "drv_read_impl" && !w.access_lines.is_empty()));
+        assert!(gv.readers.iter().any(|r| r.name == "drv_read_impl" && !r.access_lines.is_empty()));
+
+        // Static global isolation: s_local_flag in drv.c must NOT report cross-file writer from other_mod.c
+        let sgv = engine.inspect_global_var("s_local_flag").expect("s_local_flag");
+        assert!(
+            sgv.writers.iter().all(|w| w.file == sgv.file),
+            "Static global variable must isolate writers to defining file"
         );
     }
 }

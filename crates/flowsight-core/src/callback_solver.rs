@@ -110,42 +110,57 @@ where
                 let Some(target_id) = resolve_callee(&summary.rel_file, &b.target_fn, None, None) else {
                     continue;
                 };
+                // Resolve positional initializer `[idx]` against struct TypeDefSummary field list
+                let resolved_field: String = if b.field.starts_with('[') && b.field.ends_with(']') {
+                    b.field[1..b.field.len() - 1]
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|idx| {
+                            type_map
+                                .get(&g.base_type)
+                                .and_then(|td| td.fields.get(idx))
+                                .map(|f| f.name.clone())
+                        })
+                        .unwrap_or_else(|| b.field.clone())
+                } else {
+                    b.field.clone()
+                };
                 let binding = CallbackBinding {
                     target_symbol_id: target_id.clone(),
                     target_name: b.target_fn.clone(),
                     origin_file: summary.rel_file.clone(),
                     origin_line: b.line,
-                    hop_chain: vec![format!("{}.{}", g.name, b.field)],
+                    hop_chain: vec![format!("{}.{}", g.name, resolved_field)],
                 };
                 if !g.base_type.is_empty() {
                     push_slot(
                         &mut slot_values,
-                        SlotKey::StructField(g.base_type.clone(), b.field.clone()),
+                        SlotKey::StructField(g.base_type.clone(), resolved_field.clone()),
                         binding.clone(),
                     );
                 }
                 push_slot(
                     &mut slot_values,
-                    SlotKey::VarField(g.name.clone(), b.field.clone()),
+                    SlotKey::VarField(g.name.clone(), resolved_field.clone()),
                     binding.clone(),
                 );
                 push_slot(
                     &mut slot_values,
-                    SlotKey::FieldOnly(b.field.clone()),
+                    SlotKey::FieldOnly(resolved_field.clone()),
                     binding,
                 );
 
                 // Synthesize virtual framework/kernel bus trigger for standard driver ops tables
-                if is_kernel_or_framework_ops(&g.base_type, &b.field) {
-                    let virt_id = format!("virt:ops:{}.{}", g.base_type, b.field);
-                    let virt_name = format!("{}.{}", g.base_type, b.field);
+                if is_kernel_or_framework_ops(&g.base_type, &resolved_field) {
+                    let virt_id = format!("virt:ops:{}.{}", g.base_type, resolved_field);
+                    let virt_name = format!("{}.{}", g.base_type, resolved_field);
                     add_virt_at(
                         &virt_id,
                         &virt_name,
                         &format!("/* Framework/Kernel Callback */ (*{})()", virt_name),
                         &summary.rel_file,
                         b.line,
-                        &format!("由结构体操作表 {} ({}.{}) 自动派发", g.base_type, g.name, b.field),
+                        &format!("由结构体操作表 {} ({}.{}) 自动派发", g.base_type, g.name, resolved_field),
                         false,
                     );
                     push_edge(SolvedCallbackEdge {
@@ -153,11 +168,11 @@ where
                         target_id,
                         kind: EdgeKind::OpsTable,
                         relation_type: EdgeRelationType::InvokeCb,
-                        label: format!("{}.{} = {}", g.name, b.field, b.target_fn),
-                        registered_at: Some(format!("{}:{} ({}.{})", summary.rel_file, b.line, g.name, b.field)),
+                        label: format!("{}.{} = {}", g.name, resolved_field, b.target_fn),
+                        registered_at: Some(format!("{}:{} ({}.{})", summary.rel_file, b.line, g.name, resolved_field)),
                         call_site_line: Some(b.line),
                         call_site_file: Some(summary.rel_file.clone()),
-                        call_site_expr: Some(format!(".{} = {}", b.field, b.target_fn)),
+                        call_site_expr: Some(format!(".{} = {}", resolved_field, b.target_fn)),
                         conditions: Vec::new(),
                     });
                 }
@@ -165,11 +180,153 @@ where
         }
     }
 
+    let mut work_slots: HashMap<String, Vec<(String, String, usize, String)>> = HashMap::new(); // work_var -> [(fn_id, fn_name, line, file)]
+    let mut timer_slots: HashMap<String, Vec<(String, String, usize, String)>> = HashMap::new();
+
+    // Seed top-level embedded/kernel registration macros (`DECLARE_WORK`, `DEFINE_TIMER`,
+    // `K_THREAD_DEFINE`, `NRF_SDH_*_OBSERVER`, etc.)
+    for summary in summaries.values() {
+        for mc in &summary.top_level_macros {
+            match mc.macro_name.as_str() {
+                "DECLARE_WORK" | "DECLARE_DELAYED_WORK" => {
+                    if let (Some(wvar), Some(fn_name)) = (mc.args.first(), mc.args.get(1)) {
+                        if let Some(tid) = resolve_callee(&summary.rel_file, fn_name, None, None) {
+                            work_slots.entry(wvar.clone()).or_default().push((
+                                tid.clone(),
+                                fn_name.clone(),
+                                mc.line,
+                                summary.rel_file.clone(),
+                            ));
+                            let vid = format!("virt:work:{}", wvar);
+                            add_virt_at(
+                                &vid,
+                                &format!("Workqueue {}", wvar),
+                                &format!("/* Static Work */ {}({}, {})", mc.macro_name, wvar, fn_name),
+                                &summary.rel_file,
+                                mc.line,
+                                &format!("静态工作队列 {} 回调", wvar),
+                                false,
+                            );
+                            push_edge(SolvedCallbackEdge {
+                                source_id: vid,
+                                target_id: tid,
+                                kind: EdgeKind::AsyncCallback,
+                                relation_type: EdgeRelationType::InvokeCb,
+                                label: format!("{}({})", mc.macro_name, wvar),
+                                registered_at: Some(format!("{}:{}", summary.rel_file, mc.line)),
+                                call_site_line: Some(mc.line),
+                                call_site_file: Some(summary.rel_file.clone()),
+                                call_site_expr: Some(format!("{}({}, {})", mc.macro_name, wvar, fn_name)),
+                                conditions: Vec::new(),
+                            });
+                        }
+                    }
+                }
+                "DEFINE_TIMER" | "DECLARE_TASKLET" => {
+                    if let (Some(tvar), Some(fn_name)) = (mc.args.first(), mc.args.get(1)) {
+                        if let Some(tid) = resolve_callee(&summary.rel_file, fn_name, None, None) {
+                            timer_slots.entry(tvar.clone()).or_default().push((
+                                tid.clone(),
+                                fn_name.clone(),
+                                mc.line,
+                                summary.rel_file.clone(),
+                            ));
+                            let vid = format!("virt:timer:{}", tvar);
+                            add_virt_at(
+                                &vid,
+                                &format!("Timer/Tasklet {}", tvar),
+                                &format!("/* Static Timer */ {}({}, {})", mc.macro_name, tvar, fn_name),
+                                &summary.rel_file,
+                                mc.line,
+                                &format!("静态定时器/Tasklet {} 回调", tvar),
+                                true,
+                            );
+                            push_edge(SolvedCallbackEdge {
+                                source_id: vid,
+                                target_id: tid,
+                                kind: EdgeKind::AsyncCallback,
+                                relation_type: EdgeRelationType::InvokeCb,
+                                label: format!("{}({})", mc.macro_name, tvar),
+                                registered_at: Some(format!("{}:{}", summary.rel_file, mc.line)),
+                                call_site_line: Some(mc.line),
+                                call_site_file: Some(summary.rel_file.clone()),
+                                call_site_expr: Some(format!("{}({}, {})", mc.macro_name, tvar, fn_name)),
+                                conditions: Vec::new(),
+                            });
+                        }
+                    }
+                }
+                "K_THREAD_DEFINE" => {
+                    // K_THREAD_DEFINE(name, stack_size, entry, p1, p2, p3, prio, opts, delay)
+                    if let (Some(tname), Some(stack_expr), Some(entry_fn)) =
+                        (mc.args.first(), mc.args.get(1), mc.args.get(2))
+                    {
+                        if let Some(tid) = resolve_callee(&summary.rel_file, entry_fn, None, None) {
+                            if let Ok(sb) = stack_expr.trim().parse::<u32>() {
+                                rtos_task_stacks.insert(tid.clone(), sb);
+                            }
+                            let vid = format!("virt:rtos_task:{}", tname);
+                            add_virt_at(
+                                &vid,
+                                &format!("Zephyr Thread {}", tname),
+                                &format!("/* K_THREAD_DEFINE */ {}", entry_fn),
+                                &summary.rel_file,
+                                mc.line,
+                                &format!("Zephyr 静态线程 {} 入口", tname),
+                                false,
+                            );
+                            push_edge(SolvedCallbackEdge {
+                                source_id: vid,
+                                target_id: tid,
+                                kind: EdgeKind::AsyncCallback,
+                                relation_type: EdgeRelationType::InvokeCb,
+                                label: format!("K_THREAD_DEFINE({})", tname),
+                                registered_at: Some(format!("{}:{}", summary.rel_file, mc.line)),
+                                call_site_line: Some(mc.line),
+                                call_site_file: Some(summary.rel_file.clone()),
+                                call_site_expr: Some(format!("K_THREAD_DEFINE({}, {}, ...)", tname, entry_fn)),
+                                conditions: Vec::new(),
+                            });
+                        }
+                    }
+                }
+                "NRF_SDH_BLE_OBSERVER" | "NRF_SDH_SOC_OBSERVER" => {
+                    // NRF_SDH_BLE_OBSERVER(name, prio, handler, context)
+                    if let (Some(oname), Some(handler)) = (mc.args.first(), mc.args.get(2)) {
+                        if let Some(tid) = resolve_callee(&summary.rel_file, handler, None, None) {
+                            let vid = format!("virt:ble_obs:{}", oname);
+                            add_virt_at(
+                                &vid,
+                                &format!("SoftDevice Observer {}", oname),
+                                &format!("/* {} */ {}", mc.macro_name, handler),
+                                &summary.rel_file,
+                                mc.line,
+                                &format!("SoftDevice 事件观察者 {}", oname),
+                                true,
+                            );
+                            push_edge(SolvedCallbackEdge {
+                                source_id: vid,
+                                target_id: tid,
+                                kind: EdgeKind::AsyncCallback,
+                                relation_type: EdgeRelationType::InvokeCb,
+                                label: format!("{}({})", mc.macro_name, oname),
+                                registered_at: Some(format!("{}:{}", summary.rel_file, mc.line)),
+                                call_site_line: Some(mc.line),
+                                call_site_file: Some(summary.rel_file.clone()),
+                                call_site_expr: Some(format!("{}({}, ...)", mc.macro_name, oname)),
+                                conditions: Vec::new(),
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     // ------------------------------------------------------------------------
     // 2. Seed Hop-0 call arguments, direct slot writes & RTOS/Linux async primitives
     // ------------------------------------------------------------------------
-    let mut work_slots: HashMap<String, Vec<(String, String, usize, String)>> = HashMap::new(); // work_var -> [(fn_id, fn_name, line, file)]
-    let mut timer_slots: HashMap<String, Vec<(String, String, usize, String)>> = HashMap::new();
 
     for (caller_id, func) in func_map {
         // Seed direct call arguments that pass a function identifier
@@ -474,6 +631,20 @@ where
             if let Some(p_idx) = ic.callee_param_index {
                 if let Some(bs) = param_values.get(&(caller_id.clone(), p_idx)) {
                     bindings.extend(bs.iter().cloned());
+                }
+            }
+            if bindings.is_empty() {
+                // Multi-hop member chain resolution: e.g. `dev->ops->read()` resolves
+                // `dev` -> `my_dev`, `.ops` -> `file_operations`, then hits `StructField("file_operations", "read")`.
+                if let Some(ref fld) = ic.field {
+                    if let Some(chain_ty) = infer_expr_var_type(&ic.receiver, func, type_map, all_bases) {
+                        let clean_ty = chain_ty.split('<').next().unwrap_or(&chain_ty).trim();
+                        if let Some(bs) = slot_values.get(&SlotKey::StructField(clean_ty.to_string(), fld.clone())) {
+                            if !bs.is_empty() {
+                                bindings.extend(bs.iter().cloned());
+                            }
+                        }
+                    }
                 }
             }
             if bindings.is_empty() {
@@ -1059,48 +1230,103 @@ fn clean_work_var_name(raw: &str) -> String {
         .to_string()
 }
 
+fn lookup_member_field_type(
+    owner_type: &str,
+    field_name: &str,
+    type_map: &HashMap<String, TypeDefSummary>,
+    all_bases: &HashMap<String, Vec<String>>,
+) -> Option<String> {
+    let base_clean = owner_type.split('<').next().unwrap_or(owner_type).trim();
+    let short_cls = base_clean.rsplit("::").next().unwrap_or(base_clean);
+    let mut visited = HashSet::new();
+    let mut cur = short_cls.to_string();
+    for _ in 0..4 {
+        if !visited.insert(cur.clone()) {
+            break;
+        }
+        if let Some(td) = type_map.get(&cur).or_else(|| type_map.get(base_clean)) {
+            if let crate::types::TypeKind::TypedefAlias(ref target) = td.kind {
+                cur = target.rsplit("::").next().unwrap_or(target).to_string();
+                continue;
+            }
+            if let Some(f) = td.fields.iter().find(|f| f.name == field_name) {
+                return Some(f.base_type.clone());
+            }
+            break;
+        }
+        break;
+    }
+    if let Some(bases) = all_bases.get(short_cls) {
+        for b in bases {
+            if let Some(td) = type_map.get(b) {
+                if let Some(f) = td.fields.iter().find(|f| f.name == field_name) {
+                    return Some(f.base_type.clone());
+                }
+            }
+        }
+    }
+    None
+}
+
 fn infer_expr_var_type(
     raw_expr: &str,
     func: &FuncSummary,
     type_map: &HashMap<String, TypeDefSummary>,
     all_bases: &HashMap<String, Vec<String>>,
 ) -> Option<String> {
-    let trimmed = raw_expr.trim().trim_start_matches('&').trim();
+    let mut trimmed = raw_expr
+        .trim()
+        .trim_start_matches('&')
+        .trim_start_matches('*')
+        .trim();
+    while trimmed.starts_with('(') && trimmed.ends_with(')') && trimmed.len() >= 2 {
+        trimmed = trimmed[1..trimmed.len() - 1].trim();
+    }
+    // Strip trailing smart-pointer `.get()` / `.data()`
+    for suf in [".get()", "->get()", ".data()", "->data()"] {
+        if let Some(stripped) = trimmed.strip_suffix(suf) {
+            trimmed = stripped.trim();
+        }
+    }
     if trimmed == "this" {
         return func.class_name.clone();
     }
-    let var_name = trimmed
-        .strip_prefix("this->")
-        .unwrap_or(trimmed)
-        .trim();
-    if let Some(p) = func.params.iter().find(|p| p.name == var_name) {
-        if let Some(ref tn) = p.type_name {
-            return Some(tn.clone());
-        }
+
+    // Split chained member expressions like `this->ui->btn` or `dev->ops`
+    let normalized = trimmed.replace("->", ".");
+    let segments: Vec<&str> = normalized
+        .split('.')
+        .map(|s| s.split('[').next().unwrap_or(s).trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segments.is_empty() {
+        return None;
     }
-    if let Some(ld) = func.local_decls.iter().find(|d| d.name == var_name) {
-        if !ld.base_type.is_empty() {
-            return Some(ld.base_type.clone());
+
+    let (first, rest) = (segments[0], &segments[1..]);
+    let mut cur_type: Option<String> = if first == "this" {
+        func.class_name.clone()
+    } else if let Some(p) = func.params.iter().find(|p| p.name == first) {
+        p.type_name.clone()
+    } else if let Some(ld) = func.local_decls.iter().find(|d| d.name == first) {
+        if ld.base_type.is_empty() {
+            None
+        } else {
+            Some(ld.base_type.clone())
         }
+    } else if let Some(ref cls) = func.class_name {
+        lookup_member_field_type(cls, first, type_map, all_bases)
+    } else {
+        None
+    };
+
+    for seg in rest {
+        let Some(owner) = cur_type else {
+            return None;
+        };
+        cur_type = lookup_member_field_type(&owner, seg, type_map, all_bases);
     }
-    if let Some(ref cls) = func.class_name {
-        let short_cls = cls.rsplit("::").next().unwrap_or(cls);
-        if let Some(td) = type_map.get(short_cls).or_else(|| type_map.get(cls)) {
-            if let Some(f) = td.fields.iter().find(|f| f.name == var_name) {
-                return Some(f.base_type.clone());
-            }
-        }
-        if let Some(bases) = all_bases.get(short_cls) {
-            for b in bases {
-                if let Some(td) = type_map.get(b) {
-                    if let Some(f) = td.fields.iter().find(|f| f.name == var_name) {
-                        return Some(f.base_type.clone());
-                    }
-                }
-            }
-        }
-    }
-    None
+    cur_type
 }
 
 fn parse_qt4_macro_method(raw: &str, macro_name: &str) -> Option<String> {

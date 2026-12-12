@@ -7,9 +7,18 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-const CACHE_FORMAT_VERSION: u32 = 6;
-const CACHE_FILENAME: &str = "index_v6.bin";
-const CACHE_TMP_FILENAME: &str = "index_v6.bin.tmp";
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const CACHE_FORMAT_VERSION: u32 = 7;
+static TMP_CACHE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn cache_filename_for_hash(defines_hash: [u8; 32]) -> String {
+    let hex_prefix: String = defines_hash[..4]
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect();
+    format!("index_v{}_{}.bin", CACHE_FORMAT_VERSION, hex_prefix)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceCacheBlob {
@@ -78,7 +87,7 @@ pub fn hash_defines(defines: &[(String, Option<String>)]) -> [u8; 32] {
 }
 
 pub fn load_cache(cache_dir: &Path, expected_defines_hash: [u8; 32]) -> HashMap<String, FileSymbolSummary> {
-    let cache_file = cache_dir.join(CACHE_FILENAME);
+    let cache_file = cache_dir.join(cache_filename_for_hash(expected_defines_hash));
     let Ok(bytes) = fs::read(&cache_file) else {
         return HashMap::new();
     };
@@ -139,11 +148,15 @@ fn write_cache_blob(
     };
     let encoded =
         bincode::serialize(&blob).map_err(|e| format!("Failed to serialize cache: {}", e))?;
-    let cache_file = cache_dir.join(CACHE_FILENAME);
-    let tmp_file = cache_dir.join(CACHE_TMP_FILENAME);
+    let cache_name = cache_filename_for_hash(defines_hash);
+    let cache_file = cache_dir.join(&cache_name);
+    let seq = TMP_CACHE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_file = cache_dir.join(format!("{}.{}.{}.tmp", cache_name, std::process::id(), seq));
     fs::write(&tmp_file, encoded).map_err(|e| format!("Failed to write tmp cache: {}", e))?;
-    fs::rename(&tmp_file, &cache_file)
-        .map_err(|e| format!("Failed to commit cache file: {}", e))?;
+    if let Err(e) = fs::rename(&tmp_file, &cache_file) {
+        let _ = fs::remove_file(&tmp_file);
+        return Err(format!("Failed to commit cache file: {}", e));
+    }
     Ok(())
 }
 

@@ -10,7 +10,7 @@ use crate::types::{
 use regex::Regex;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 fn insert_su_line(map: &mut HashMap<String, u32>, line: &str, re_cpp: &Regex, re_simple: &Regex) {
@@ -39,30 +39,52 @@ fn insert_su_line(map: &mut HashMap<String, u32>, line: &str, re_cpp: &Regex, re
     }
 }
 
-/// Scan `.su` (GCC `-fstack-usage`) files inside the workspace / build directory.
+/// Scan `.su` (GCC `-fstack-usage`) and Keil ARMCC/ARMCLANG `.htm` callgraph stack reports
+/// inside the workspace and deep build directories (CMake/Zephyr/ESP-IDF/PlatformIO `.pio`).
 pub fn scan_su_stack_usage_files(root: &Path) -> HashMap<String, u32> {
     let mut map = HashMap::new();
     let re_cpp = Regex::new(r":\d+:\d+:(.+?)\s+(\d+)\s+(?:static|dynamic|bounded)").unwrap();
     let re_simple = Regex::new(r":([a-zA-Z_]\w*)\s+(\d+)\s+(?:static|dynamic|bounded)").unwrap();
+    let re_keil_htm = Regex::new(
+        r"(?i)<strong[^>]*><a[^>]*></a>\s*([a-zA-Z_][\w:]*)\s*</strong>\s*\([^)]*Stack size\s+(\d+)\s+bytes",
+    )
+    .unwrap();
 
     for entry in WalkDir::new(root)
-        .max_depth(5)
+        .max_depth(10)
         .into_iter()
         .filter_entry(|e| {
             let name = e.file_name().to_string_lossy();
             e.depth() == 0
                 || !e.file_type().is_dir()
-                || (!name.starts_with('.') && name != "node_modules" && name != "target")
+                || ((name == ".pio" || name == ".build" || !name.starts_with('.'))
+                    && name != "node_modules"
+                    && name != "target")
         })
         .flatten()
     {
         if !entry.file_type().is_file() {
             continue;
         }
-        if entry.path().extension().and_then(|s| s.to_str()) == Some("su") {
+        let ext = entry
+            .path()
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        if ext.as_deref() == Some("su") {
             if let Some(txt) = read_text_auto(entry.path()) {
                 for line in txt.lines() {
                     insert_su_line(&mut map, line, &re_cpp, &re_simple);
+                }
+            }
+        } else if ext.as_deref() == Some("htm") {
+            if let Some(txt) = read_text_auto(entry.path()) {
+                if txt.contains("Static Call Graph") || txt.contains("Stack size") {
+                    for caps in re_keil_htm.captures_iter(&txt) {
+                        if let Ok(bytes) = caps[2].parse::<u32>() {
+                            map.insert(caps[1].to_string(), bytes);
+                        }
+                    }
                 }
             }
         }
@@ -89,6 +111,29 @@ pub fn build_feature_chain(
     max_nodes: usize,
     layer_overrides: &HashMap<String, ArchLayer>,
     extra_su_stacks: &HashMap<String, u32>,
+) -> Result<FeatureChainResponse, String> {
+    build_feature_chain_with_budget(
+        graph,
+        model,
+        root_symbol_id,
+        max_depth,
+        max_nodes,
+        layer_overrides,
+        extra_su_stacks,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_feature_chain_with_budget(
+    graph: &SymbolGraph,
+    model: &WorkspaceProjectModel,
+    root_symbol_id: &str,
+    max_depth: usize,
+    max_nodes: usize,
+    layer_overrides: &HashMap<String, ArchLayer>,
+    extra_su_stacks: &HashMap<String, u32>,
+    budget_override: Option<u32>,
 ) -> Result<FeatureChainResponse, String> {
     let root_node = graph
         .nodes
@@ -143,6 +188,7 @@ pub fn build_feature_chain(
             }
             if let Some(&su_b) = extra_su_stacks.get(&n.name) {
                 n.stack_bytes = su_b;
+                n.stack_is_su = true;
             }
             Some(n)
         })
@@ -166,6 +212,7 @@ pub fn build_feature_chain(
         &node_map,
         &edges,
         extra_su_stacks.len(),
+        budget_override,
     );
 
     let (porting_boundary, data_relays) =
@@ -191,6 +238,7 @@ pub fn build_feature_chain(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_stack_metrics(
     graph: &SymbolGraph,
     model: &WorkspaceProjectModel,
@@ -199,6 +247,7 @@ fn compute_stack_metrics(
     node_map: &HashMap<String, SymbolNodeDto>,
     edges: &[crate::types::RelationEdgeDto],
     extra_su_cnt: usize,
+    budget_override: Option<u32>,
 ) -> StackMetricsDto {
     let mut adj: HashMap<String, Vec<&crate::types::RelationEdgeDto>> = HashMap::new();
     for id in node_ids {
@@ -379,7 +428,7 @@ fn compute_stack_metrics(
     let rtos_stk = graph.rtos_task_stacks.get(root_id).copied();
     let is_rtos = rtos_stk.is_some() || !os_apis_used.is_empty();
 
-    let (runtime_req, stack_kind, budget_bytes, budget_label) =
+    let (runtime_req, stack_kind, default_budget_bytes, default_budget_label) =
         if graph.domain_profile == DomainProfile::LinuxKernel {
             (
                 "LINUX_KERNEL_CONTEXT".to_string(),
@@ -411,6 +460,10 @@ fn compute_stack_metrics(
                 src,
             )
         };
+    let (budget_bytes, budget_label) = match budget_override.filter(|&b| b > 0) {
+        Some(custom) => (custom, format!("自定义栈预算 ({} B)", custom)),
+        None => (default_budget_bytes, default_budget_label),
+    };
 
     let usage_pct = ((best.stack as f64 / budget_bytes.max(1) as f64) * 1000.0).round() / 10.0;
     let overflow_risk = if !rec_nodes.is_empty() || usage_pct >= 85.0 {
@@ -422,6 +475,15 @@ fn compute_stack_metrics(
     }
     .to_string();
 
+    let chain_su_calibrated = node_ids
+        .iter()
+        .filter(|id| {
+            node_map
+                .get(*id)
+                .map(|n| n.stack_is_su)
+                .unwrap_or(false)
+        })
+        .count();
     let has_rec = !rec_nodes.is_empty();
     StackMetricsDto {
         max_stack_bytes: best.stack,
@@ -439,7 +501,7 @@ fn compute_stack_metrics(
         budget_source_label: budget_label,
         budget_usage_percent: usage_pct,
         overflow_risk,
-        su_calibrated_count: graph.su_calibrated_count + extra_su_cnt,
+        su_calibrated_count: chain_su_calibrated.max(extra_su_cnt),
     }
 }
 
@@ -543,11 +605,13 @@ fn compute_porting_boundary(
     for gname in used_globals {
         if let Some(g) = graph.globals_by_name.get(&gname) {
             let mut visited = HashSet::new();
-            let elem = crate::ast_parser::sizeof_c_type(
+            let elem = crate::ast_parser::sizeof_c_type_with_consts(
                 &g.base_type,
                 g.is_ptr,
                 graph.arch_bits,
+                graph.target_abi,
                 &graph.type_map,
+                &graph.const_map,
                 &mut visited,
             );
             let cnt: u32 = g
@@ -661,10 +725,11 @@ fn extract_state_machines(
             .iter()
             .map(|case_name| {
                 let mut triggered = Vec::new();
+                let exact_case_cond = format!("case {}", case_name);
                 for e in &fn_edges {
                     if e.conditions
                         .iter()
-                        .any(|c| c.contains(case_name))
+                        .any(|c| c == &exact_case_cond || c == case_name)
                         && !triggered.contains(&e.target)
                     {
                         triggered.push(e.target.clone());
@@ -746,8 +811,8 @@ pub fn generate_porting_bundle(
         graph,
         model,
         root_symbol_id,
-        6,
-        64,
+        12,
+        512,
         layer_overrides,
         &HashMap::new(),
     )?;
@@ -780,7 +845,10 @@ pub fn generate_porting_bundle(
                 .signature
                 .replace("__WEAK ", "")
                 .replace("__weak ", "")
-                .replace("static ", "");
+                .replace("extern ", "")
+                .replace("static ", "")
+                .replace("__inline ", "")
+                .replace("inline ", "");
             let is_void = clean_sig.trim_start().starts_with("void ")
                 && !clean_sig.trim_start().starts_with("void *");
             format!(
@@ -856,15 +924,34 @@ pub fn generate_porting_bundle(
     let mut exported_dir_str = None;
     if let Some(dest_dir) = export_dir {
         fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
+        let dest_canon = fs::canonicalize(dest_dir).unwrap_or_else(|_| dest_dir.to_path_buf());
         for cf in &chain.porting_boundary.core_files_to_copy {
-            let src_disk = model.root_dir.join(&cf.file);
+            let src_disk = if Path::new(&cf.abs_path).is_file() {
+                PathBuf::from(&cf.abs_path)
+            } else {
+                model.root_dir.join(&cf.file)
+            };
             if src_disk.is_file() {
-                let dst = dest_dir.join(&cf.file);
+                let safe_rel = safe_export_rel_path(&cf.file, &src_disk);
+                let dst = dest_dir.join(&safe_rel);
                 if let Some(p) = dst.parent() {
                     let _ = fs::create_dir_all(p);
                 }
+                let src_canon = fs::canonicalize(&src_disk).unwrap_or_else(|_| src_disk.clone());
+                let dst_parent_canon = dst
+                    .parent()
+                    .and_then(|p| fs::canonicalize(p).ok())
+                    .unwrap_or_else(|| dest_canon.clone());
+                let dst_canon = dst
+                    .file_name()
+                    .map(|f| dst_parent_canon.join(f))
+                    .unwrap_or_else(|| dst.clone());
+                // Strictly forbid escaping dest_dir or self-copying (which truncates source to 0B on Unix)
+                if !dst_canon.starts_with(&dest_canon) || dst_canon == src_canon {
+                    continue;
+                }
                 if fs::copy(&src_disk, &dst).is_ok() {
-                    copied_files.push(cf.file.clone());
+                    copied_files.push(safe_rel);
                 }
             }
         }
@@ -889,4 +976,25 @@ pub fn generate_porting_bundle(
         exported_dir: exported_dir_str,
         copied_files,
     })
+}
+
+fn safe_export_rel_path(raw_file: &str, src_disk: &Path) -> String {
+    let norm = raw_file.replace('\\', "/");
+    let path = Path::new(&norm);
+    let has_parent_dir = path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_)));
+    let looks_drive_abs = norm.len() >= 2 && norm.as_bytes()[1] == b':';
+    if !has_parent_dir && !looks_drive_abs && !norm.starts_with('/') && !norm.is_empty() {
+        return norm;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(normalize_slash(src_disk).as_bytes());
+    let hash8 = &hasher.finalize().to_hex()[..8];
+    let fname = src_disk
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "external_file.c".to_string());
+    format!("external/{}/{}", hash8, fname)
 }

@@ -71,7 +71,12 @@ fn is_ignored_walk_dir(root: &Path, entry: &walkdir::DirEntry) -> bool {
 
 pub fn normalize_slash(p: &Path) -> String {
     let s = p.to_string_lossy().replace('\\', "/");
-    if let Some(stripped) = s.strip_prefix("//?/") {
+    if let Some(unc_rest) = s
+        .strip_prefix("//?/UNC/")
+        .or_else(|| s.strip_prefix("//?/unc/"))
+    {
+        format!("//{}", unc_rest)
+    } else if let Some(stripped) = s.strip_prefix("//?/") {
         stripped.to_string()
     } else {
         s
@@ -261,6 +266,7 @@ pub fn discover_project_model(root_path: &Path) -> WorkspaceProjectModel {
             project_file: None,
             compiler_flavor: CompilerFlavor::Unknown,
             arch_bits,
+            target_abi: None,
             sources: all_sources.clone(),
             headers: Vec::new(),
             include_dirs: inferred_incs,
@@ -314,33 +320,49 @@ pub fn synthesize_compile_commands_detailed(
         .ok_or_else(|| "No active build target".to_string())?;
 
     let dir_str = normalize_slash(&model.root_dir);
-    let c_compiler = match target.compiler_flavor {
+    let raw_c_compiler = match target.compiler_flavor {
         CompilerFlavor::Clang | CompilerFlavor::Armclang => "clang",
         CompilerFlavor::IarRl78 => "rl78-elf-gcc",
         CompilerFlavor::KernelGcc => "gcc",
         _ if target.arch_bits == 32 => "arm-none-eabi-gcc",
         _ => "gcc",
     };
-    let cpp_compiler = match target.compiler_flavor {
+    let raw_cpp_compiler = match target.compiler_flavor {
         CompilerFlavor::Clang | CompilerFlavor::Armclang => "clang++",
         CompilerFlavor::IarRl78 => "rl78-elf-g++",
         CompilerFlavor::KernelGcc => "g++",
         _ if target.arch_bits == 32 => "arm-none-eabi-g++",
         _ => "g++",
     };
+    // If the cross-compiler binary (e.g. arm-none-eabi-gcc) is not installed on host PATH,
+    // fall back to `clang --target=arm-none-eabi` so clangd doesn't silently switch to host x86_64/MSVC.
+    let use_clang_cross_fallback = target.arch_bits == 32
+        && !matches!(raw_c_compiler, "clang")
+        && detect_query_driver(raw_c_compiler).is_none();
+    let c_compiler = if use_clang_cross_fallback {
+        "clang"
+    } else {
+        raw_c_compiler
+    };
+    let cpp_compiler = if use_clang_cross_fallback {
+        "clang++"
+    } else {
+        raw_cpp_compiler
+    };
 
     let mut shims: Vec<String> = Vec::new();
     match target.compiler_flavor {
         CompilerFlavor::Armcc => {
+            // Avoid defining both `__CC_ARM` and `__GNUC__` simultaneously (which triggers AC5 inline-asm
+            // syntax errors in CMSIS `cmsis_compiler.h`); expose GNU-compatible shims for clangd instead.
             shims.extend([
-                "-D__CC_ARM=1".into(),
-                "-D__ARMCC_VERSION=5060960".into(),
                 "-D__GNUC__=4".into(),
                 "-D__weak=__attribute__((weak))".into(),
                 "-D__packed=__attribute__((packed))".into(),
                 "-D__irq=".into(),
                 "-D__align(x)=__attribute__((aligned(x)))".into(),
                 "-D__forceinline=inline".into(),
+                "-D__inline=inline".into(),
             ]);
         }
         CompilerFlavor::Armclang => {
@@ -436,6 +458,16 @@ pub fn synthesize_compile_commands_detailed(
         }
         if let Some(extra_flags) = target.per_file_flags.get(src) {
             for f in extra_flags {
+                if is_clangd_incompatible_flag(f) {
+                    continue;
+                }
+                if let Some(inc_path) = f.strip_prefix("-include=") {
+                    if !inc_path.is_empty() {
+                        args.push("-include".to_string());
+                        args.push(inc_path.to_string());
+                    }
+                    continue;
+                }
                 if !args.contains(f) {
                     args.push(f.clone());
                 }
@@ -462,8 +494,20 @@ pub fn synthesize_compile_commands_detailed(
     let text = serde_json::to_string_pretty(&Value::Array(entries))
         .map_err(|e| format!("Failed to serialize compile_commands.json: {}", e))?;
     fs::write(&cdb_path, text).map_err(|e| format!("Failed to write compile_commands.json: {}", e))?;
-    let _ = write_clangd_compat_config(out_dir, target.compiler_flavor);
+    let _ = write_clangd_compat_config(&model.root_dir, out_dir, target.compiler_flavor);
     Ok((cdb_path, entry_count, primary_driver))
+}
+
+fn is_clangd_incompatible_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--c99"
+            | "-mthumb-interwork"
+            | "-fconserve-stack"
+            | "-mrecord-mcount"
+            | "-mno-fp-ret-in-387"
+    ) || flag.starts_with("--apcs")
+        || flag.starts_with("-mindirect-branch")
 }
 
 /// Probe host `PATH` for a matching compiler binary usable as clangd `--query-driver`.
@@ -485,7 +529,13 @@ pub fn detect_query_driver(driver_name: &str) -> Option<String> {
     None
 }
 
-fn write_clangd_compat_config(out_dir: &Path, flavor: CompilerFlavor) -> Result<(), String> {
+fn write_clangd_compat_config(
+    _workspace_root: &Path,
+    out_dir: &Path,
+    flavor: CompilerFlavor,
+) -> Result<(), String> {
+    // Incompatible compiler flags are now stripped directly when synthesizing compile_commands.json
+    // so clangd never needs to discover an invisible `.clangd` inside a cache subdirectory.
     if !matches!(
         flavor,
         CompilerFlavor::Armcc | CompilerFlavor::Armclang | CompilerFlavor::IarArm | CompilerFlavor::IarRl78 | CompilerFlavor::KernelGcc
@@ -743,10 +793,17 @@ fn detect_compiler_flavor(bin: &str) -> (CompilerFlavor, u8) {
         (CompilerFlavor::Armcc, 32)
     } else if low.contains("iccarm") {
         (CompilerFlavor::IarArm, 32)
-    } else if low.contains("iccrl78") {
+    } else if low.contains("iccrl78") || low.contains("avr-gcc") || low.contains("msp430-gcc") || low.contains("c51") {
         (CompilerFlavor::IarRl78, 16)
-    } else if low.contains("arm-none-eabi") || low.contains("riscv32") || low.contains("xtensa") {
+    } else if low.contains("arm-none-eabi")
+        || low.contains("arm-linux-gnueabi")
+        || low.contains("riscv32")
+        || low.contains("riscv-none-elf")
+        || low.contains("xtensa")
+    {
         (CompilerFlavor::Gcc, 32)
+    } else if low.contains("clang-cl") || low.ends_with("/cl.exe") || low.ends_with("\\cl.exe") || low == "cl" || low == "cl.exe" {
+        (CompilerFlavor::Msvc, 64)
     } else if low.contains("clang") {
         (CompilerFlavor::Clang, 64)
     } else if low.contains("gcc") || low.contains("g++") || low.ends_with("/cc") || low == "cc" {
@@ -977,7 +1034,40 @@ fn parse_compile_commands_json(
                         }
                     }
                 }
-            } else if tok.starts_with("-std=") || tok.starts_with("--target=") {
+            } else if tok == "--sysroot" {
+                if let Some(next) = tokens.get(i + 1) {
+                    if let Some(ref sp) = src_path_opt {
+                        per_file_flags
+                            .entry(sp.clone())
+                            .or_default()
+                            .push(format!("--sysroot={}", next));
+                    }
+                    i += 2;
+                    continue;
+                }
+            } else if tok.starts_with("-std=")
+                || tok.starts_with("--target=")
+                || tok.starts_with("--sysroot=")
+                || tok.starts_with("-mcpu=")
+                || tok.starts_with("-mfpu=")
+                || tok.starts_with("-mfloat-abi=")
+                || tok.starts_with("-march=")
+                || tok == "-mthumb"
+                || tok == "-m32"
+                || tok == "-m64"
+            {
+                let low_tok = tok.to_ascii_lowercase();
+                if low_tok == "-m32"
+                    || low_tok == "-mthumb"
+                    || low_tok.starts_with("--target=arm")
+                    || low_tok.starts_with("--target=thumb")
+                    || low_tok.starts_with("--target=riscv32")
+                    || low_tok.starts_with("-march=rv32")
+                {
+                    arch_bits = 32;
+                } else if low_tok == "-m64" || low_tok.starts_with("--target=aarch64") || low_tok.starts_with("--target=x86_64") {
+                    arch_bits = 64;
+                }
                 if let Some(ref sp) = src_path_opt {
                     per_file_flags.entry(sp.clone()).or_default().push(tok.clone());
                 }
@@ -1012,6 +1102,7 @@ fn parse_compile_commands_json(
             project_file: Some(cdb_path.to_path_buf()),
             compiler_flavor: flavor,
             arch_bits,
+            target_abi: None,
             sources: sources.clone(),
             headers: Vec::new(),
             include_dirs,
@@ -1135,6 +1226,7 @@ fn supplement_partial_cdb_model(
         project_file: cdb_target.project_file.clone(),
         compiler_flavor: cdb_target.compiler_flavor,
         arch_bits: cdb_target.arch_bits,
+        target_abi: cdb_target.target_abi,
         sources: merged_sources.clone(),
         headers: merged_headers.clone(),
         include_dirs: merged_incs,
@@ -1489,6 +1581,7 @@ fn build_qmake_target_from_pro(root: &Path, pro_path: &Path) -> Option<(BuildTar
                 project_file: Some(pro_path.to_path_buf()),
                 compiler_flavor: CompilerFlavor::Gcc,
                 arch_bits: 64,
+                target_abi: None,
                 sources: Vec::new(),
                 headers: Vec::new(),
                 include_dirs: Vec::new(),
@@ -1547,6 +1640,7 @@ fn build_qmake_target_from_pro(root: &Path, pro_path: &Path) -> Option<(BuildTar
             project_file: Some(pro_path.to_path_buf()),
             compiler_flavor: CompilerFlavor::Gcc,
             arch_bits: 64,
+            target_abi: None,
             sources: acc.sources,
             headers: acc.headers,
             include_dirs: acc.include_dirs,
@@ -1624,6 +1718,7 @@ fn parse_qmake_project(root: &Path, pro_files: &[PathBuf]) -> Option<WorkspacePr
             project_file: pro_files.first().cloned(),
             compiler_flavor: CompilerFlavor::Gcc,
             arch_bits: 64,
+            target_abi: None,
             sources: all_sources.clone(),
             headers: all_headers.clone(),
             include_dirs: merged_incs,
@@ -1856,6 +1951,18 @@ fn try_parse_linux_kbuild(
         }
     }
 
+    let kbuild_arch_bits = if defines
+        .iter()
+        .any(|(k, _)| matches!(k.as_str(), "CONFIG_ARM" | "CONFIG_32BIT" | "CONFIG_X86_32" | "CONFIG_MIPS32" | "CONFIG_PPC32"))
+        && !defines
+            .iter()
+            .any(|(k, _)| matches!(k.as_str(), "CONFIG_64BIT" | "CONFIG_ARM64" | "CONFIG_X86_64"))
+    {
+        32
+    } else {
+        64
+    };
+
     Some(WorkspaceProjectModel {
         root_dir: root.to_path_buf(),
         domain_profile: DomainProfile::LinuxKernel,
@@ -1864,7 +1971,8 @@ fn try_parse_linux_kbuild(
             name: if has_dot_config { "Kbuild (.config)" } else { "Kbuild (All Modules)" }.to_string(),
             project_file: Some(kbuild_file),
             compiler_flavor: CompilerFlavor::KernelGcc,
-            arch_bits: 64,
+            arch_bits: kbuild_arch_bits,
+            target_abi: None,
             sources: target_sources,
             headers: Vec::new(),
             include_dirs,
@@ -2070,6 +2178,7 @@ fn parse_keil_uvproj(
                 project_file: Some(proj_file.to_path_buf()),
                 compiler_flavor: flavor,
                 arch_bits: 32,
+                target_abi: None,
                 sources,
                 headers,
                 include_dirs,
@@ -2249,6 +2358,7 @@ fn try_parse_iar(root: &Path) -> Option<WorkspaceProjectModel> {
                 project_file: Some(ewp.clone()),
                 compiler_flavor: flavor,
                 arch_bits,
+                target_abi: None,
                 sources,
                 headers,
                 include_dirs,
@@ -2405,6 +2515,7 @@ fn parse_eide_yml(
             project_file: Some(eide_path.to_path_buf()),
             compiler_flavor: CompilerFlavor::Gcc,
             arch_bits: 32,
+            target_abi: None,
             sources,
             headers: Vec::new(),
             include_dirs,
@@ -2506,9 +2617,12 @@ fn parse_cmake_static(
             for raw in caps[1].split_whitespace() {
                 if matches!(
                     raw,
-                    "SRCS" | "PRIV_INCLUDE_DIRS" | "REQUIRES" | "PRIV_REQUIRES" | "EMBED_FILES"
+                    "SRCS" | "REQUIRES" | "PRIV_REQUIRES" | "EMBED_FILES" | "EMBED_TXTFILES" | "LDFRAGMENTS"
                 ) {
                     break;
+                }
+                if matches!(raw, "INCLUDE_DIRS" | "PRIV_INCLUDE_DIRS") {
+                    continue;
                 }
                 let clean = raw.trim_matches('"');
                 if let Some(p) = resolve_existing_path(cf_dir, clean) {
@@ -2558,6 +2672,7 @@ fn parse_cmake_static(
             project_file: Some(root.join("CMakeLists.txt")),
             compiler_flavor: CompilerFlavor::Gcc,
             arch_bits,
+            target_abi: None,
             sources: all_sources.to_vec(),
             headers: Vec::new(),
             include_dirs,
@@ -2717,6 +2832,7 @@ fn parse_makefile_static(
             project_file: Some(makefile_path.to_path_buf()),
             compiler_flavor: CompilerFlavor::Gcc,
             arch_bits,
+            target_abi: None,
             sources,
             headers: Vec::new(),
             include_dirs,
@@ -2741,6 +2857,7 @@ fn parse_cpp_properties(
     let text = read_text_auto(props_path)?;
     let val: Value = serde_json::from_str(&text).ok()?;
     let cfgs = val.get("configurations")?.as_array()?;
+    let domain = infer_domain_from_paths_and_files(root, all_sources, all_headers);
     let mut targets = Vec::new();
 
     for cfg in cfgs {
@@ -2778,11 +2895,40 @@ fn parse_cpp_properties(
                 }
             }
         }
+        let compiler_path = cfg
+            .get("compilerPath")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let intelli_mode = cfg
+            .get("intelliSenseMode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let (mut flavor, mut cfg_arch_bits) = if !compiler_path.is_empty() {
+            detect_compiler_flavor(compiler_path)
+        } else {
+            (CompilerFlavor::Unknown, 64)
+        };
+        if intelli_mode.contains("msvc") {
+            flavor = CompilerFlavor::Msvc;
+        } else if intelli_mode.contains("clang") && flavor == CompilerFlavor::Unknown {
+            flavor = CompilerFlavor::Clang;
+        } else if intelli_mode.contains("gcc") && flavor == CompilerFlavor::Unknown {
+            flavor = CompilerFlavor::Gcc;
+        }
+        if intelli_mode.contains("arm") && !intelli_mode.contains("arm64") {
+            cfg_arch_bits = 32;
+        } else if intelli_mode.contains("x86") && !intelli_mode.contains("x64") {
+            cfg_arch_bits = 32;
+        } else if domain == DomainProfile::EmbeddedMcu && compiler_path.is_empty() && intelli_mode.is_empty() {
+            cfg_arch_bits = 32;
+        }
         targets.push(BuildTarget {
             name,
             project_file: Some(props_path.to_path_buf()),
-            compiler_flavor: CompilerFlavor::Unknown,
-            arch_bits: 64,
+            compiler_flavor: flavor,
+            arch_bits: cfg_arch_bits,
+            target_abi: None,
             sources: all_sources.to_vec(),
             headers: Vec::new(),
             include_dirs,
@@ -2798,7 +2944,6 @@ fn parse_cpp_properties(
         return None;
     }
 
-    let domain = infer_domain_from_paths_and_files(root, all_sources, all_headers);
     Some(WorkspaceProjectModel {
         root_dir: root.to_path_buf(),
         domain_profile: domain,

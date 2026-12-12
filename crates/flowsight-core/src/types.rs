@@ -34,6 +34,7 @@ pub enum CompilerFlavor {
     IarRl78,
     Gcc,
     Clang,
+    Msvc,
     KernelGcc,
     Unknown,
 }
@@ -47,6 +48,7 @@ impl CompilerFlavor {
             CompilerFlavor::IarRl78 => "IAR RL78",
             CompilerFlavor::Gcc => "GCC / ARM-GCC",
             CompilerFlavor::Clang => "Clang",
+            CompilerFlavor::Msvc => "MSVC / clang-cl",
             CompilerFlavor::KernelGcc => "Linux Kbuild GCC",
             CompilerFlavor::Unknown => "Static AST",
         }
@@ -108,12 +110,58 @@ pub enum EntryCategory {
     ExportApi,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TargetAbi {
+    Lp64,
+    Llp64,
+    Aapcs32,
+    Ilp32,
+    Avr16,
+}
+
+impl Default for TargetAbi {
+    fn default() -> Self {
+        TargetAbi::Lp64
+    }
+}
+
+impl TargetAbi {
+    pub fn infer(arch_bits: u8, flavor: CompilerFlavor, _domain: DomainProfile) -> Self {
+        if arch_bits <= 16 {
+            return TargetAbi::Avr16;
+        }
+        if arch_bits <= 32 {
+            return match flavor {
+                CompilerFlavor::Msvc => TargetAbi::Ilp32,
+                _ => TargetAbi::Aapcs32,
+            };
+        }
+        match flavor {
+            CompilerFlavor::Msvc => TargetAbi::Llp64,
+            _ => TargetAbi::Lp64,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            TargetAbi::Lp64 => "LP64",
+            TargetAbi::Llp64 => "LLP64",
+            TargetAbi::Aapcs32 => "AAPCS32",
+            TargetAbi::Ilp32 => "ILP32",
+            TargetAbi::Avr16 => "AVR16",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuildTarget {
     pub name: String,
     pub project_file: Option<PathBuf>,
     pub compiler_flavor: CompilerFlavor,
     pub arch_bits: u8,
+    #[serde(default)]
+    pub target_abi: Option<TargetAbi>,
     pub sources: Vec<PathBuf>,
     pub headers: Vec<PathBuf>,
     pub include_dirs: Vec<PathBuf>,
@@ -275,6 +323,10 @@ pub struct TypeFieldSummary {
     pub array_dims: Vec<String>,
     #[serde(default)]
     pub bitfield_bits: Option<u8>,
+    #[serde(default)]
+    pub bitfield_bits_expr: Option<String>,
+    #[serde(default)]
+    pub explicit_align: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -327,6 +379,10 @@ pub struct TypeDefSummary {
     pub is_packed: bool,
     #[serde(default)]
     pub pack_align: Option<u32>,
+    #[serde(default)]
+    pub explicit_align: Option<u32>,
+    #[serde(default)]
+    pub enum_underlying: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -342,6 +398,8 @@ pub struct GlobalVarSummary {
     pub type_str: String,
     pub base_type: String,
     pub is_static: bool,
+    #[serde(default)]
+    pub is_extern: bool,
     pub is_ptr: bool,
     pub array_dims: Vec<String>,
     pub rel_file: String,
@@ -398,6 +456,10 @@ pub struct FuncSummary {
     pub config_assignments: Vec<String>,
     pub reads_globals: Vec<String>,
     pub writes_globals: Vec<String>,
+    #[serde(default)]
+    pub global_read_lines: HashMap<String, Vec<usize>>,
+    #[serde(default)]
+    pub global_write_lines: HashMap<String, Vec<usize>>,
     pub heap_apis: Vec<String>,
 }
 
@@ -472,6 +534,12 @@ pub struct SymbolNodeDto {
     pub has_state_machine: bool,
     pub stack_bytes: u32,
     pub frame_overhead_bytes: u32,
+    #[serde(default)]
+    pub stack_is_su: bool,
+    #[serde(default)]
+    pub stack_is_dynamic: bool,
+    #[serde(default)]
+    pub param_type_sig: Vec<String>,
     pub local_vars: Vec<LocalVarDto>,
     pub stack_warnings: Vec<String>,
     pub reads_globals: Vec<String>,
@@ -524,6 +592,8 @@ pub struct SymbolRefDto {
     pub is_isr: bool,
     pub is_callback: bool,
     pub layer: ArchLayer,
+    #[serde(default)]
+    pub access_lines: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -547,6 +617,8 @@ pub struct GlobalVarInspectionDto {
 pub struct TypeFieldLayoutDto {
     pub name: String,
     pub type_str: String,
+    #[serde(default)]
+    pub base_type: String,
     pub offset_bytes: u32,
     pub size_bytes: u32,
     pub align_bytes: u32,
@@ -554,6 +626,10 @@ pub struct TypeFieldLayoutDto {
     pub is_ptr: bool,
     pub is_fn_ptr: bool,
     pub array_dims: Vec<String>,
+    #[serde(default)]
+    pub bitfield_bits: Option<u8>,
+    #[serde(default)]
+    pub bit_offset: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -566,6 +642,8 @@ pub struct TypeLayoutDto {
     pub tail_padding_bytes: u32,
     pub arch_bits: u8,
     #[serde(default)]
+    pub abi_label: String,
+    #[serde(default)]
     pub file: String,
     #[serde(default)]
     pub abs_path: String,
@@ -573,11 +651,15 @@ pub struct TypeLayoutDto {
     pub line: usize,
     #[serde(default)]
     pub is_packed: bool,
+    #[serde(default)]
+    pub optimized_total_bytes: Option<u32>,
     pub base_classes: Vec<String>,
     pub derived_classes: Vec<String>,
     pub fields: Vec<TypeFieldLayoutDto>,
     pub methods: Vec<MethodDeclSummary>,
     pub used_by: Vec<SymbolRefDto>,
+    #[serde(default)]
+    pub used_by_total: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

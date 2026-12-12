@@ -1,4 +1,4 @@
-use crate::ast_parser::{compute_struct_layout, sizeof_c_type};
+use crate::ast_parser::{compute_struct_layout_with_abi, sizeof_c_type_with_consts};
 use crate::callback_solver::{
     is_async_trigger_primitive, is_known_async_primitive, solve_all_callbacks,
 };
@@ -6,11 +6,11 @@ use crate::preprocessor::eval_const_expr;
 use crate::project_db::normalize_slash;
 use crate::types::{
     make_symbol_id, ArchLayer, AstDirectCall, ButterflySliceResponse, CallPathDto,
-    CodeLensItemDto, CursorResolveResponse, DomainProfile, EdgeKind, EdgeRelationType,
-    EntryCategory, FeatureEntryDto, FileSymbolSummary, FuncSummary, GlobalVarInspectionDto,
-    GlobalVarSummary, HoverInfoDto, LocalVarDto, PathFinderResponse, RelationEdgeDto,
-    ResolvedEdge, SymbolNodeDto, SymbolRefDto, TypeDefSummary, TypeLayoutDto,
-    WorkspaceProjectModel,
+    CodeLensItemDto, CompilerFlavor, CursorResolveResponse, DomainProfile, EdgeKind,
+    EdgeRelationType, EntryCategory, FeatureEntryDto, FileSymbolSummary, FuncSummary,
+    GlobalVarInspectionDto, GlobalVarSummary, HoverInfoDto, LocalVarDto, PathFinderResponse,
+    RelationEdgeDto, ResolvedEdge, SymbolNodeDto, SymbolRefDto, TargetAbi, TypeDefSummary,
+    TypeLayoutDto, WorkspaceProjectModel,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 pub struct SymbolGraph {
     pub domain_profile: DomainProfile,
     pub arch_bits: u8,
+    pub target_abi: TargetAbi,
     pub root_dir: PathBuf,
     pub nodes: HashMap<String, SymbolNodeDto>,
     pub func_meta: HashMap<String, FuncSummary>,
@@ -56,7 +57,15 @@ impl SymbolGraph {
         su_stacks: &HashMap<String, u32>,
     ) -> Self {
         let arch_bits = model.active_target().map(|t| t.arch_bits).unwrap_or(64);
+        let flavor = model
+            .active_target()
+            .map(|t| t.compiler_flavor)
+            .unwrap_or(CompilerFlavor::Unknown);
         let domain_profile = model.domain_profile;
+        let target_abi = model
+            .active_target()
+            .and_then(|t| t.target_abi)
+            .unwrap_or_else(|| TargetAbi::infer(arch_bits, flavor, domain_profile));
 
         // 1. Merge global type definitions, constants & global variables
         let mut type_map: HashMap<String, TypeDefSummary> = HashMap::new();
@@ -84,7 +93,20 @@ impl SymbolGraph {
                         .entry(g.name.clone())
                         .or_insert_with(|| g.base_type.clone());
                 }
-                globals_by_name.entry(g.name.clone()).or_insert_with(|| g.clone());
+                globals_by_name
+                    .entry(g.name.clone())
+                    .and_modify(|existing| {
+                        // Prefer non-extern definitions over `extern` header declarations
+                        if existing.is_extern && !g.is_extern {
+                            *existing = g.clone();
+                        } else if existing.is_extern == g.is_extern
+                            && existing.array_dims.is_empty()
+                            && !g.array_dims.is_empty()
+                        {
+                            *existing = g.clone();
+                        }
+                    })
+                    .or_insert_with(|| g.clone());
             }
         }
 
@@ -388,14 +410,20 @@ impl SymbolGraph {
                         let Some(fm) = func_meta_ref.get(*id) else {
                             return false;
                         };
-                        if fm.is_static && fm.rel_file != caller_file {
+                        if fm.is_static
+                            && fm.rel_file != caller_file
+                            && !fm.is_inline
+                            && !is_header_rel_path(&fm.rel_file)
+                        {
                             return false;
                         }
-                        if let Some(q) = qualifier {
-                            let qs = q_short.unwrap_or(q);
+                        if let Some(q_raw) = qualifier {
+                            let q = q_raw.split('<').next().unwrap_or(q_raw).trim();
+                            let qs = q.rsplit("::").next().unwrap_or(q);
                             if let Some(ref cls) = fm.class_name {
-                                let cls_short = cls.rsplit("::").next().unwrap_or(cls.as_str());
-                                let exact = cls == q || cls_short == qs || fm.qualified_name.starts_with(q);
+                                let cls_base = cls.split('<').next().unwrap_or(cls).trim();
+                                let cls_short = cls_base.rsplit("::").next().unwrap_or(cls_base);
+                                let exact = cls_base == q || cls_short == qs || fm.qualified_name.starts_with(q);
                                 let in_base = q_bases
                                     .map(|bs| bs.iter().any(|b| b == cls_short))
                                     .unwrap_or(false);
@@ -581,11 +609,19 @@ impl SymbolGraph {
         let mut su_calibrated_count = 0usize;
 
         for (sid, f) in &func_meta {
-            let (local_vars, mut stack_bytes, stack_warnings) =
-                compute_func_stack(f, arch_bits, domain_profile, &type_map, &const_map);
+            let (local_vars, mut stack_bytes, stack_warnings) = compute_func_stack(
+                f,
+                arch_bits,
+                target_abi,
+                domain_profile,
+                &type_map,
+                &const_map,
+            );
 
+            let mut stack_is_su = false;
             if let Some(&exact_su) = su_stacks.get(&f.name) {
                 stack_bytes = exact_su;
+                stack_is_su = true;
                 su_calibrated_count += 1;
             }
 
@@ -621,6 +657,9 @@ impl SymbolGraph {
                     has_state_machine: f.has_switch,
                     stack_bytes,
                     frame_overhead_bytes: frame_overhead(arch_bits, is_isr),
+                    stack_is_su,
+                    stack_is_dynamic: f.has_vla_or_alloca,
+                    param_type_sig: f.param_type_sig.clone(),
                     local_vars,
                     stack_warnings,
                     reads_globals: f.reads_globals.clone(),
@@ -644,8 +683,9 @@ impl SymbolGraph {
             } else {
                 normalize_slash(&model.root_dir.join(&vn.file))
             };
-            let is_iface_or_signal =
-                vn.id.starts_with("virt:iface:") || vn.id.starts_with("virt:signal:");
+            let is_iface_or_signal = vn.id.starts_with("virt:iface:")
+                || vn.id.starts_with("virt:signal:")
+                || vn.id.starts_with("virt:qt_sig:");
             if is_iface_or_signal {
                 if let Some((q_part, m_name)) = vn.name.rsplit_once("::") {
                     let short_cls = q_part.rsplit("::").next().unwrap_or(q_part).to_string();
@@ -682,6 +722,9 @@ impl SymbolGraph {
                     has_state_machine: false,
                     stack_bytes: 0,
                     frame_overhead_bytes: 0,
+                    stack_is_su: false,
+                    stack_is_dynamic: false,
+                    param_type_sig: Vec::new(),
                     local_vars: Vec::new(),
                     stack_warnings: Vec::new(),
                     reads_globals: Vec::new(),
@@ -781,6 +824,7 @@ impl SymbolGraph {
                 }
                 if let Some(callee_id) = resolved_id {
                     let is_signal_target = callee_id.starts_with("virt:signal:")
+                        || callee_id.starts_with("virt:qt_sig:")
                         || func_meta
                             .get(&callee_id)
                             .map(|cf| cf.is_signal)
@@ -821,11 +865,32 @@ impl SymbolGraph {
                         Some(call.expr.clone()),
                         call.conditions.clone(),
                     ));
-                } else if let Some(macro_callees) = macro_calls_map.get(&call.callee) {
-                    // Macro-body call penetration: `#define DRV_CALL(d) low_fn(d)`
-                    for inner in macro_callees {
+                } else if macro_calls_map.contains_key(&call.callee) {
+                    // Transitive macro-body call penetration (up to 3 hops): `#define A() B()` -> `#define B() low_fn()`
+                    let mut mqueue: VecDeque<(String, u8)> = VecDeque::new();
+                    let mut mvisited: HashSet<String> = HashSet::new();
+                    mqueue.push_back((call.callee.clone(), 0));
+                    mvisited.insert(call.callee.clone());
+                    let mut expanded_targets: Vec<String> = Vec::new();
+                    while let Some((cur_m, depth)) = mqueue.pop_front() {
+                        if depth >= 3 {
+                            continue;
+                        }
+                        if let Some(inner_list) = macro_calls_map.get(&cur_m) {
+                            for inner in inner_list {
+                                if macro_calls_map.contains_key(inner) {
+                                    if mvisited.insert(inner.clone()) {
+                                        mqueue.push_back((inner.clone(), depth + 1));
+                                    }
+                                } else {
+                                    expanded_targets.push(inner.clone());
+                                }
+                            }
+                        }
+                    }
+                    for inner in expanded_targets {
                         if let Some(inner_id) =
-                            resolve_callee(&f.rel_file, inner, None, f.class_name.as_deref())
+                            resolve_callee(&f.rel_file, &inner, None, f.class_name.as_deref())
                         {
                             pending_edges.push((
                                 caller_id.clone(),
@@ -866,6 +931,9 @@ impl SymbolGraph {
                                 has_state_machine: false,
                                 stack_bytes: if arch_bits == 64 { 32 } else { 16 },
                                 frame_overhead_bytes: 16,
+                                stack_is_su: false,
+                                stack_is_dynamic: false,
+                                param_type_sig: Vec::new(),
                                 local_vars: Vec::new(),
                                 stack_warnings: Vec::new(),
                                 reads_globals: Vec::new(),
@@ -1018,6 +1086,7 @@ impl SymbolGraph {
         let mut graph = Self {
             domain_profile,
             arch_bits,
+            target_abi,
             root_dir: model.root_dir.clone(),
             nodes,
             func_meta,
@@ -1075,6 +1144,19 @@ impl SymbolGraph {
             || old_sum.declarations != new_sum.declarations
             || old_sum.top_level_macros != new_sum.top_level_macros
         {
+            return false;
+        }
+        // If any call in the edited file targets a known macro wrapper or Qt emit signal,
+        // fall back to full graph build so macro-penetration and virtual signal edges are never lost.
+        let has_macro_or_virt_call = new_sum.functions.iter().any(|f| {
+            f.direct_calls.iter().any(|c| {
+                c.is_emit
+                    || all_summaries
+                        .values()
+                        .any(|s| s.macro_call_bodies.contains_key(&c.callee))
+            })
+        });
+        if has_macro_or_virt_call {
             return false;
         }
 
@@ -1219,12 +1301,15 @@ impl SymbolGraph {
             let (local_vars, mut stack_bytes, stack_warnings) = compute_func_stack(
                 f,
                 self.arch_bits,
+                self.target_abi,
                 self.domain_profile,
                 &self.type_map,
                 &self.const_map,
             );
+            let mut stack_is_su = false;
             if let Some(&exact_su) = su_stacks.get(&f.name) {
                 stack_bytes = exact_su;
+                stack_is_su = true;
             }
 
             if let Some(node) = self.nodes.get_mut(sid) {
@@ -1244,6 +1329,9 @@ impl SymbolGraph {
                 node.has_state_machine = f.has_switch;
                 node.stack_bytes = stack_bytes;
                 node.frame_overhead_bytes = frame_overhead(self.arch_bits, is_isr);
+                node.stack_is_su = stack_is_su;
+                node.stack_is_dynamic = f.has_vla_or_alloca;
+                node.param_type_sig = f.param_type_sig.clone();
                 node.local_vars = local_vars;
                 node.stack_warnings = stack_warnings;
                 node.reads_globals = f.reads_globals.clone();
@@ -1388,6 +1476,9 @@ impl SymbolGraph {
                                 has_state_machine: false,
                                 stack_bytes: if self.arch_bits == 64 { 32 } else { 16 },
                                 frame_overhead_bytes: 16,
+                                stack_is_su: false,
+                                stack_is_dynamic: false,
+                                param_type_sig: Vec::new(),
                                 local_vars: Vec::new(),
                                 stack_warnings: Vec::new(),
                                 reads_globals: Vec::new(),
@@ -1533,14 +1624,20 @@ impl SymbolGraph {
                 let Some(fm) = self.func_meta.get(*id) else {
                     return false;
                 };
-                if fm.is_static && fm.rel_file != caller_file {
+                if fm.is_static
+                    && fm.rel_file != caller_file
+                    && !fm.is_inline
+                    && !is_header_rel_path(&fm.rel_file)
+                {
                     return false;
                 }
-                if let Some(q) = qualifier {
-                    let qs = q_short.unwrap_or(q);
+                if let Some(q_raw) = qualifier {
+                    let q = q_raw.split('<').next().unwrap_or(q_raw).trim();
+                    let qs = q.rsplit("::").next().unwrap_or(q);
                     if let Some(ref cls) = fm.class_name {
-                        let cls_short = cls.rsplit("::").next().unwrap_or(cls.as_str());
-                        let exact = cls == q || cls_short == qs || fm.qualified_name.starts_with(q);
+                        let cls_base = cls.split('<').next().unwrap_or(cls).trim();
+                        let cls_short = cls_base.rsplit("::").next().unwrap_or(cls_base);
+                        let exact = cls_base == q || cls_short == qs || fm.qualified_name.starts_with(q);
                         let in_base = q_bases
                             .map(|bs| bs.iter().any(|b| b == cls_short))
                             .unwrap_or(false);
@@ -1656,13 +1753,22 @@ impl SymbolGraph {
             is_isr: n.is_isr,
             is_callback: n.is_callback,
             layer: n.layer,
+            access_lines: Vec::new(),
         })
     }
 
     pub fn inspect_global_var(&self, name: &str) -> Option<GlobalVarInspectionDto> {
         let g = self.globals_by_name.get(name)?;
         let mut vis = HashSet::new();
-        let elem_sz = sizeof_c_type(&g.base_type, g.is_ptr, self.arch_bits, &self.type_map, &mut vis);
+        let elem_sz = sizeof_c_type_with_consts(
+            &g.base_type,
+            g.is_ptr,
+            self.arch_bits,
+            self.target_abi,
+            &self.type_map,
+            &self.const_map,
+            &mut vis,
+        );
         let count: u32 = g
             .array_dims
             .iter()
@@ -1674,7 +1780,22 @@ impl SymbolGraph {
         let mut writers: Vec<SymbolRefDto> = self
             .global_writers
             .get(name)
-            .map(|ids| ids.iter().filter_map(|id| self.to_symbol_ref(id)).collect())
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(|id| {
+                        let mut r = self.to_symbol_ref(id)?;
+                        if g.is_static && r.file != g.rel_file {
+                            return None;
+                        }
+                        if let Some(fm) = self.func_meta.get(id) {
+                            if let Some(lines) = fm.global_write_lines.get(name) {
+                                r.access_lines = lines.clone();
+                            }
+                        }
+                        Some(r)
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
         writers.sort_by(|a, b| a.name.cmp(&b.name));
         writers.dedup_by(|a, b| a.id == b.id);
@@ -1682,7 +1803,22 @@ impl SymbolGraph {
         let mut readers: Vec<SymbolRefDto> = self
             .global_readers
             .get(name)
-            .map(|ids| ids.iter().filter_map(|id| self.to_symbol_ref(id)).collect())
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(|id| {
+                        let mut r = self.to_symbol_ref(id)?;
+                        if g.is_static && r.file != g.rel_file {
+                            return None;
+                        }
+                        if let Some(fm) = self.func_meta.get(id) {
+                            if let Some(lines) = fm.global_read_lines.get(name) {
+                                r.access_lines = lines.clone();
+                            }
+                        }
+                        Some(r)
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
         readers.sort_by(|a, b| a.name.cmp(&b.name));
         readers.dedup_by(|a, b| a.id == b.id);
@@ -1752,7 +1888,22 @@ impl SymbolGraph {
     }
 
     pub fn inspect_type_layout(&self, name: &str) -> Option<TypeLayoutDto> {
-        let mut layout = compute_struct_layout(name, self.arch_bits, &self.type_map, &self.const_map)?;
+        self.inspect_type_layout_with_arch(name, None)
+    }
+
+    pub fn inspect_type_layout_with_arch(
+        &self,
+        name: &str,
+        arch_bits_override: Option<u8>,
+    ) -> Option<TypeLayoutDto> {
+        let bits = arch_bits_override.unwrap_or(self.arch_bits);
+        let abi = if let Some(b) = arch_bits_override {
+            TargetAbi::infer(b, CompilerFlavor::Unknown, self.domain_profile)
+        } else {
+            self.target_abi
+        };
+        let mut layout =
+            compute_struct_layout_with_abi(name, bits, abi, &self.type_map, &self.const_map)?;
         if !layout.file.is_empty() {
             layout.abs_path = normalize_slash(&self.root_dir.join(&layout.file));
         }
@@ -1766,7 +1917,8 @@ impl SymbolGraph {
                 .collect();
             users.sort_by(|a, b| a.name.cmp(&b.name));
             users.dedup_by(|a, b| a.id == b.id);
-            users.truncate(30);
+            layout.used_by_total = users.len();
+            users.truncate(50);
             layout.used_by = users;
         }
         Some(layout)
@@ -2115,7 +2267,98 @@ impl SymbolGraph {
         extra_expanded_upstream: &[String],
         extra_expanded_downstream: &[String],
     ) -> Option<ButterflySliceResponse> {
+        self.get_butterfly_slice_filtered(
+            center_id,
+            upstream_depth,
+            downstream_depth,
+            max_nodes_per_side,
+            include_bind_edges,
+            extra_expanded_upstream,
+            extra_expanded_downstream,
+            &[],
+            &[],
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_butterfly_slice_filtered(
+        &self,
+        center_id: &str,
+        upstream_depth: usize,
+        downstream_depth: usize,
+        max_nodes_per_side: usize,
+        include_bind_edges: bool,
+        extra_expanded_upstream: &[String],
+        extra_expanded_downstream: &[String],
+        exclude_name_substrings: &[String],
+        exclude_dir_prefixes: &[String],
+        exclude_external: bool,
+    ) -> Option<ButterflySliceResponse> {
         let center = self.nodes.get(center_id)?.clone();
+
+        enum NameFilter {
+            Regex(regex::Regex),
+            Substring(String),
+        }
+        let compiled_name_filters: Vec<NameFilter> = exclude_name_substrings
+            .iter()
+            .filter_map(|raw| {
+                let pat = raw.trim();
+                if pat.is_empty() {
+                    return None;
+                }
+                // Support both regex (`pr_.*`, `printf`) and simple glob (`log_*`)
+                let mut normalized = String::with_capacity(pat.len() + 4);
+                let mut prev: Option<char> = None;
+                for ch in pat.chars() {
+                    if ch == '*'
+                        && !matches!(prev, Some('.' | ']' | ')' | '\\' | '?' | '+' | '*'))
+                    {
+                        normalized.push_str(".*");
+                    } else {
+                        normalized.push(ch);
+                    }
+                    prev = Some(ch);
+                }
+                let anchored = format!("(?i)^(?:{})$", normalized);
+                match regex::Regex::new(&anchored) {
+                    Ok(re) => Some(NameFilter::Regex(re)),
+                    Err(_) => Some(NameFilter::Substring(pat.to_ascii_lowercase())),
+                }
+            })
+            .collect();
+
+        let is_excluded = |nid: &str| -> bool {
+            if nid == center_id {
+                return false;
+            }
+            let Some(n) = self.nodes.get(nid) else {
+                return false;
+            };
+            if exclude_external && n.is_external {
+                return true;
+            }
+            if !compiled_name_filters.is_empty() {
+                let low_name = n.name.to_ascii_lowercase();
+                if compiled_name_filters.iter().any(|f| match f {
+                    NameFilter::Regex(re) => re.is_match(&n.name) || re.is_match(&n.qualified_name),
+                    NameFilter::Substring(sub) => low_name.contains(sub),
+                }) {
+                    return true;
+                }
+            }
+            if !exclude_dir_prefixes.is_empty() {
+                let low_file = n.file.replace('\\', "/").to_ascii_lowercase();
+                if exclude_dir_prefixes
+                    .iter()
+                    .any(|dir| !dir.is_empty() && low_file.starts_with(&dir.replace('\\', "/").to_ascii_lowercase()))
+                {
+                    return true;
+                }
+            }
+            false
+        };
 
         let mut upstream_ids: Vec<String> = Vec::new();
         let mut downstream_ids: Vec<String> = Vec::new();
@@ -2135,6 +2378,9 @@ impl SymbolGraph {
                         continue;
                     };
                     if !include_bind_edges && edge.relation_type == EdgeRelationType::Bind {
+                        continue;
+                    }
+                    if is_excluded(&edge.source) {
                         continue;
                     }
                     if seen_eids.insert(eid.clone()) {
@@ -2159,6 +2405,9 @@ impl SymbolGraph {
                         continue;
                     };
                     if !include_bind_edges && edge.relation_type == EdgeRelationType::Bind {
+                        continue;
+                    }
+                    if is_excluded(&edge.source) {
                         continue;
                     }
                     if seen_eids.insert(eid.clone()) {
@@ -2186,6 +2435,9 @@ impl SymbolGraph {
                     if !include_bind_edges && edge.relation_type == EdgeRelationType::Bind {
                         continue;
                     }
+                    if is_excluded(&edge.target) {
+                        continue;
+                    }
                     if seen_eids.insert(eid.clone()) {
                         collected_edges.push(edge_to_dto(edge));
                     }
@@ -2210,6 +2462,9 @@ impl SymbolGraph {
                         continue;
                     };
                     if !include_bind_edges && edge.relation_type == EdgeRelationType::Bind {
+                        continue;
+                    }
+                    if is_excluded(&edge.target) {
                         continue;
                     }
                     if seen_eids.insert(eid.clone()) {
@@ -3003,9 +3258,22 @@ fn frame_overhead(arch_bits: u8, is_isr: bool) -> u32 {
     }
 }
 
+fn is_header_rel_path(rel: &str) -> bool {
+    let low = rel.to_ascii_lowercase();
+    low.ends_with(".h")
+        || low.ends_with(".hpp")
+        || low.ends_with(".hh")
+        || low.ends_with(".hxx")
+        || low.ends_with(".inl")
+        || low.ends_with(".ipp")
+        || low.ends_with(".tpp")
+        || low.ends_with(".inc")
+}
+
 fn compute_func_stack(
     f: &FuncSummary,
     arch_bits: u8,
+    target_abi: TargetAbi,
     domain: DomainProfile,
     type_map: &HashMap<String, TypeDefSummary>,
     const_map: &HashMap<String, i64>,
@@ -3017,7 +3285,15 @@ fn compute_func_stack(
 
     for decl in &f.local_decls {
         let mut visited = HashSet::new();
-        let elem_bytes = sizeof_c_type(&decl.base_type, decl.is_ptr, arch_bits, type_map, &mut visited);
+        let elem_bytes = sizeof_c_type_with_consts(
+            &decl.base_type,
+            decl.is_ptr,
+            arch_bits,
+            target_abi,
+            type_map,
+            const_map,
+            &mut visited,
+        );
 
         let mut is_vla = false;
         let count: u32 = if decl.array_dims.is_empty() {
