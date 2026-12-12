@@ -4,14 +4,18 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
+
+const MAX_CONCURRENT_READ_WORKERS: usize = 16;
 
 pub struct DaemonState {
     pub engine: RwLock<Option<WorkspaceEngine>>,
     pub indexing: AtomicBool,
+    pub init_generation: AtomicU64,
     pub cancelled_ids: Mutex<HashSet<String>>,
+    pub read_slots: Arc<(Mutex<usize>, Condvar)>,
 }
 
 impl DaemonState {
@@ -19,17 +23,16 @@ impl DaemonState {
         Self {
             engine: RwLock::new(None),
             indexing: AtomicBool::new(false),
+            init_generation: AtomicU64::new(0),
             cancelled_ids: Mutex::new(HashSet::new()),
+            read_slots: Arc::new((Mutex::new(0), Condvar::new())),
         }
     }
 
     pub fn take_cancelled(&self, id: &Value) -> bool {
         let key = id.to_string();
-        if let Ok(mut set) = self.cancelled_ids.lock() {
-            set.remove(&key)
-        } else {
-            false
-        }
+        let mut set = self.cancelled_ids.lock().unwrap_or_else(|e| e.into_inner());
+        set.remove(&key)
     }
 }
 
@@ -92,9 +95,11 @@ pub fn handle_request(
 ) {
     if method == "$/cancelRequest" {
         if let Some(cid) = params.get("id") {
-            if let Ok(mut set) = state.cancelled_ids.lock() {
-                set.insert(cid.to_string());
+            let mut set = state.cancelled_ids.lock().unwrap_or_else(|e| e.into_inner());
+            if set.len() > 512 {
+                set.clear();
             }
+            set.insert(cid.to_string());
         }
         return;
     }
@@ -145,6 +150,7 @@ pub fn handle_request(
                 arch_bits,
             );
 
+            let gen = state.init_generation.fetch_add(1, Ordering::SeqCst) + 1;
             if sync_mode {
                 let tr = transport.clone();
                 let (engine, ready) =
@@ -154,10 +160,11 @@ pub fn handle_request(
                             serde_json::to_value(prog).unwrap_or(Value::Null),
                         );
                     });
-                if let Ok(mut guard) = state.engine.write() {
+                if state.init_generation.load(Ordering::SeqCst) == gen {
+                    let mut guard = state.engine.write().unwrap_or_else(|e| e.into_inner());
                     *guard = Some(engine);
+                    state.indexing.store(false, Ordering::SeqCst);
                 }
-                state.indexing.store(false, Ordering::SeqCst);
                 transport.send_notification(
                     "flowsight/indexReady",
                     serde_json::to_value(&ready).unwrap_or(Value::Null),
@@ -181,21 +188,26 @@ pub fn handle_request(
                 let tr_bg = transport.clone();
                 thread::spawn(move || {
                     let tr_prog = tr_bg.clone();
+                    let st_prog = st_bg.clone();
                     let (engine, ready) =
                         WorkspaceEngine::build_from_model(model, cache_dir, |prog| {
-                            tr_prog.send_notification(
-                                "flowsight/indexProgress",
-                                serde_json::to_value(prog).unwrap_or(Value::Null),
-                            );
+                            if st_prog.init_generation.load(Ordering::SeqCst) == gen {
+                                tr_prog.send_notification(
+                                    "flowsight/indexProgress",
+                                    serde_json::to_value(prog).unwrap_or(Value::Null),
+                                );
+                            }
                         });
-                    if let Ok(mut guard) = st_bg.engine.write() {
+                    // Only commit if no newer `workspace/initialize` superseded this generation
+                    if st_bg.init_generation.load(Ordering::SeqCst) == gen {
+                        let mut guard = st_bg.engine.write().unwrap_or_else(|e| e.into_inner());
                         *guard = Some(engine);
+                        st_bg.indexing.store(false, Ordering::SeqCst);
+                        tr_bg.send_notification(
+                            "flowsight/indexReady",
+                            serde_json::to_value(ready).unwrap_or(Value::Null),
+                        );
                     }
-                    st_bg.indexing.store(false, Ordering::SeqCst);
-                    tr_bg.send_notification(
-                        "flowsight/indexReady",
-                        serde_json::to_value(ready).unwrap_or(Value::Null),
-                    );
                 });
             }
         }
@@ -205,7 +217,7 @@ pub fn handle_request(
                 return;
             };
             let content = params.get("content").and_then(|v| v.as_str());
-            let mut guard = state.engine.write().unwrap();
+            let mut guard = state.engine.write().unwrap_or_else(|e| e.into_inner());
             let Some(engine) = guard.as_mut() else {
                 transport.send_error(id, -32000, "Workspace not initialized");
                 return;
@@ -228,7 +240,7 @@ pub fn handle_request(
                 transport.send_error(id, -32602, "Missing filePath");
                 return;
             };
-            let mut guard = state.engine.write().unwrap();
+            let mut guard = state.engine.write().unwrap_or_else(|e| e.into_inner());
             let Some(engine) = guard.as_mut() else {
                 transport.send_error(id, -32000, "Workspace not initialized");
                 return;
@@ -251,7 +263,7 @@ pub fn handle_request(
                 transport.send_error(id, -32602, "Missing filePath");
                 return;
             };
-            let mut guard = state.engine.write().unwrap();
+            let mut guard = state.engine.write().unwrap_or_else(|e| e.into_inner());
             let Some(engine) = guard.as_mut() else {
                 transport.send_error(id, -32000, "Workspace not initialized");
                 return;
@@ -274,7 +286,7 @@ pub fn handle_request(
                 transport.send_error(id, -32602, "Missing targetName");
                 return;
             };
-            let mut guard = state.engine.write().unwrap();
+            let mut guard = state.engine.write().unwrap_or_else(|e| e.into_inner());
             let Some(engine) = guard.as_mut() else {
                 transport.send_error(id, -32000, "Workspace not initialized");
                 return;
@@ -296,7 +308,7 @@ pub fn handle_request(
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from);
-            let guard = state.engine.read().unwrap();
+            let guard = state.engine.read().unwrap_or_else(|e| e.into_inner());
             let Some(engine) = guard.as_ref() else {
                 transport.send_error(id, -32000, "Workspace not initialized");
                 return;
@@ -336,7 +348,7 @@ pub fn handle_request(
 
             // Fast read-lock path first; only upgrade to write-lock if file needs lazy indexing
             let needs_lazy_index = {
-                let guard = state.engine.read().unwrap();
+                let guard = state.engine.read().unwrap_or_else(|e| e.into_inner());
                 let Some(engine) = guard.as_ref() else {
                     transport.send_response(
                         id,
@@ -353,7 +365,7 @@ pub fn handle_request(
             };
 
             if needs_lazy_index {
-                let mut guard = state.engine.write().unwrap();
+                let mut guard = state.engine.write().unwrap_or_else(|e| e.into_inner());
                 let Some(engine) = guard.as_mut() else {
                     transport.send_response(
                         id,
@@ -381,11 +393,23 @@ pub fn handle_request(
             let st = state.clone();
             let tr = transport.clone();
             thread::spawn(move || {
+                // Bounded read worker slot to prevent unbounded OS thread explosion
+                let (lock, cvar) = &*st.read_slots;
+                {
+                    let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while *active >= MAX_CONCURRENT_READ_WORKERS {
+                        active = cvar.wait(active).unwrap_or_else(|e| e.into_inner());
+                    }
+                    *active += 1;
+                }
                 if st.take_cancelled(&id) {
                     tr.send_error(id, -32800, "Request cancelled");
-                    return;
+                } else {
+                    handle_readonly_request(&st, &tr, id, &method_owned, params);
                 }
-                handle_readonly_request(&st, &tr, id, &method_owned, params);
+                let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *active = active.saturating_sub(1);
+                cvar.notify_one();
             });
         }
         "shutdown" => {
@@ -410,7 +434,7 @@ fn handle_readonly_request(
     method: &str,
     params: Value,
 ) {
-    let guard = state.engine.read().unwrap();
+    let guard = state.engine.read().unwrap_or_else(|e| e.into_inner());
     match method {
         "graph/getButterflySlice" => {
             let Some(center_id) = params.get("centerSymbolId").and_then(|v| v.as_str()) else {

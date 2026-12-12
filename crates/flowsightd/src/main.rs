@@ -52,17 +52,27 @@ fn main() {
     let transport = RpcTransport::new();
     let state = Arc::new(DaemonState::new());
 
-    while let Ok(Some(msg)) = read_framed_message(&mut reader) {
-        let Some(method) = msg
-            .get("method")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-        else {
-            continue;
-        };
-        let id = msg.get("id").cloned().unwrap_or(Value::Null);
-        let params = msg.get("params").cloned().unwrap_or(Value::Null);
-        handle_request(state.clone(), transport.clone(), id, &method, params);
+    loop {
+        match read_framed_message(&mut reader) {
+            Ok(Some(msg)) => {
+                let Some(method) = msg
+                    .get("method")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                else {
+                    continue;
+                };
+                let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                handle_request(state.clone(), transport.clone(), id, &method, params);
+            }
+            Ok(None) => break,
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                // Survive malformed frames instead of killing the daemon
+                transport.send_error(Value::Null, -32700, &format!("Parse error: {}", err));
+            }
+            Err(_) => break,
+        }
     }
 }
 
