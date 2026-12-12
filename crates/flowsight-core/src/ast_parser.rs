@@ -1,6 +1,6 @@
 use crate::preprocessor::{eval_const_expr, prune_inactive_branches};
 use crate::types::{
-    is_heap_api, AstCallArg, AstDirectCall, AstIndirectCall, AstLocalDecl, AstParam,
+    is_heap_api, AstCallArg, AstDirectCall, AstIndirectCall, AstLambdaCall, AstLocalDecl, AstParam,
     AstParamForward, AstSlotCopy, AstSlotWrite, DeclRef, FileSymbolSummary, FuncSummary,
     GlobalVarSummary, MacroCallInfo, MethodDeclSummary, SlotKey, StructInitFieldBinding,
     TypeDefSummary, TypeFieldSummary, TypeKind,
@@ -22,13 +22,492 @@ pub fn is_cpp_file(rel_file: &str, content: &str) -> bool {
         return true;
     }
     if low.ends_with(".h") {
-        // Heuristic for C++ headers with .h extension
+        // Heuristic for C++ / Qt headers with .h extension
         return content.contains("\nclass ")
+            || content.starts_with("class ")
             || content.contains("\nnamespace ")
+            || content.starts_with("namespace ")
             || content.contains("template<")
-            || content.contains("template <");
+            || content.contains("template <")
+            || content.contains("Q_OBJECT")
+            || content.contains("Q_GADGET")
+            || content.contains("Q_SIGNALS")
+            || content.contains("Q_SLOTS")
+            || content.contains("signals:")
+            || content.contains("slots:");
     }
     false
+}
+
+#[derive(Default)]
+struct QtNormResult {
+    normalized: Option<String>,
+    signal_lines: HashSet<usize>,
+    slot_lines: HashSet<usize>,
+    emit_lines: HashSet<usize>,
+}
+
+fn has_qt_syntax_markers(source: &str) -> bool {
+    source.contains("Q_OBJECT")
+        || source.contains("Q_GADGET")
+        || source.contains("Q_SIGNALS")
+        || source.contains("Q_SLOTS")
+        || source.contains("signals:")
+        || source.contains("slots:")
+        || source.contains("QT_BEGIN_NAMESPACE")
+        || source.contains("QT_END_NAMESPACE")
+        || source.contains("Q_PROPERTY")
+        || source.contains("Q_INTERFACES")
+        || source.contains("Q_ENUM")
+        || source.contains("Q_INVOKABLE")
+        || source.contains("Q_SIGNAL")
+        || source.contains("Q_SLOT")
+        || source.contains("Q_DECL_")
+        || source.contains("Q_DECLARE_")
+        || source.contains("Q_PLUGIN_METADATA")
+        || source.contains("Q_CLASSINFO")
+        || source.contains("Q_FLAGS")
+        || source.contains("emit ")
+        || source.contains("emit\t")
+        || source.contains("Q_EMIT ")
+}
+
+/// Line-number-preserving Qt syntax normalizer so `tree-sitter-cpp` can parse Qt classes,
+/// `Q_OBJECT`, `signals:`, `public/private/protected slots:`, `Q_PROPERTY(...)`, and `emit`
+/// without generating AST `ERROR` nodes or shifting source line numbers.
+fn normalize_qt_syntax(source: &str) -> QtNormResult {
+    if !has_qt_syntax_markers(source) {
+        return QtNormResult::default();
+    }
+
+    // Pass 1: blank paren-style Qt meta-object macros while preserving every '\n' / '\r'
+    let paren_macros = [
+        "Q_PROPERTY",
+        "Q_INTERFACES",
+        "Q_ENUMS",
+        "Q_ENUM",
+        "Q_FLAGS",
+        "Q_CLASSINFO",
+        "Q_DECLARE_METATYPE",
+        "Q_DECLARE_INTERFACE",
+        "Q_PLUGIN_METADATA",
+        "Q_DISABLE_COPY",
+        "Q_DECLARE_FLAGS",
+        "Q_DECLARE_OPERATORS_FOR_FLAGS",
+    ];
+    let bytes = source.as_bytes();
+    let mut pass1 = bytes.to_vec();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+    let mut in_str = false;
+    let mut in_chr = false;
+    while i < len {
+        let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            if b == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                in_block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_str {
+            if b == b'\\' && i + 1 < len {
+                i += 2;
+            } else {
+                if b == b'"' {
+                    in_str = false;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if in_chr {
+            if b == b'\\' && i + 1 < len {
+                i += 2;
+            } else {
+                if b == b'\'' {
+                    in_chr = false;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            in_chr = true;
+            i += 1;
+            continue;
+        }
+
+        if b == b'Q' && (i == 0 || !is_ident_byte(bytes[i - 1])) {
+            let mut matched_len = None;
+            for m in &paren_macros {
+                let mb = m.as_bytes();
+                if i + mb.len() <= len
+                    && &bytes[i..i + mb.len()] == mb
+                    && (i + mb.len() == len || !is_ident_byte(bytes[i + mb.len()]))
+                {
+                    matched_len = Some(mb.len());
+                    break;
+                }
+            }
+            if let Some(ml) = matched_len {
+                let mut j = i + ml;
+                while j < len && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                if j < len && bytes[j] == b'(' {
+                    let mut depth = 0usize;
+                    let mut p_in_str = false;
+                    let mut p_in_chr = false;
+                    let mut k = j;
+                    while k < len {
+                        let cb = bytes[k];
+                        if p_in_str {
+                            if cb == b'\\' && k + 1 < len {
+                                k += 2;
+                                continue;
+                            }
+                            if cb == b'"' {
+                                p_in_str = false;
+                            }
+                        } else if p_in_chr {
+                            if cb == b'\\' && k + 1 < len {
+                                k += 2;
+                                continue;
+                            }
+                            if cb == b'\'' {
+                                p_in_chr = false;
+                            }
+                        } else if cb == b'"' {
+                            p_in_str = true;
+                        } else if cb == b'\'' {
+                            p_in_chr = true;
+                        } else if cb == b'(' {
+                            depth += 1;
+                        } else if cb == b')' {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                k += 1;
+                                break;
+                            }
+                        }
+                        k += 1;
+                    }
+                    for p in &mut pass1[i..k] {
+                        if *p != b'\n' && *p != b'\r' {
+                            *p = b' ';
+                        }
+                    }
+                    i = k;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let pass1_str = String::from_utf8_lossy(&pass1).into_owned();
+
+    // Pass 2: line-by-line normalization for signals:/slots:/Q_OBJECT/emit (strictly same line count)
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum QtSection {
+        Normal,
+        Signals,
+        Slots,
+    }
+
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut signal_lines = HashSet::new();
+    let mut slot_lines = HashSet::new();
+    let mut emit_lines = HashSet::new();
+    let mut section_stack: Vec<QtSection> = vec![QtSection::Normal];
+    let mut block_comment = false;
+
+    for (idx, raw_line) in pass1_str.split('\n').enumerate() {
+        let line_no = idx + 1;
+        let has_cr = raw_line.ends_with('\r');
+        let line_body = if has_cr {
+            &raw_line[..raw_line.len() - 1]
+        } else {
+            raw_line
+        };
+
+        let mut chars: Vec<char> = line_body.chars().collect();
+        let n = chars.len();
+        let mut is_code = vec![false; n];
+        let mut ci = 0usize;
+        let mut l_in_str = false;
+        let mut l_in_chr = false;
+        while ci < n {
+            if block_comment {
+                if chars[ci] == '*' && ci + 1 < n && chars[ci + 1] == '/' {
+                    block_comment = false;
+                    ci += 2;
+                } else {
+                    ci += 1;
+                }
+                continue;
+            }
+            if l_in_str {
+                if chars[ci] == '\\' && ci + 1 < n {
+                    ci += 2;
+                } else {
+                    if chars[ci] == '"' {
+                        l_in_str = false;
+                    }
+                    ci += 1;
+                }
+                continue;
+            }
+            if l_in_chr {
+                if chars[ci] == '\\' && ci + 1 < n {
+                    ci += 2;
+                } else {
+                    if chars[ci] == '\'' {
+                        l_in_chr = false;
+                    }
+                    ci += 1;
+                }
+                continue;
+            }
+            if chars[ci] == '/' && ci + 1 < n && chars[ci + 1] == '/' {
+                break;
+            }
+            if chars[ci] == '/' && ci + 1 < n && chars[ci + 1] == '*' {
+                block_comment = true;
+                ci += 2;
+                continue;
+            }
+            if chars[ci] == '"' {
+                l_in_str = true;
+                ci += 1;
+                continue;
+            }
+            if chars[ci] == '\'' {
+                l_in_chr = true;
+                ci += 1;
+                continue;
+            }
+            is_code[ci] = true;
+            ci += 1;
+        }
+
+        // Extract code-only trimmed string to detect access specifiers cleanly
+        let code_only: String = chars
+            .iter()
+            .enumerate()
+            .filter(|(k, _)| is_code[*k])
+            .map(|(_, ch)| *ch)
+            .collect();
+        let trimmed_code = code_only.trim();
+
+        let mut is_access_spec_line = false;
+        if trimmed_code == "signals:" || trimmed_code == "Q_SIGNALS:" {
+            is_access_spec_line = true;
+            if let Some(top) = section_stack.last_mut() {
+                *top = QtSection::Signals;
+            }
+            // Replace `signals:` or `Q_SIGNALS:` in place with `public: `
+            if let Some(pos) = line_body.find("signals:").or_else(|| line_body.find("Q_SIGNALS:")) {
+                let pat_len = if line_body[pos..].starts_with("signals:") { 8 } else { 10 };
+                let char_pos = line_body[..pos].chars().count();
+                let repl: Vec<char> = "public:".chars().collect();
+                for k in 0..pat_len {
+                    if char_pos + k < chars.len() {
+                        chars[char_pos + k] = if k < repl.len() { repl[k] } else { ' ' };
+                    }
+                }
+            }
+        } else if trimmed_code.ends_with(':') {
+            let parts: Vec<&str> = trimmed_code[..trimmed_code.len() - 1]
+                .split_whitespace()
+                .collect();
+            if parts.len() == 2
+                && matches!(parts[0], "public" | "private" | "protected")
+                && matches!(parts[1], "slots" | "Q_SLOTS")
+            {
+                is_access_spec_line = true;
+                if let Some(top) = section_stack.last_mut() {
+                    *top = QtSection::Slots;
+                }
+                // Replace `public slots:` -> `public:      ` (same length, valid C++)
+                if let Some(acc_pos) = line_body.find(parts[0]) {
+                    if let Some(colon_rel) = line_body[acc_pos..].find(':') {
+                        let span_end = acc_pos + colon_rel + 1;
+                        let start_c = line_body[..acc_pos].chars().count();
+                        let end_c = line_body[..span_end].chars().count();
+                        let repl_str = format!("{}:", parts[0]);
+                        let repl: Vec<char> = repl_str.chars().collect();
+                        for (off, idx_c) in (start_c..end_c).enumerate() {
+                            if idx_c < chars.len() {
+                                chars[idx_c] = if off < repl.len() { repl[off] } else { ' ' };
+                            }
+                        }
+                    }
+                }
+            } else if parts.len() == 1 && matches!(parts[0], "public" | "private" | "protected") {
+                is_access_spec_line = true;
+                if let Some(top) = section_stack.last_mut() {
+                    *top = QtSection::Normal;
+                }
+            }
+        }
+
+        // Token-level replacements on code regions
+        let mut ti = 0usize;
+        while ti < n {
+            if !is_code[ti] || !is_ident_char(chars[ti]) {
+                ti += 1;
+                continue;
+            }
+            let start = ti;
+            while ti < n && is_code[ti] && is_ident_char(chars[ti]) {
+                ti += 1;
+            }
+            let tok: String = chars[start..ti].iter().collect();
+            match tok.as_str() {
+                "Q_OBJECT"
+                | "Q_GADGET"
+                | "Q_NAMESPACE"
+                | "QT_BEGIN_NAMESPACE"
+                | "QT_END_NAMESPACE"
+                | "Q_INVOKABLE"
+                | "Q_DECL_EXPORT"
+                | "Q_DECL_IMPORT" => {
+                    for ch in &mut chars[start..ti] {
+                        *ch = ' ';
+                    }
+                }
+                "Q_SIGNAL" => {
+                    signal_lines.insert(line_no);
+                    for ch in &mut chars[start..ti] {
+                        *ch = ' ';
+                    }
+                }
+                "Q_SLOT" => {
+                    slot_lines.insert(line_no);
+                    for ch in &mut chars[start..ti] {
+                        *ch = ' ';
+                    }
+                }
+                "Q_DECL_OVERRIDE" => {
+                    let repl: Vec<char> = "override".chars().collect();
+                    for (off, ch) in chars[start..ti].iter_mut().enumerate() {
+                        *ch = if off < repl.len() { repl[off] } else { ' ' };
+                    }
+                }
+                "Q_DECL_FINAL" => {
+                    let repl: Vec<char> = "final".chars().collect();
+                    for (off, ch) in chars[start..ti].iter_mut().enumerate() {
+                        *ch = if off < repl.len() { repl[off] } else { ' ' };
+                    }
+                }
+                "emit" | "Q_EMIT" => {
+                    // Check preceding non-whitespace code char is start-of-line or statement delimiter
+                    let mut prev_ok = true;
+                    let mut p = start;
+                    while p > 0 {
+                        p -= 1;
+                        if !is_code[p] || chars[p].is_whitespace() {
+                            continue;
+                        }
+                        prev_ok = matches!(chars[p], ';' | '{' | '}' | ')' | ':');
+                        break;
+                    }
+                    // Check following whitespace + identifier (avoid `obj->emit()` or `emit()`)
+                    let mut next_ok = false;
+                    if ti < n && chars[ti].is_whitespace() {
+                        let mut q = ti;
+                        while q < n && chars[q].is_whitespace() {
+                            q += 1;
+                        }
+                        if q < n && is_code[q] && is_ident_char(chars[q]) {
+                            next_ok = true;
+                        }
+                    }
+                    if prev_ok && next_ok {
+                        emit_lines.insert(line_no);
+                        for ch in &mut chars[start..ti] {
+                            *ch = ' ';
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Record signal/slot declaration lines inside active Qt sections
+        if !is_access_spec_line && !trimmed_code.is_empty() && trimmed_code != "};" && trimmed_code != "}" {
+            match section_stack.last().copied().unwrap_or(QtSection::Normal) {
+                QtSection::Signals => {
+                    signal_lines.insert(line_no);
+                }
+                QtSection::Slots => {
+                    slot_lines.insert(line_no);
+                }
+                QtSection::Normal => {}
+            }
+        }
+
+        // Update brace stack for class nesting
+        for k in 0..n {
+            if !is_code[k] {
+                continue;
+            }
+            if chars[k] == '{' {
+                section_stack.push(QtSection::Normal);
+            } else if chars[k] == '}' && section_stack.len() > 1 {
+                section_stack.pop();
+            }
+        }
+
+        let mut rebuilt: String = chars.into_iter().collect();
+        if has_cr {
+            rebuilt.push('\r');
+        }
+        out_lines.push(rebuilt);
+    }
+
+    QtNormResult {
+        normalized: Some(out_lines.join("\n")),
+        signal_lines,
+        slot_lines,
+        emit_lines,
+    }
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
 }
 
 pub fn parse_file_summary(
@@ -53,9 +532,18 @@ pub fn parse_file_summary(
     //    header guards `#ifndef FOO_H / #define FOO_H` stay intact and dead `#if 0` /
     //    inactive chip `#ifdef` branches are excluded from both includes and defines).
     let prune_res = prune_inactive_branches(raw_content, project_defines, strict_macros);
-    let source = &prune_res.pruned_source;
-    let includes = extract_includes(source);
-    let (all_defines, mut const_macros, macro_call_bodies) = extract_defines(source, external_consts);
+    let pruned_source = &prune_res.pruned_source;
+    let includes = extract_includes(pruned_source);
+    let (all_defines, mut const_macros, macro_call_bodies) =
+        extract_defines(pruned_source, external_consts);
+
+    // 2. Line-preserving Qt meta-object syntax normalization for C++/Qt files
+    let qt_norm = if is_cpp {
+        normalize_qt_syntax(pruned_source)
+    } else {
+        QtNormResult::default()
+    };
+    let source: &str = qt_norm.normalized.as_deref().unwrap_or(pruned_source);
 
     // Update consts with any external macros
     for (k, v) in external_consts {
@@ -81,7 +569,7 @@ pub fn parse_file_summary(
     };
 
     let src_bytes = source.as_bytes();
-    let lines: Vec<&str> = source.split('\n').collect();
+    let lines: Vec<&str> = pruned_source.split('\n').collect();
 
     let mut type_defs = Vec::new();
     let mut globals = Vec::new();
@@ -100,6 +588,7 @@ pub fn parse_file_summary(
         &lines,
         None,
         None,
+        &qt_norm,
         &mut type_defs,
         &mut globals,
         &mut declarations,
@@ -107,6 +596,17 @@ pub fn parse_file_summary(
         &mut using_namespaces,
         &mut file_var_types,
     );
+
+    // Build same-file class field type map so inline header methods know class members directly
+    let mut local_class_fields: HashMap<String, HashMap<String, String>> = HashMap::new();
+    for td in &type_defs {
+        if matches!(td.kind, TypeKind::Class | TypeKind::Struct) && !td.fields.is_empty() {
+            let entry = local_class_fields.entry(td.name.clone()).or_default();
+            for fld in &td.fields {
+                entry.insert(fld.name.clone(), fld.base_type.clone());
+            }
+        }
+    }
 
     // Collect functions (including C++ namespace / class methods)
     collect_functions(
@@ -117,6 +617,8 @@ pub fn parse_file_summary(
         None,
         None,
         &file_var_types,
+        &local_class_fields,
+        &qt_norm,
         &mut functions,
     );
 
@@ -452,6 +954,24 @@ fn unwrap_smart_ptr_type(cleaned: &str) -> String {
     cleaned.to_string()
 }
 
+fn is_qt_connect_call(call: Node, src: &[u8]) -> bool {
+    let Some(fn_node) = call.child_by_field_name("function") else {
+        return false;
+    };
+    let name = match fn_node.kind() {
+        "identifier" => node_text(fn_node, src).trim(),
+        "qualified_identifier" | "scoped_identifier" => {
+            node_text(fn_node, src).trim().rsplit("::").next().unwrap_or("")
+        }
+        "field_expression" => fn_node
+            .child_by_field_name("field")
+            .map(|f| node_text(f, src).trim())
+            .unwrap_or(""),
+        _ => "",
+    };
+    name == "connect"
+}
+
 fn clean_type_name(raw: &str) -> String {
     let base = raw
         .trim()
@@ -557,7 +1077,6 @@ fn extract_array_dims(node: Node, src: &[u8]) -> Vec<String> {
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn collect_top_level(
     node: Node,
     src: &[u8],
@@ -565,6 +1084,7 @@ fn collect_top_level(
     _lines: &[&str],
     ns: Option<&str>,
     cls: Option<&str>,
+    qt_norm: &QtNormResult,
     type_defs: &mut Vec<TypeDefSummary>,
     globals: &mut Vec<GlobalVarSummary>,
     declarations: &mut Vec<DeclRef>,
@@ -576,16 +1096,17 @@ fn collect_top_level(
     for child in node.children(&mut cursor) {
         match child.kind() {
             "type_definition" => {
-                parse_typedef(child, src, type_defs);
+                parse_typedef(child, src, rel_file, qt_norm, type_defs);
             }
             "struct_specifier" | "union_specifier" | "class_specifier" | "enum_specifier" => {
-                parse_aggregate_type(child, src, None, ns, type_defs);
+                parse_aggregate_type(child, src, rel_file, None, ns, qt_norm, type_defs);
             }
             "declaration" | "field_declaration" => {
                 parse_top_level_decl(
                     child,
                     src,
                     rel_file,
+                    qt_norm,
                     type_defs,
                     globals,
                     declarations,
@@ -644,6 +1165,7 @@ fn collect_top_level(
                         _lines,
                         next_ns.as_deref(),
                         cls,
+                        qt_norm,
                         type_defs,
                         globals,
                         declarations,
@@ -667,6 +1189,7 @@ fn collect_top_level(
                     _lines,
                     ns,
                     cls,
+                    qt_norm,
                     type_defs,
                     globals,
                     declarations,
@@ -680,7 +1203,13 @@ fn collect_top_level(
     }
 }
 
-fn parse_typedef(node: Node, src: &[u8], out: &mut Vec<TypeDefSummary>) {
+fn parse_typedef(
+    node: Node,
+    src: &[u8],
+    rel_file: &str,
+    qt_norm: &QtNormResult,
+    out: &mut Vec<TypeDefSummary>,
+) {
     let mut alias_names = Vec::new();
     let mut is_ptr_alias = false;
     let mut cursor = node.walk();
@@ -701,7 +1230,15 @@ fn parse_typedef(node: Node, src: &[u8], out: &mut Vec<TypeDefSummary>) {
     if let Some(ty) = node.child_by_field_name("type") {
         match ty.kind() {
             "struct_specifier" | "union_specifier" | "class_specifier" | "enum_specifier" => {
-                parse_aggregate_type(ty, src, alias_names.first().map(|s| s.as_str()), None, out);
+                parse_aggregate_type(
+                    ty,
+                    src,
+                    rel_file,
+                    alias_names.first().map(|s| s.as_str()),
+                    None,
+                    qt_norm,
+                    out,
+                );
                 for extra in alias_names.iter().skip(1) {
                     if let Some(base_n) = alias_names.first() {
                         out.push(TypeDefSummary {
@@ -735,8 +1272,10 @@ fn parse_typedef(node: Node, src: &[u8], out: &mut Vec<TypeDefSummary>) {
 fn parse_aggregate_type(
     node: Node,
     src: &[u8],
+    rel_file: &str,
     typedef_alias: Option<&str>,
     ns: Option<&str>,
+    qt_norm: &QtNormResult,
     out: &mut Vec<TypeDefSummary>,
 ) {
     let kind = match node.kind() {
@@ -772,6 +1311,13 @@ fn parse_aggregate_type(
                             }
                         }
                     }
+                    "qualified_type" | "dependent_type" => {
+                        let raw = node_text(sub, src).trim();
+                        let stripped = raw.split('<').next().unwrap_or(raw).trim().to_string();
+                        if !stripped.is_empty() {
+                            base_classes.push(stripped);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -793,24 +1339,37 @@ fn parse_aggregate_type(
     if let Some(body) = node.child_by_field_name("body") {
         let mut bc = body.walk();
         for ch in body.children(&mut bc) {
-            if matches!(ch.kind(), "field_declaration" | "declaration") {
-                if let Some(fn_decl) = find_first_kind(ch, "function_declarator") {
+            let actual = if ch.kind() == "template_declaration" {
+                let mut tc = ch.walk();
+                let found = ch.children(&mut tc).find(|n| {
+                    matches!(n.kind(), "field_declaration" | "declaration" | "function_definition")
+                });
+                found.unwrap_or(ch)
+            } else {
+                ch
+            };
+            if matches!(actual.kind(), "field_declaration" | "declaration" | "function_definition") {
+                if let Some(fn_decl) = find_first_kind(actual, "function_declarator") {
                     if !cls_owner.is_empty() {
-                        if let Some(m) = parse_member_method_decl(ch, fn_decl, src, &cls_owner, &qual_cls) {
+                        if let Some(m) = parse_member_method_decl(
+                            actual, fn_decl, src, rel_file, &cls_owner, &qual_cls, qt_norm,
+                        ) {
                             methods.push(m);
                         }
                     }
                     continue;
                 }
             }
-            if ch.kind() == "field_declaration" {
-                let base_t = extract_decl_base_type(ch, src).unwrap_or_else(|| "int".to_string());
-                let mut fc = ch.walk();
-                for sub in ch.children(&mut fc) {
+            if actual.kind() == "field_declaration" {
+                let base_t = extract_decl_base_type(actual, src).unwrap_or_else(|| "int".to_string());
+                let mut fc = actual.walk();
+                for sub in actual.children(&mut fc) {
                     if matches!(
                         sub.kind(),
                         "field_identifier"
                             | "pointer_declarator"
+                            | "reference_declarator"
+                            | "init_declarator"
                             | "array_declarator"
                             | "function_declarator"
                     ) {
@@ -920,15 +1479,22 @@ fn parse_member_method_decl(
     decl_node: Node,
     fn_decl: Node,
     src: &[u8],
+    rel_file: &str,
     cls_owner: &str,
     qual_cls: &str,
+    qt_norm: &QtNormResult,
 ) -> Option<MethodDeclSummary> {
     let name_node = fn_decl.child_by_field_name("declarator")?;
     let name = extract_declarator_ident(name_node, src)?;
     if name.is_empty() {
         return None;
     }
-    let raw = node_text(decl_node, src).trim();
+    let header_slice = if let Some(body) = decl_node.child_by_field_name("body") {
+        &src[decl_node.start_byte()..body.start_byte().min(src.len())]
+    } else {
+        &src[decl_node.start_byte()..decl_node.end_byte().min(src.len())]
+    };
+    let raw = std::str::from_utf8(header_slice).unwrap_or("").trim();
     let tokens: Vec<&str> = raw
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .collect();
@@ -936,8 +1502,9 @@ fn parse_member_method_decl(
     let is_override = tokens.contains(&"override");
     let is_final = tokens.contains(&"final");
     let is_static = tokens.contains(&"static");
-    let is_pure_virtual = raw.trim_end_matches(';').trim().ends_with("= 0")
-        || raw.trim_end_matches(';').trim().ends_with("=0");
+    let is_pure_virtual = decl_node.child_by_field_name("body").is_none()
+        && (raw.trim_end_matches(';').trim().ends_with("= 0")
+            || raw.trim_end_matches(';').trim().ends_with("=0"));
     let is_const = {
         let mut found = false;
         let mut c = fn_decl.walk();
@@ -952,10 +1519,12 @@ fn parse_member_method_decl(
     let (param_type_sig, min_arity) = extract_fn_params_sig(fn_decl, src);
     let max_arity = param_type_sig.len();
     let qualified_name = format!("{}::{}", qual_cls, name);
+    let line_start = decl_node.start_position().row + 1;
     Some(MethodDeclSummary {
         name,
         qualified_name,
         class_name: cls_owner.to_string(),
+        rel_file: rel_file.to_string(),
         param_type_sig,
         min_arity,
         max_arity,
@@ -965,15 +1534,19 @@ fn parse_member_method_decl(
         is_override,
         is_final,
         is_static,
-        line_start: decl_node.start_position().row + 1,
+        is_signal: qt_norm.signal_lines.contains(&line_start),
+        is_slot: qt_norm.slot_lines.contains(&line_start),
+        line_start,
         signature: raw.split_whitespace().collect::<Vec<_>>().join(" "),
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_top_level_decl(
     decl: Node,
     src: &[u8],
     rel_file: &str,
+    qt_norm: &QtNormResult,
     type_defs: &mut Vec<TypeDefSummary>,
     globals: &mut Vec<GlobalVarSummary>,
     declarations: &mut Vec<DeclRef>,
@@ -986,7 +1559,7 @@ fn parse_top_level_decl(
             "struct_specifier" | "union_specifier" | "class_specifier" | "enum_specifier"
         ) && ty.child_by_field_name("body").is_some()
         {
-            parse_aggregate_type(ty, src, None, None, type_defs);
+            parse_aggregate_type(ty, src, rel_file, None, None, qt_norm, type_defs);
         }
     }
 
@@ -1110,6 +1683,8 @@ fn collect_functions(
     ns: Option<&str>,
     cls: Option<&str>,
     file_var_types: &HashMap<String, String>,
+    local_class_fields: &HashMap<String, HashMap<String, String>>,
+    qt_norm: &QtNormResult,
     out: &mut Vec<FuncSummary>,
 ) {
     let mut cursor = node.walk();
@@ -1124,6 +1699,8 @@ fn collect_functions(
                     ns,
                     cls,
                     file_var_types,
+                    local_class_fields,
+                    qt_norm,
                 ) {
                     out.push(f);
                 }
@@ -1142,6 +1719,8 @@ fn collect_functions(
                         next_ns.as_deref(),
                         cls,
                         file_var_types,
+                        local_class_fields,
+                        qt_norm,
                         out,
                     );
                 }
@@ -1160,6 +1739,8 @@ fn collect_functions(
                         ns,
                         next_cls.as_deref(),
                         file_var_types,
+                        local_class_fields,
+                        qt_norm,
                         out,
                     );
                 }
@@ -1180,6 +1761,8 @@ fn collect_functions(
                     ns,
                     cls,
                     file_var_types,
+                    local_class_fields,
+                    qt_norm,
                     out,
                 );
             }
@@ -1188,6 +1771,7 @@ fn collect_functions(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_function(
     fn_node: Node,
     src: &[u8],
@@ -1196,6 +1780,8 @@ fn extract_function(
     ns: Option<&str>,
     enclosing_cls: Option<&str>,
     file_var_types: &HashMap<String, String>,
+    local_class_fields: &HashMap<String, HashMap<String, String>>,
+    qt_norm: &QtNormResult,
 ) -> Option<FuncSummary> {
     let decl_node = fn_node.child_by_field_name("declarator")?;
     let body_node = fn_node.child_by_field_name("body")?;
@@ -1281,10 +1867,16 @@ fn extract_function(
     let body_end_idx = body_node.end_position().row;
     let snippet = build_snippet(lines, body_start_idx + 1, body_end_idx);
 
-    // Parameters
+    // Parameters & same-file class fields
     let mut params = Vec::new();
     let mut local_var_types = HashMap::new();
     if let Some(ref cls) = scope_cls {
+        let short_cls = cls.rsplit("::").next().unwrap_or(cls);
+        if let Some(fields_map) = local_class_fields.get(short_cls).or_else(|| local_class_fields.get(cls)) {
+            for (fname, ftype) in fields_map {
+                local_var_types.insert(fname.clone(), ftype.clone());
+            }
+        }
         local_var_types.insert("this".to_string(), cls.clone());
     }
     let mut param_name_to_idx = HashMap::new();
@@ -1332,6 +1924,7 @@ fn extract_function(
         param_name_to_idx,
         local_var_types,
         file_var_types,
+        qt_emit_lines: &qt_norm.emit_lines,
         conditions: Vec::new(),
         local_decls: Vec::new(),
         seen_locals: HashSet::new(),
@@ -1384,6 +1977,8 @@ fn extract_function(
         is_override,
         is_final,
         is_const_method,
+        is_signal: qt_norm.signal_lines.contains(&line_start),
+        is_slot: qt_norm.slot_lines.contains(&line_start),
         is_isr,
         initcall_kind: None,
         doc_brief,
@@ -1532,6 +2127,7 @@ struct BodyWalkCtx<'a> {
     param_name_to_idx: HashMap<String, usize>,
     local_var_types: HashMap<String, String>,
     file_var_types: &'a HashMap<String, String>,
+    qt_emit_lines: &'a HashSet<usize>,
     conditions: Vec<String>,
     local_decls: Vec<AstLocalDecl>,
     seen_locals: HashSet<String>,
@@ -1640,9 +2236,22 @@ impl<'a> BodyWalkCtx<'a> {
                 }
             }
             "call_expression" => {
-                self.handle_call(node);
+                let is_qt_connect = is_qt_connect_call(node, self.src);
+                self.handle_call(node, is_qt_connect);
                 if let Some(al) = node.child_by_field_name("arguments") {
-                    self.walk(al);
+                    if is_qt_connect {
+                        // Skip descending into lambda_expression args of Qt connect() so
+                        // async slot calls are linked via Qt signal->slot edges rather than
+                        // synchronous calls from the registration function.
+                        let mut ac = al.walk();
+                        for ch in al.children(&mut ac) {
+                            if ch.kind() != "lambda_expression" {
+                                self.walk(ch);
+                            }
+                        }
+                    } else {
+                        self.walk(al);
+                    }
                 }
             }
             "identifier" => {
@@ -1801,13 +2410,14 @@ impl<'a> BodyWalkCtx<'a> {
         }
     }
 
-    fn handle_call(&mut self, call: Node) {
+    fn handle_call(&mut self, call: Node, is_qt_connect: bool) {
         let Some(fn_node) = call.child_by_field_name("function") else {
             return;
         };
         let line = call.start_position().row + 1;
         let col = fn_node.start_position().column;
         let expr = compact_expr(node_text(call, self.src));
+        let is_emit = self.qt_emit_lines.contains(&line);
 
         let mut args = Vec::new();
         let mut arg_types: Vec<Option<String>> = Vec::new();
@@ -1816,9 +2426,12 @@ impl<'a> BodyWalkCtx<'a> {
             let mut idx = 0usize;
             for ch in al.children(&mut ac) {
                 if !matches!(ch.kind(), "(" | ")" | ",") {
-                    if ch.kind() == "lambda_expression" || contains_kind(ch, "lambda_expression") {
-                        self.walk(ch);
-                    }
+                    let is_lambda = ch.kind() == "lambda_expression";
+                    let lambda_calls = if is_lambda && is_qt_connect {
+                        self.extract_lambda_calls(ch)
+                    } else {
+                        Vec::new()
+                    };
                     let raw_text = compact_expr(node_text(ch, self.src));
                     let ident = extract_fn_ident_from_expr(ch, self.src);
                     let address_of_ident = extract_address_of_ident(ch, self.src);
@@ -1829,6 +2442,8 @@ impl<'a> BodyWalkCtx<'a> {
                         raw_text,
                         ident,
                         address_of_ident,
+                        is_lambda,
+                        lambda_calls,
                     });
                     idx += 1;
                 }
@@ -1905,6 +2520,7 @@ impl<'a> BodyWalkCtx<'a> {
                         arg_types,
                         is_explicit_qualified: false,
                         is_value_receiver: false,
+                        is_emit,
                         conditions: self.conditions.clone(),
                     });
                 }
@@ -1930,6 +2546,7 @@ impl<'a> BodyWalkCtx<'a> {
                     arg_types,
                     is_explicit_qualified: true,
                     is_value_receiver: false,
+                    is_emit,
                     conditions: self.conditions.clone(),
                 });
             }
@@ -1978,6 +2595,7 @@ impl<'a> BodyWalkCtx<'a> {
                         arg_types,
                         is_explicit_qualified: false,
                         is_value_receiver: is_val_recv,
+                        is_emit,
                         conditions: self.conditions.clone(),
                     });
                 }
@@ -2012,6 +2630,46 @@ impl<'a> BodyWalkCtx<'a> {
             }
             _ => {}
         }
+    }
+
+    fn extract_lambda_calls(&self, lambda_node: Node) -> Vec<AstLambdaCall> {
+        let Some(body) = lambda_node.child_by_field_name("body") else {
+            return Vec::new();
+        };
+        let mut sub_ctx = BodyWalkCtx {
+            src: self.src,
+            param_name_to_idx: HashMap::new(),
+            local_var_types: self.local_var_types.clone(),
+            file_var_types: self.file_var_types,
+            qt_emit_lines: self.qt_emit_lines,
+            conditions: Vec::new(),
+            local_decls: Vec::new(),
+            seen_locals: HashSet::new(),
+            has_vla_or_alloca: false,
+            has_switch: false,
+            switch_expr: None,
+            switch_cases: Vec::new(),
+            direct_calls: Vec::new(),
+            indirect_calls: Vec::new(),
+            slot_writes: Vec::new(),
+            slot_copies: Vec::new(),
+            param_forwards: Vec::new(),
+            config_assignments: Vec::new(),
+            referenced_idents: HashSet::new(),
+            written_idents: HashSet::new(),
+            heap_apis: Vec::new(),
+        };
+        sub_ctx.walk(body);
+        sub_ctx
+            .direct_calls
+            .into_iter()
+            .map(|c| AstLambdaCall {
+                callee: c.callee,
+                qualifier: c.qualifier,
+                receiver_var: c.receiver_var,
+                line: c.line,
+            })
+            .collect()
     }
 
     fn extract_slot_keys_from_expr(&self, expr: Node) -> Vec<SlotKey> {

@@ -9,6 +9,7 @@ pub struct VirtualTriggerNode {
     pub name: String,
     pub signature: String,
     pub file: String,
+    pub line_start: usize,
     pub brief: String,
     pub is_isr: bool,
     pub is_callback: bool,
@@ -55,10 +56,11 @@ pub fn solve_all_callbacks<F>(
     summaries: &HashMap<String, FileSymbolSummary>,
     func_map: &HashMap<String, &FuncSummary>,
     type_map: &HashMap<String, TypeDefSummary>,
+    all_bases: &HashMap<String, Vec<String>>,
     resolve_callee: F,
 ) -> CallbackSolveResult
 where
-    F: Fn(&str, &str, Option<&str>) -> Option<String>,
+    F: Fn(&str, &str, Option<&str>, Option<&str>) -> Option<String>,
 {
     let mut virtual_nodes: Vec<VirtualTriggerNode> = Vec::new();
     let mut seen_virt: HashSet<String> = HashSet::new();
@@ -70,19 +72,21 @@ where
     let mut param_values: HashMap<(String, usize), Vec<CallbackBinding>> = HashMap::new();
     let mut slot_values: HashMap<SlotKey, Vec<CallbackBinding>> = HashMap::new();
 
-    let mut add_virt = |id: &str, name: &str, sig: &str, file: &str, brief: &str, is_isr: bool| {
-        if seen_virt.insert(id.to_string()) {
-            virtual_nodes.push(VirtualTriggerNode {
-                id: id.to_string(),
-                name: name.to_string(),
-                signature: sig.to_string(),
-                file: file.to_string(),
-                brief: brief.to_string(),
-                is_isr,
-                is_callback: !is_isr,
-            });
-        }
-    };
+    let mut add_virt_at =
+        |id: &str, name: &str, sig: &str, file: &str, line_start: usize, brief: &str, is_isr: bool| {
+            if seen_virt.insert(id.to_string()) {
+                virtual_nodes.push(VirtualTriggerNode {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    signature: sig.to_string(),
+                    file: file.to_string(),
+                    line_start: line_start.max(1),
+                    brief: brief.to_string(),
+                    is_isr,
+                    is_callback: !is_isr,
+                });
+            }
+        };
 
     let mut push_edge = |e: SolvedCallbackEdge| {
         let rt_tag = match e.relation_type {
@@ -103,7 +107,7 @@ where
     for summary in summaries.values() {
         for g in &summary.globals {
             for b in &g.struct_init_bindings {
-                let Some(target_id) = resolve_callee(&summary.rel_file, &b.target_fn, None) else {
+                let Some(target_id) = resolve_callee(&summary.rel_file, &b.target_fn, None, None) else {
                     continue;
                 };
                 let binding = CallbackBinding {
@@ -135,11 +139,12 @@ where
                 if is_kernel_or_framework_ops(&g.base_type, &b.field) {
                     let virt_id = format!("virt:ops:{}.{}", g.base_type, b.field);
                     let virt_name = format!("{}.{}", g.base_type, b.field);
-                    add_virt(
+                    add_virt_at(
                         &virt_id,
                         &virt_name,
                         &format!("/* Framework/Kernel Callback */ (*{})()", virt_name),
                         &summary.rel_file,
+                        b.line,
                         &format!("由结构体操作表 {} ({}.{}) 自动派发", g.base_type, g.name, b.field),
                         false,
                     );
@@ -175,7 +180,7 @@ where
                 func,
                 call,
                 &resolve_callee,
-                &mut add_virt,
+                &mut add_virt_at,
                 &mut push_edge,
                 &mut rtos_task_stacks,
                 &mut discovered_isr_ids,
@@ -191,10 +196,20 @@ where
                 if fn_ident == call.callee {
                     continue;
                 }
-                let Some(target_id) = resolve_callee(&func.rel_file, fn_ident, None) else {
+                let Some(target_id) = resolve_callee(
+                    &func.rel_file,
+                    fn_ident,
+                    None,
+                    func.class_name.as_deref(),
+                ) else {
                     continue;
                 };
-                if let Some(callee_id) = resolve_callee(&func.rel_file, &call.callee, call.qualifier.as_deref()) {
+                if let Some(callee_id) = resolve_callee(
+                    &func.rel_file,
+                    &call.callee,
+                    call.qualifier.as_deref(),
+                    func.class_name.as_deref(),
+                ) {
                     let binding = CallbackBinding {
                         target_symbol_id: target_id.clone(),
                         target_name: fn_ident.to_string(),
@@ -228,7 +243,12 @@ where
             if sw.rhs_param_index.is_some() {
                 continue;
             }
-            let Some(target_id) = resolve_callee(&func.rel_file, &sw.rhs_ident, None) else {
+            let Some(target_id) = resolve_callee(
+                &func.rel_file,
+                &sw.rhs_ident,
+                None,
+                func.class_name.as_deref(),
+            ) else {
                 continue;
             };
             for slot in &sw.lhs_slots {
@@ -325,7 +345,12 @@ where
         for (fn_id, func) in func_map {
             for pf in &func.param_forwards {
                 if let Some(incoming) = param_values.get(&(fn_id.clone(), pf.param_index)) {
-                    if let Some(callee_id) = resolve_callee(&func.rel_file, &pf.callee, None) {
+                    if let Some(callee_id) = resolve_callee(
+                        &func.rel_file,
+                        &pf.callee,
+                        None,
+                        func.class_name.as_deref(),
+                    ) {
                         for b in incoming {
                             if b.hop_chain.len() >= 8 || b.hop_chain.contains(&pf.callee) {
                                 continue;
@@ -533,52 +558,78 @@ where
         }
     }
 
-    // Build derived map from TypeDefSummary::base_classes & synthesize pure virtual anchor nodes
+    // Build derived map from TypeDefSummary::base_classes & synthesize pure virtual / Qt signal anchor nodes
     let mut derived_map: HashMap<String, Vec<String>> = HashMap::new();
+    let mut iface_or_signal_nodes: HashMap<(String, String), Vec<String>> = HashMap::new();
     for (cls_name, td) in type_map {
         if matches!(td.kind, TypeKind::Class | TypeKind::Struct) {
+            let short_cls = cls_name.rsplit("::").next().unwrap_or(cls_name).to_string();
             for base in &td.base_classes {
                 let short_base = base.rsplit("::").next().unwrap_or(base).to_string();
                 derived_map
                     .entry(short_base)
                     .or_default()
-                    .push(cls_name.clone());
+                    .push(short_cls.clone());
             }
             for m in &td.methods {
-                if (m.is_virtual || m.is_pure_virtual)
-                    && !defined_methods.contains(&(
-                        cls_name.clone(),
-                        m.name.clone(),
-                        m.param_type_sig.clone(),
-                        m.is_const,
-                    ))
-                {
+                let is_defined = defined_methods.contains(&(
+                    short_cls.clone(),
+                    m.name.clone(),
+                    m.param_type_sig.clone(),
+                    m.is_const,
+                ));
+                if m.is_signal && !is_defined {
+                    let sig_id = format!(
+                        "virt:signal:{}({}){}",
+                        m.qualified_name,
+                        m.param_type_sig.join(","),
+                        if m.is_const { " const" } else { "" }
+                    );
+                    add_virt_at(
+                        &sig_id,
+                        &m.qualified_name,
+                        &m.signature,
+                        &m.rel_file,
+                        m.line_start,
+                        &format!("Qt 信号 {}::{}()", short_cls, m.name),
+                        false,
+                    );
+                    iface_or_signal_nodes
+                        .entry((short_cls.clone(), m.name.clone()))
+                        .or_default()
+                        .push(sig_id);
+                } else if (m.is_virtual || m.is_pure_virtual) && !is_defined {
                     let virt_id = format!(
                         "virt:iface:{}({}){}",
                         m.qualified_name,
                         m.param_type_sig.join(","),
                         if m.is_const { " const" } else { "" }
                     );
-                    add_virt(
+                    add_virt_at(
                         &virt_id,
                         &m.qualified_name,
                         &m.signature,
-                        "",
+                        &m.rel_file,
+                        m.line_start,
                         &format!(
                             "C++ {}虚接口 {}::{}()",
                             if m.is_pure_virtual { "纯" } else { "" },
-                            cls_name,
+                            short_cls,
                             m.name
                         ),
                         false,
                     );
+                    iface_or_signal_nodes
+                        .entry((short_cls.clone(), m.name.clone()))
+                        .or_default()
+                        .push(virt_id.clone());
                     virtual_bases.push((
                         virt_id,
-                        cls_name.clone(),
+                        short_cls.clone(),
                         m.name.clone(),
                         m.param_type_sig.clone(),
                         m.is_const,
-                        String::new(),
+                        m.rel_file.clone(),
                         m.line_start,
                     ));
                 }
@@ -643,6 +694,19 @@ where
         }
     }
 
+    // ------------------------------------------------------------------------
+    // 6. Qt Signal/Slot Solver (Qt5 fn-ptr, Qt4 SIGNAL/SLOT, Lambda slots & emit flow)
+    // ------------------------------------------------------------------------
+    solve_qt_signal_slots(
+        func_map,
+        type_map,
+        all_bases,
+        &iface_or_signal_nodes,
+        &resolve_callee,
+        &mut add_virt_at,
+        &mut push_edge,
+    );
+
     CallbackSolveResult {
         virtual_nodes,
         edges,
@@ -664,8 +728,8 @@ fn handle_async_registration_primitive<F, V, E>(
     work_slots: &mut HashMap<String, Vec<(String, String, usize, String)>>,
     timer_slots: &mut HashMap<String, Vec<(String, String, usize, String)>>,
 ) where
-    F: Fn(&str, &str, Option<&str>) -> Option<String>,
-    V: FnMut(&str, &str, &str, &str, &str, bool),
+    F: Fn(&str, &str, Option<&str>, Option<&str>) -> Option<String>,
+    V: FnMut(&str, &str, &str, &str, usize, &str, bool),
     E: FnMut(SolvedCallbackEdge),
 {
     let cname = call.callee.as_str();
@@ -686,7 +750,7 @@ fn handle_async_registration_primitive<F, V, E>(
             }
             if let Some(arg) = call.args.get(idx) {
                 if let Some(ref handler_name) = arg.ident {
-                    if let Some(tid) = resolve_callee(&func.rel_file, handler_name, None) {
+                    if let Some(tid) = resolve_callee(&func.rel_file, handler_name, None, None) {
                         discovered_isr_ids.insert(tid.clone());
                         let virt_id = format!("virt:irq:{}", handler_name);
                         add_virt(
@@ -694,6 +758,7 @@ fn handle_async_registration_primitive<F, V, E>(
                             &format!("[Kernel IRQ] {}", handler_name),
                             &format!("irqreturn_t {}(int irq, void *dev_id)", handler_name),
                             &func.rel_file,
+                            call.line,
                             &format!("由 {}() 通过 {} 注册的硬件中断服务函数", func.name, cname),
                             true,
                         );
@@ -735,7 +800,7 @@ fn handle_async_registration_primitive<F, V, E>(
                 var_arg.address_of_ident.as_deref().or(var_arg.ident.as_deref()),
                 fn_arg.ident.as_deref(),
             ) {
-                if let Some(tid) = resolve_callee(&func.rel_file, fn_name, None) {
+                if let Some(tid) = resolve_callee(&func.rel_file, fn_name, None, None) {
                     let clean_v = clean_work_var_name(vraw);
                     work_slots.entry(clean_v).or_default().push((
                         tid.clone(),
@@ -768,7 +833,7 @@ fn handle_async_registration_primitive<F, V, E>(
                 var_arg.address_of_ident.as_deref().or(var_arg.ident.as_deref()),
                 fn_arg.ident.as_deref(),
             ) {
-                if let Some(tid) = resolve_callee(&func.rel_file, fn_name, None) {
+                if let Some(tid) = resolve_callee(&func.rel_file, fn_name, None, None) {
                     let clean_v = clean_work_var_name(vraw);
                     timer_slots.entry(clean_v).or_default().push((
                         tid.clone(),
@@ -794,8 +859,8 @@ fn handle_async_registration_primitive<F, V, E>(
         return;
     }
 
-    // C++ std::bind / std::thread(&Cls::method, ...) & Qt connect(sender, &S::sig, recv, &R::slot)
-    if matches!(cname, "bind" | "thread" | "connect") {
+    // C++ std::bind / std::thread(&Cls::method, ...) (Qt connect is handled in solve_qt_signal_slots)
+    if matches!(cname, "bind" | "thread") {
         for arg in &call.args {
             let raw = arg.raw_text.trim();
             if let Some(stripped) = raw.strip_prefix('&') {
@@ -803,7 +868,7 @@ fn handle_async_registration_primitive<F, V, E>(
                     let cls = q_part.trim();
                     let m = m_name.trim();
                     if !cls.is_empty() && !m.is_empty() {
-                        if let Some(tid) = resolve_callee(&func.rel_file, m, Some(cls)) {
+                        if let Some(tid) = resolve_callee(&func.rel_file, m, Some(cls), func.class_name.as_deref()) {
                             push_edge(SolvedCallbackEdge {
                                 source_id: caller_id.to_string(),
                                 target_id: tid,
@@ -820,21 +885,19 @@ fn handle_async_registration_primitive<F, V, E>(
                     }
                 }
             } else if let Some(ref fn_name) = arg.ident {
-                if matches!(cname, "bind" | "thread") {
-                    if let Some(tid) = resolve_callee(&func.rel_file, fn_name, None) {
-                        push_edge(SolvedCallbackEdge {
-                            source_id: caller_id.to_string(),
-                            target_id: tid,
-                            kind: EdgeKind::AsyncCallback,
-                            relation_type: EdgeRelationType::InvokeCb,
-                            label: format!("C++ {} ({})", cname, fn_name),
-                            registered_at: Some(format!("{}:{} ({})", func.rel_file, call.line, func.name)),
-                            call_site_line: Some(call.line),
-                            call_site_file: Some(func.rel_file.clone()),
-                            call_site_expr: Some(call.expr.clone()),
-                            conditions: call.conditions.clone(),
-                        });
-                    }
+                if let Some(tid) = resolve_callee(&func.rel_file, fn_name, None, func.class_name.as_deref()) {
+                    push_edge(SolvedCallbackEdge {
+                        source_id: caller_id.to_string(),
+                        target_id: tid,
+                        kind: EdgeKind::AsyncCallback,
+                        relation_type: EdgeRelationType::InvokeCb,
+                        label: format!("C++ {} ({})", cname, fn_name),
+                        registered_at: Some(format!("{}:{} ({})", func.rel_file, call.line, func.name)),
+                        call_site_line: Some(call.line),
+                        call_site_file: Some(func.rel_file.clone()),
+                        call_site_expr: Some(call.expr.clone()),
+                        conditions: call.conditions.clone(),
+                    });
                 }
             }
         }
@@ -860,7 +923,7 @@ fn handle_async_registration_primitive<F, V, E>(
 
     if let Some((fn_idx, stk_idx, mul, kind_lbl)) = task_spec {
         if let Some(fn_name) = call.args.get(fn_idx).and_then(|a| a.ident.as_deref()) {
-            if let Some(tid) = resolve_callee(&func.rel_file, fn_name, None) {
+            if let Some(tid) = resolve_callee(&func.rel_file, fn_name, None, None) {
                 if let Some(si) = stk_idx {
                     if let Some(stk_raw) = call.args.get(si).map(|a| a.raw_text.trim()) {
                         if let Ok(val) = stk_raw.parse::<u32>() {
@@ -933,6 +996,302 @@ fn clean_work_var_name(raw: &str) -> String {
         .unwrap_or(raw)
         .trim()
         .to_string()
+}
+
+fn infer_expr_var_type(
+    raw_expr: &str,
+    func: &FuncSummary,
+    type_map: &HashMap<String, TypeDefSummary>,
+    all_bases: &HashMap<String, Vec<String>>,
+) -> Option<String> {
+    let trimmed = raw_expr.trim().trim_start_matches('&').trim();
+    if trimmed == "this" {
+        return func.class_name.clone();
+    }
+    let var_name = trimmed
+        .strip_prefix("this->")
+        .unwrap_or(trimmed)
+        .trim();
+    if let Some(p) = func.params.iter().find(|p| p.name == var_name) {
+        if let Some(ref tn) = p.type_name {
+            return Some(tn.clone());
+        }
+    }
+    if let Some(ld) = func.local_decls.iter().find(|d| d.name == var_name) {
+        if !ld.base_type.is_empty() {
+            return Some(ld.base_type.clone());
+        }
+    }
+    if let Some(ref cls) = func.class_name {
+        let short_cls = cls.rsplit("::").next().unwrap_or(cls);
+        if let Some(td) = type_map.get(short_cls).or_else(|| type_map.get(cls)) {
+            if let Some(f) = td.fields.iter().find(|f| f.name == var_name) {
+                return Some(f.base_type.clone());
+            }
+        }
+        if let Some(bases) = all_bases.get(short_cls) {
+            for b in bases {
+                if let Some(td) = type_map.get(b) {
+                    if let Some(f) = td.fields.iter().find(|f| f.name == var_name) {
+                        return Some(f.base_type.clone());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_qt4_macro_method(raw: &str, macro_name: &str) -> Option<String> {
+    let t = raw.trim();
+    let rest = t.strip_prefix(macro_name)?.trim();
+    let inner = rest.strip_prefix('(')?.strip_suffix(')')?.trim();
+    let before_paren = inner.split('(').next().unwrap_or(inner).trim();
+    let name = before_paren.rsplit("::").next().unwrap_or(before_paren).trim();
+    if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        Some(name.to_string())
+    } else {
+        None
+    }
+}
+
+fn parse_qt5_member_ptr(raw: &str) -> Option<(String, String)> {
+    let stripped = raw.trim().strip_prefix('&')?.trim();
+    let (cls_part, method_part) = stripped.rsplit_once("::")?;
+    let cls = cls_part.trim();
+    let m = method_part.trim();
+    if !cls.is_empty() && !m.is_empty() {
+        Some((cls.to_string(), m.to_string()))
+    } else {
+        None
+    }
+}
+
+fn find_iface_or_signal_node(
+    cls: &str,
+    method: &str,
+    all_bases: &HashMap<String, Vec<String>>,
+    iface_or_signal_nodes: &HashMap<(String, String), Vec<String>>,
+) -> Option<String> {
+    let short_cls = cls.rsplit("::").next().unwrap_or(cls);
+    if let Some(vids) = iface_or_signal_nodes.get(&(short_cls.to_string(), method.to_string())) {
+        if let Some(first) = vids.first() {
+            return Some(first.clone());
+        }
+    }
+    if let Some(bases) = all_bases.get(short_cls) {
+        for b in bases {
+            if let Some(vids) = iface_or_signal_nodes.get(&(b.clone(), method.to_string())) {
+                if let Some(first) = vids.first() {
+                    return Some(first.clone());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_qt_signal_slots<F, V, E>(
+    func_map: &HashMap<String, &FuncSummary>,
+    type_map: &HashMap<String, TypeDefSummary>,
+    all_bases: &HashMap<String, Vec<String>>,
+    iface_or_signal_nodes: &HashMap<(String, String), Vec<String>>,
+    resolve_callee: &F,
+    add_virt: &mut V,
+    push_edge: &mut E,
+) where
+    F: Fn(&str, &str, Option<&str>, Option<&str>) -> Option<String>,
+    V: FnMut(&str, &str, &str, &str, usize, &str, bool),
+    E: FnMut(SolvedCallbackEdge),
+{
+    let mut sorted_funcs: Vec<(&String, &&FuncSummary)> = func_map.iter().collect();
+    sorted_funcs.sort_by(|a, b| a.0.cmp(b.0));
+
+    for (caller_id, func) in sorted_funcs {
+        for call in &func.direct_calls {
+            if call.callee != "connect" || call.args.len() < 3 {
+                continue;
+            }
+            let sender_arg = &call.args[0];
+            let signal_arg = &call.args[1];
+            let (recv_arg_opt, slot_arg) = if call.args.len() >= 4 {
+                (Some(&call.args[2]), &call.args[3])
+            } else {
+                (None, &call.args[2])
+            };
+
+            let inferred_sender_ty = infer_expr_var_type(
+                &sender_arg.raw_text,
+                func,
+                type_map,
+                all_bases,
+            )
+            .or_else(|| call.arg_types.first().and_then(|t| t.clone()));
+
+            let inferred_recv_ty = recv_arg_opt
+                .and_then(|ra| {
+                    infer_expr_var_type(&ra.raw_text, func, type_map, all_bases)
+                        .or_else(|| call.arg_types.get(2).and_then(|t| t.clone()))
+                })
+                .or_else(|| func.class_name.clone());
+
+            // 1. Parse signal endpoint (Qt5 `&S::sig` or Qt4 `SIGNAL(sig(...))`)
+            let (sig_cls_opt, sig_name_opt) = if let Some((cls, m)) = parse_qt5_member_ptr(&signal_arg.raw_text) {
+                (Some(cls), Some(m))
+            } else if let Some(m) = parse_qt4_macro_method(&signal_arg.raw_text, "SIGNAL") {
+                (inferred_sender_ty.clone(), Some(m))
+            } else {
+                (inferred_sender_ty.clone(), None)
+            };
+
+            let sig_label = match (&sig_cls_opt, &sig_name_opt) {
+                (Some(c), Some(m)) => format!("{}::{}", c, m),
+                (None, Some(m)) => m.clone(),
+                _ => signal_arg.raw_text.clone(),
+            };
+
+            // Resolve signal node: prefer user-defined signal/iface node or function; fallback to virtual Qt signal trigger
+            let signal_node_id: Option<String> = if let Some(ref sig_name) = sig_name_opt {
+                if let Some(ref sig_cls) = sig_cls_opt {
+                    find_iface_or_signal_node(sig_cls, sig_name, all_bases, iface_or_signal_nodes)
+                        .or_else(|| {
+                            resolve_callee(
+                                &func.rel_file,
+                                sig_name,
+                                Some(sig_cls.as_str()),
+                                func.class_name.as_deref(),
+                            )
+                        })
+                        .or_else(|| {
+                            let vid = format!("virt:qt_sig:{}::{}", sig_cls, sig_name);
+                            add_virt(
+                                &vid,
+                                &format!("{}::{}", sig_cls, sig_name),
+                                &format!("/* Qt Signal */ void {}::{}()", sig_cls, sig_name),
+                                &func.rel_file,
+                                call.line,
+                                &format!("Qt 信号 {}::{}()", sig_cls, sig_name),
+                                false,
+                            );
+                            Some(vid)
+                        })
+                } else {
+                    let vid = format!("virt:qt_sig:{}", sig_name);
+                    add_virt(
+                        &vid,
+                        sig_name,
+                        &format!("/* Qt Signal */ void {}()", sig_name),
+                        &func.rel_file,
+                        call.line,
+                        &format!("Qt 信号 {}()", sig_name),
+                        false,
+                    );
+                    Some(vid)
+                }
+            } else {
+                None
+            };
+
+            // 2. Parse slot target(s): Qt5 `&R::slot`, Qt4 `SLOT(slot(...))`, Lambda slot, or free function
+            let mut slot_targets: Vec<(String, String, bool)> = Vec::new(); // (sid, display_name, is_lambda)
+
+            if slot_arg.is_lambda {
+                for lc in &slot_arg.lambda_calls {
+                    let eff_q = lc.qualifier.clone().or_else(|| {
+                        lc.receiver_var.as_deref().and_then(|rv| {
+                            infer_expr_var_type(rv, func, type_map, all_bases)
+                        })
+                    });
+                    let resolved = resolve_callee(
+                        &func.rel_file,
+                        &lc.callee,
+                        eff_q.as_deref(),
+                        func.class_name.as_deref(),
+                    )
+                    .or_else(|| {
+                        let cls_hint = eff_q.as_deref().or(func.class_name.as_deref())?;
+                        find_iface_or_signal_node(cls_hint, &lc.callee, all_bases, iface_or_signal_nodes)
+                    });
+                    if let Some(tid) = resolved {
+                        slot_targets.push((tid, lc.callee.clone(), true));
+                    }
+                }
+            } else if let Some((cls, m)) = parse_qt5_member_ptr(&slot_arg.raw_text) {
+                let resolved = resolve_callee(
+                    &func.rel_file,
+                    &m,
+                    Some(cls.as_str()),
+                    func.class_name.as_deref(),
+                )
+                .or_else(|| find_iface_or_signal_node(&cls, &m, all_bases, iface_or_signal_nodes));
+                if let Some(tid) = resolved {
+                    slot_targets.push((tid, format!("{}::{}", cls, m), false));
+                }
+            } else if let Some(m) = parse_qt4_macro_method(&slot_arg.raw_text, "SLOT")
+                .or_else(|| parse_qt4_macro_method(&slot_arg.raw_text, "SIGNAL"))
+            {
+                let resolved = resolve_callee(
+                    &func.rel_file,
+                    &m,
+                    inferred_recv_ty.as_deref(),
+                    func.class_name.as_deref(),
+                )
+                .or_else(|| {
+                    inferred_recv_ty.as_deref().and_then(|rcls| {
+                        find_iface_or_signal_node(rcls, &m, all_bases, iface_or_signal_nodes)
+                    })
+                });
+                if let Some(tid) = resolved {
+                    slot_targets.push((tid, m, false));
+                }
+            } else if let Some(ref fn_name) = slot_arg.ident {
+                if let Some(tid) = resolve_callee(
+                    &func.rel_file,
+                    fn_name,
+                    None,
+                    func.class_name.as_deref(),
+                ) {
+                    slot_targets.push((tid, fn_name.clone(), false));
+                }
+            }
+
+            // 3. Emit Bind (connect caller -> slot) and InvokeCb (signal node -> slot) edges
+            for (slot_sid, slot_name, is_lambda) in slot_targets {
+                let kind_tag = if is_lambda { "Qt connect (lambda)" } else { "Qt connect" };
+                push_edge(SolvedCallbackEdge {
+                    source_id: caller_id.clone(),
+                    target_id: slot_sid.clone(),
+                    kind: EdgeKind::AsyncCallback,
+                    relation_type: EdgeRelationType::Bind,
+                    label: format!("{}: {} -> {}", kind_tag, sig_label, slot_name),
+                    registered_at: Some(format!("{}:{} ({})", func.rel_file, call.line, func.name)),
+                    call_site_line: Some(call.line),
+                    call_site_file: Some(func.rel_file.clone()),
+                    call_site_expr: Some(call.expr.clone()),
+                    conditions: call.conditions.clone(),
+                });
+                if let Some(ref sig_sid) = signal_node_id {
+                    push_edge(SolvedCallbackEdge {
+                        source_id: sig_sid.clone(),
+                        target_id: slot_sid,
+                        kind: EdgeKind::AsyncCallback,
+                        relation_type: EdgeRelationType::InvokeCb,
+                        label: if is_lambda {
+                            format!("Qt signal -> lambda ({})", slot_name)
+                        } else {
+                            format!("Qt signal -> slot ({})", slot_name)
+                        },
+                        registered_at: Some(format!("{}:{} ({})", func.rel_file, call.line, func.name)),
+                        call_site_line: Some(call.line),
+                        call_site_file: Some(func.rel_file.clone()),
+                        call_site_expr: Some(call.expr.clone()),
+                        conditions: call.conditions.clone(),
+                    });
+                }
+            }
+        }
+    }
 }
 
 fn is_kernel_or_framework_ops(base_type: &str, field: &str) -> bool {
