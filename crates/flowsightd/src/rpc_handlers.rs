@@ -1,7 +1,7 @@
 use flowsight_core::types::{ArchLayer, IndexProgressPayload};
 use flowsight_core::WorkspaceEngine;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -9,12 +9,40 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 
 const MAX_CONCURRENT_READ_WORKERS: usize = 16;
+const MAX_CANCELLED_IDS: usize = 512;
+
+struct ReadSlotGuard {
+    slots: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl ReadSlotGuard {
+    fn acquire(slots: Arc<(Mutex<usize>, Condvar)>) -> Self {
+        {
+            let (lock, cvar) = &*slots;
+            let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while *active >= MAX_CONCURRENT_READ_WORKERS {
+                active = cvar.wait(active).unwrap_or_else(|e| e.into_inner());
+            }
+            *active += 1;
+        }
+        Self { slots }
+    }
+}
+
+impl Drop for ReadSlotGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.slots;
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        cvar.notify_one();
+    }
+}
 
 pub struct DaemonState {
     pub engine: RwLock<Option<WorkspaceEngine>>,
     pub indexing: AtomicBool,
     pub init_generation: AtomicU64,
-    pub cancelled_ids: Mutex<HashSet<String>>,
+    pub cancelled_ids: Mutex<(HashSet<String>, VecDeque<String>)>,
     pub read_slots: Arc<(Mutex<usize>, Condvar)>,
 }
 
@@ -24,15 +52,27 @@ impl DaemonState {
             engine: RwLock::new(None),
             indexing: AtomicBool::new(false),
             init_generation: AtomicU64::new(0),
-            cancelled_ids: Mutex::new(HashSet::new()),
+            cancelled_ids: Mutex::new((HashSet::new(), VecDeque::new())),
             read_slots: Arc::new((Mutex::new(0), Condvar::new())),
+        }
+    }
+
+    pub fn insert_cancelled(&self, key: String) {
+        let mut guard = self.cancelled_ids.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.0.insert(key.clone()) {
+            guard.1.push_back(key);
+            while guard.1.len() > MAX_CANCELLED_IDS {
+                if let Some(old) = guard.1.pop_front() {
+                    guard.0.remove(&old);
+                }
+            }
         }
     }
 
     pub fn take_cancelled(&self, id: &Value) -> bool {
         let key = id.to_string();
-        let mut set = self.cancelled_ids.lock().unwrap_or_else(|e| e.into_inner());
-        set.remove(&key)
+        let mut guard = self.cancelled_ids.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0.remove(&key)
     }
 }
 
@@ -95,11 +135,7 @@ pub fn handle_request(
 ) {
     if method == "$/cancelRequest" {
         if let Some(cid) = params.get("id") {
-            let mut set = state.cancelled_ids.lock().unwrap_or_else(|e| e.into_inner());
-            if set.len() > 512 {
-                set.clear();
-            }
-            set.insert(cid.to_string());
+            state.insert_cancelled(cid.to_string());
         }
         return;
     }
@@ -142,16 +178,15 @@ pub fn handle_request(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
 
-            let (model, cache_dir, summary) = WorkspaceEngine::prepare_model_with_extras(
-                Path::new(ws_root),
-                &extra_roots,
-                storage_dir.as_deref(),
-                preferred_target.as_deref(),
-                arch_bits,
-            );
-
             let gen = state.init_generation.fetch_add(1, Ordering::SeqCst) + 1;
             if sync_mode {
+                let (model, cache_dir, summary) = WorkspaceEngine::prepare_model_with_extras(
+                    Path::new(ws_root),
+                    &extra_roots,
+                    storage_dir.as_deref(),
+                    preferred_target.as_deref(),
+                    arch_bits,
+                );
                 let tr = transport.clone();
                 let (engine, ready) =
                     WorkspaceEngine::build_from_model(model, cache_dir, |prog: IndexProgressPayload| {
@@ -177,16 +212,28 @@ pub fn handle_request(
                     }),
                 );
             } else {
+                // Move directory/model scanning off the stdin loop so $/cancelRequest and shutdown stay responsive
                 state.indexing.store(true, Ordering::SeqCst);
-                transport.send_response(
-                    id,
-                    json!({
-                        "summary": summary,
-                    }),
-                );
+                let ws_root_owned = ws_root.to_string();
                 let st_bg = state.clone();
                 let tr_bg = transport.clone();
                 thread::spawn(move || {
+                    let (model, cache_dir, summary) = WorkspaceEngine::prepare_model_with_extras(
+                        Path::new(&ws_root_owned),
+                        &extra_roots,
+                        storage_dir.as_deref(),
+                        preferred_target.as_deref(),
+                        arch_bits,
+                    );
+                    tr_bg.send_response(
+                        id,
+                        json!({
+                            "summary": summary,
+                        }),
+                    );
+                    if st_bg.init_generation.load(Ordering::SeqCst) != gen {
+                        return;
+                    }
                     let tr_prog = tr_bg.clone();
                     let st_prog = st_bg.clone();
                     let (engine, ready) =
@@ -282,25 +329,29 @@ pub fn handle_request(
             }
         }
         "workspace/switchTarget" => {
-            let Some(target_name) = params.get("targetName").and_then(|v| v.as_str()) else {
+            let Some(target_name) = params.get("targetName").and_then(|v| v.as_str()).map(|s| s.to_string()) else {
                 transport.send_error(id, -32602, "Missing targetName");
                 return;
             };
-            let mut guard = state.engine.write().unwrap_or_else(|e| e.into_inner());
-            let Some(engine) = guard.as_mut() else {
-                transport.send_error(id, -32000, "Workspace not initialized");
-                return;
-            };
-            match engine.switch_target(target_name) {
-                Ok(ready) => {
-                    transport.send_notification(
-                        "flowsight/indexReady",
-                        serde_json::to_value(&ready).unwrap_or(Value::Null),
-                    );
-                    transport.send_response(id, serde_json::to_value(ready).unwrap_or(Value::Null));
+            let st_bg = state.clone();
+            let tr_bg = transport.clone();
+            thread::spawn(move || {
+                let mut guard = st_bg.engine.write().unwrap_or_else(|e| e.into_inner());
+                let Some(engine) = guard.as_mut() else {
+                    tr_bg.send_error(id, -32000, "Workspace not initialized");
+                    return;
+                };
+                match engine.switch_target(&target_name) {
+                    Ok(ready) => {
+                        tr_bg.send_notification(
+                            "flowsight/indexReady",
+                            serde_json::to_value(&ready).unwrap_or(Value::Null),
+                        );
+                        tr_bg.send_response(id, serde_json::to_value(ready).unwrap_or(Value::Null));
+                    }
+                    Err(e) => tr_bg.send_error(id, -32001, &e),
                 }
-                Err(e) => transport.send_error(id, -32001, &e),
-            }
+            });
         }
         "workspace/synthesizeCompileCommands" => {
             let out_dir = params
@@ -393,23 +444,13 @@ pub fn handle_request(
             let st = state.clone();
             let tr = transport.clone();
             thread::spawn(move || {
-                // Bounded read worker slot to prevent unbounded OS thread explosion
-                let (lock, cvar) = &*st.read_slots;
-                {
-                    let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    while *active >= MAX_CONCURRENT_READ_WORKERS {
-                        active = cvar.wait(active).unwrap_or_else(|e| e.into_inner());
-                    }
-                    *active += 1;
-                }
+                // RAII bounded read worker slot: guaranteed release even if a handler panics
+                let _slot_guard = ReadSlotGuard::acquire(st.read_slots.clone());
                 if st.take_cancelled(&id) {
                     tr.send_error(id, -32800, "Request cancelled");
                 } else {
                     handle_readonly_request(&st, &tr, id, &method_owned, params);
                 }
-                let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
-                *active = active.saturating_sub(1);
-                cvar.notify_one();
             });
         }
         "shutdown" => {
@@ -467,11 +508,34 @@ fn handle_readonly_request(
                 })
                 .unwrap_or_default();
 
+            let exclude_patterns: Vec<String> = params
+                .get("excludePatterns")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let exclude_dirs: Vec<String> = params
+                .get("excludeDirs")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let exclude_external = params
+                .get("excludeExternal")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
             let Some(engine) = guard.as_ref() else {
                 transport.send_error(id, -32000, "Workspace not initialized");
                 return;
             };
-            match engine.get_butterfly_slice_with_expansions(
+            match engine.get_butterfly_slice_filtered(
                 center_id,
                 up,
                 down,
@@ -479,6 +543,9 @@ fn handle_readonly_request(
                 inc_bind,
                 &extra_up,
                 &extra_down,
+                &exclude_patterns,
+                &exclude_dirs,
+                exclude_external,
             ) {
                 Some(slice) => transport.send_response(id, serde_json::to_value(slice).unwrap_or(Value::Null)),
                 None => transport.send_error(id, -32004, "Symbol not found"),
@@ -527,11 +594,16 @@ fn handle_readonly_request(
                 transport.send_error(id, -32602, "Missing name");
                 return;
             };
+            let arch_bits = params
+                .get("archBits")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u8::try_from(v).ok())
+                .filter(|&b| b == 16 || b == 32 || b == 64);
             let Some(engine) = guard.as_ref() else {
                 transport.send_error(id, -32000, "Workspace not initialized");
                 return;
             };
-            match engine.inspect_type_layout(name) {
+            match engine.inspect_type_layout_with_arch(name, arch_bits) {
                 Some(info) => transport.send_response(id, serde_json::to_value(info).unwrap_or(Value::Null)),
                 None => transport.send_error(id, -32004, "Type not found"),
             }
@@ -570,11 +642,22 @@ fn handle_readonly_request(
             let max_depth = params.get("maxDepth").and_then(|v| v.as_u64()).unwrap_or(6) as usize;
             let overrides = parse_layer_overrides(params.get("layerOverrides"));
             let su_text = params.get("suText").and_then(|v| v.as_str());
+            let budget_override = params
+                .get("budgetStackBytes")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&b| b > 0);
             let Some(engine) = guard.as_ref() else {
                 transport.send_error(id, -32000, "Workspace not initialized");
                 return;
             };
-            match engine.get_feature_chain(root_id, max_depth, &overrides, su_text) {
+            match engine.get_feature_chain_with_budget(
+                root_id,
+                max_depth,
+                &overrides,
+                su_text,
+                budget_override,
+            ) {
                 Ok(chain) => transport.send_response(id, serde_json::to_value(chain).unwrap_or(Value::Null)),
                 Err(e) => transport.send_error(id, -32001, &e),
             }

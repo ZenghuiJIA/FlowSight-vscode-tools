@@ -33,6 +33,8 @@ fn read_framed_message<R: BufRead + Read>(reader: &mut R) -> io::Result<Option<V
         ));
     };
     if len > 64 * 1024 * 1024 {
+        // Drain declared payload bytes so subsequent framing reads stay synchronized
+        let _ = io::copy(&mut reader.take(len as u64), &mut io::sink());
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Frame exceeds 64MB limit",
