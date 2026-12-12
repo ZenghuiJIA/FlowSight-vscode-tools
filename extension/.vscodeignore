@@ -6,5 +6,7 @@ tsconfig.json
 package-lock.json
 *.ts
 !out/**
+out/tests/**
+banner.jpg
 **/*.map
 **/.DS_Store

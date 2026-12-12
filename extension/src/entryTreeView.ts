@@ -58,6 +58,13 @@ export class EntryTreeProvider implements vscode.TreeDataProvider<TreeNode>, vsc
     this._onDidChangeTreeData.fire();
   }
 
+  public clear(): void {
+    this.readyInfo = null;
+    this.entries = [];
+    this.errorMessage = null;
+    this._onDidChangeTreeData.fire();
+  }
+
   public dispose(): void {
     this._onDidChangeTreeData.dispose();
   }
@@ -104,6 +111,21 @@ export class EntryTreeProvider implements vscode.TreeDataProvider<TreeNode>, vsc
   public getChildren(element?: TreeNode): TreeNode[] {
     if (!element) {
       const roots: TreeNode[] = [];
+      if (this.errorMessage) {
+        roots.push({
+          kind: "meta",
+          label: "索引服务离线 / 失败",
+          description: "点击重试 · 查看日志",
+          icon: "warning",
+          command: {
+            command: "flowsight.reindex",
+            title: "Retry Workspace Indexing",
+          },
+        });
+        if (!this.readyInfo) {
+          return roots;
+        }
+      }
       if (this.readyInfo) {
         roots.push({
           kind: "meta",
@@ -142,18 +164,6 @@ export class EntryTreeProvider implements vscode.TreeDataProvider<TreeNode>, vsc
             title: "Cycle Entry Sort Mode",
           },
         });
-      } else if (this.errorMessage) {
-        roots.push({
-          kind: "meta",
-          label: "索引服务离线 / 失败",
-          description: "点击重试",
-          icon: "warning",
-          command: {
-            command: "flowsight.reindex",
-            title: "Retry Workspace Indexing",
-          },
-        });
-        return roots;
       } else {
         roots.push({
           kind: "meta",

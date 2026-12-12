@@ -237,7 +237,7 @@
       {
         "command": "flowsight.toggleLiveRelation",
         "key": "alt+r",
-        "when": "editorLangId == c || editorLangId == cpp || activeWebviewPanelId == 'flowsight.liveRelation' || focusedView == 'flowsight.bottomRelationView'"
+        "when": "(editorLangId == c || editorLangId == cpp || activeWebviewPanelId == 'flowsight.liveRelation' || focusedView == 'flowsight.bottomRelationView') && !findInputFocussed"
       },
       {
         "command": "flowsight.toggleLock",
@@ -247,6 +247,11 @@
       {
         "command": "flowsight.searchSymbol",
         "key": "alt+shift+f",
+        "when": "editorLangId == c || editorLangId == cpp || activeWebviewPanelId == 'flowsight.liveRelation' || focusedView == 'flowsight.bottomRelationView'"
+      },
+      {
+        "command": "flowsight.openStudio",
+        "key": "alt+shift+s",
         "when": "editorLangId == c || editorLangId == cpp || activeWebviewPanelId == 'flowsight.liveRelation' || focusedView == 'flowsight.bottomRelationView'"
       }
     ],

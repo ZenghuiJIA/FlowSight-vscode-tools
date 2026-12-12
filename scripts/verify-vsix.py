@@ -26,6 +26,9 @@ BASE_REQUIRED = (
     "extension/package.json",
     "extension/out/extension.js",
     "extension/media/assets/index.js",
+    "extension/media/assets/index.css",
+    "extension/resources/flowsight-icon.svg",
+    "extension/icon.png",
 )
 
 # 平台目录名 -> 包内引擎路径（与 extension/src/daemonClient.ts 的 resolveBinaryPath 对应）
@@ -38,7 +41,7 @@ ENGINES = {
 }
 
 # universal 通用包必含的主流跨平台引擎集合（与 .github/workflows/build.yml 矩阵保持一致）
-UNIVERSAL_PLATFORMS = ("linux-x64", "linux-arm64", "win32-x64", "darwin-arm64")
+UNIVERSAL_PLATFORMS = ("linux-x64", "linux-arm64", "win32-x64", "darwin-arm64", "darwin-x64")
 
 
 def read_target_platform(zf: zipfile.ZipFile) -> str | None:
@@ -70,7 +73,8 @@ def main(argv: list[str]) -> int:
 
     try:
         with zipfile.ZipFile(vsix) as zf:
-            names = set(zf.namelist())
+            infos = {info.filename: info for info in zf.infolist()}
+            names = set(infos.keys())
             target_platform = read_target_platform(zf)
     except (OSError, zipfile.BadZipFile) as exc:
         print(f"cannot read {vsix}: {exc}", file=sys.stderr)
@@ -94,6 +98,15 @@ def main(argv: list[str]) -> int:
         problems.append(f"missing required entries: {missing}")
     if foreign:
         problems.append(f"unexpected platform binaries: {foreign}")
+    for plat, eng_path in ENGINES.items():
+        if eng_path in infos:
+            info = infos[eng_path]
+            if info.file_size <= 0:
+                problems.append(f"daemon binary is empty (0 bytes): {eng_path}")
+            if not eng_path.endswith(".exe"):
+                unix_mode = (info.external_attr >> 16) & 0o777
+                if unix_mode != 0 and (unix_mode & 0o111) == 0:
+                    problems.append(f"Unix daemon binary missing +x permission ({oct(unix_mode)}): {eng_path}")
 
     if target_platform is None:
         problems.append("extension.vsixmanifest not found in the package")

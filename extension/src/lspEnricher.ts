@@ -1,3 +1,4 @@
+import * as fs from "fs";
 import * as vscode from "vscode";
 import { SymbolNodeDto } from "./types";
 
@@ -35,7 +36,7 @@ export async function queryActiveLspAllCalls(
         uri,
         pos
       ),
-      400
+      900
     );
     if (!items || items.length === 0) {
       return { outgoing: [], incoming: [] };
@@ -47,14 +48,14 @@ export async function queryActiveLspAllCalls(
           "vscode.provideOutgoingCalls",
           items[0]
         ),
-        400
+        900
       ),
       withTimeout(
         vscode.commands.executeCommand<vscode.CallHierarchyIncomingCall[]>(
           "vscode.provideIncomingCalls",
           items[0]
         ),
-        400
+        900
       ),
     ]);
 
@@ -67,7 +68,9 @@ export async function queryActiveLspAllCalls(
       for (const c of calls) {
         const targetItem = "to" in c ? c.to : (c as vscode.CallHierarchyIncomingCall).from;
         if (!targetItem) continue;
-        const cleanName = targetItem.name.split("(")[0].trim();
+        const cleanName = targetItem.name.includes("operator()")
+          ? targetItem.name.slice(0, targetItem.name.indexOf("operator()") + "operator()".length).trim()
+          : targetItem.name.split("(")[0].trim();
         out.push({
           name: cleanName,
           filePath: targetItem.uri.fsPath,
@@ -105,7 +108,7 @@ export async function queryLspDefinitionAtPosition(
         uri,
         pos
       ),
-      250
+      600
     );
     if (!res || res.length === 0) {
       return null;
@@ -140,11 +143,20 @@ export async function queryLspTypeSubtypes(
   const lineIdx = Math.max(0, (symbol.nameLine || symbol.lineStart) - 1);
   let targetCol = Math.max(0, symbol.nameCol || 0);
   try {
+    let lineText: string | null = null;
     const openDoc = vscode.workspace.textDocuments.find(
       (d) => d.uri.fsPath.toLowerCase() === symbol.absPath.toLowerCase()
     );
     if (openDoc && lineIdx < openDoc.lineCount) {
-      const lineText = openDoc.lineAt(lineIdx).text;
+      lineText = openDoc.lineAt(lineIdx).text;
+    } else if (fs.existsSync(symbol.absPath)) {
+      const raw = fs.readFileSync(symbol.absPath, "utf8");
+      const lines = raw.split(/\r?\n/);
+      if (lineIdx < lines.length) {
+        lineText = lines[lineIdx];
+      }
+    }
+    if (lineText) {
       const clsParts = symbol.qualifiedName.split("::");
       const clsName = clsParts.length >= 2 ? clsParts[clsParts.length - 2] : "";
       const clsCol = clsName ? lineText.indexOf(`${clsName}::`) : -1;
@@ -164,7 +176,7 @@ export async function queryLspTypeSubtypes(
         uri,
         pos
       ),
-      350
+      850
     );
     if (!items || items.length === 0) {
       return [];
@@ -174,7 +186,7 @@ export async function queryLspTypeSubtypes(
         "vscode.provideTypeHierarchySubtypes",
         items[0]
       ),
-      350
+      850
     );
     if (!subs || subs.length === 0) {
       return [];

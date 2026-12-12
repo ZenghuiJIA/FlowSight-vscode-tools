@@ -46,6 +46,7 @@ export class RelationViewController
   private locked = false;
   private history: HistoryEntryDto[] = [];
   private historyIdx = -1;
+  private lastHistoryWindowStart = 0;
   private pinnedSymbols: PinnedSymbolDto[] = [];
 
   private currentFocusId: string | null = null;
@@ -135,7 +136,44 @@ export class RelationViewController
     this.postState();
   }
 
-  public refreshConfig(): void {
+  public refreshConfig(opts?: { reloadBudget?: boolean; reloadNoise?: boolean }): void {
+    const cfg = vscode.workspace.getConfiguration("flowsight");
+    if (opts?.reloadNoise) {
+      this.hideNoiseEnabled = cfg.get<boolean>("hideNoiseByDefault", true);
+      if (this.currentFocusId && this.activeEntityKind === "FUNCTION") {
+        void this.focusSymbol(this.currentFocusId, false);
+        return;
+      }
+    }
+    if (opts?.reloadBudget) {
+      const savedBudget = this.context.workspaceState.get<number | null>(
+        STUDIO_BUDGET_STORAGE_KEY,
+        null
+      );
+      if (!savedBudget || savedBudget <= 0) {
+        const cfgBudget = cfg.get<number>("stackBudgetBytes", 0);
+        this.studioBudgetOverride = cfgBudget > 0 ? cfgBudget : null;
+        if (this.uiMode === "STUDIO" && this.studioChain) {
+          void this.loadStudioChain(this.studioChain.rootSymbolId);
+          return;
+        }
+      }
+    }
+    this.postState();
+  }
+
+  public resetWorkspaceState(): void {
+    this.readyInfo = null;
+    this.progressInfo = null;
+    this.errorMessage = null;
+    this.currentFocusId = null;
+    this.currentSlice = null;
+    this.studioChain = null;
+    this.globalVarInfo = null;
+    this.typeLayoutInfo = null;
+    this.history = [];
+    this.historyIdx = -1;
+    this.lastHistoryWindowStart = 0;
     this.postState();
   }
 
@@ -144,6 +182,10 @@ export class RelationViewController
     this.progressInfo = null;
     this.errorMessage = null;
     this.postState();
+    if (this.uiMode === "STUDIO" && this.studioChain) {
+      void this.loadStudioChain(this.studioChain.rootSymbolId);
+      return;
+    }
     const active = vscode.window.activeTextEditor;
     if (active && this.isCppDoc(active.document) && !this.locked && this.isViewVisible()) {
       void this.resolveEditorCursor(active);
@@ -169,6 +211,15 @@ export class RelationViewController
     this.sidePanelReady = false;
     panel.webview.html = this.getWebviewHtml(panel.webview);
     panel.webview.onDidReceiveMessage((msg) => void this.handleWebviewMessage(msg, "side"));
+    panel.onDidChangeViewState((ev) => {
+      if (ev.webviewPanel.visible) {
+        this.postState();
+        const active = vscode.window.activeTextEditor;
+        if (active && this.isCppDoc(active.document) && !this.locked && this.uiMode === "LIVE_BUTTERFLY") {
+          void this.resolveEditorCursor(active);
+        }
+      }
+    });
     panel.onDidDispose(() => {
       this.sidePanel = null;
       this.sidePanelReady = false;
@@ -223,6 +274,15 @@ export class RelationViewController
     };
     webviewView.webview.html = this.getWebviewHtml(webviewView.webview);
     webviewView.webview.onDidReceiveMessage((msg) => void this.handleWebviewMessage(msg, "bottom"));
+    webviewView.onDidChangeVisibility(() => {
+      if (webviewView.visible) {
+        this.postState();
+        const active = vscode.window.activeTextEditor;
+        if (active && this.isCppDoc(active.document) && !this.locked && this.uiMode === "LIVE_BUTTERFLY") {
+          void this.resolveEditorCursor(active);
+        }
+      }
+    });
     webviewView.onDidDispose(() => {
       this.bottomView = null;
       this.bottomViewReady = false;
@@ -260,16 +320,29 @@ export class RelationViewController
     );
   }
 
+  private async ensureViewVisible(): Promise<void> {
+    if (this.isViewVisible()) {
+      return;
+    }
+    if (this.sidePanel) {
+      this.sidePanel.reveal(this.sidePanel.viewColumn ?? vscode.ViewColumn.Beside, true);
+    } else if (this.bottomView) {
+      await vscode.commands.executeCommand("flowsight.bottomRelationView.focus");
+    } else {
+      await this.openSideSplit();
+    }
+  }
+
   public async openSymbol(
     symbolId: string,
     openStudioMode = false,
     pushHistory = true
   ): Promise<void> {
-    if (!this.sidePanel && !this.bottomView) {
-      await this.openSideSplit();
-    }
+    await this.ensureViewVisible();
     if (openStudioMode) {
       this.uiMode = "STUDIO";
+      this.activeEntityKind = "FUNCTION";
+      this.currentFocusId = symbolId;
       await this.loadStudioChain(symbolId);
     } else {
       this.uiMode = "LIVE_BUTTERFLY";
@@ -278,10 +351,9 @@ export class RelationViewController
   }
 
   public async openStudioFromCurrent(): Promise<void> {
-    if (!this.sidePanel && !this.bottomView) {
-      await this.openSideSplit();
-    }
+    await this.ensureViewVisible();
     this.uiMode = "STUDIO";
+    this.activeEntityKind = "FUNCTION";
     const targetId = this.currentFocusId;
     if (targetId) {
       await this.loadStudioChain(targetId);
@@ -366,20 +438,40 @@ export class RelationViewController
       );
       if (seq !== this.cursorReqSeq) return;
       if (res?.entityKind === "GLOBAL_VAR" && res.globalVarInfo) {
+        const changed =
+          this.activeEntityKind !== "GLOBAL_VAR" ||
+          this.globalVarInfo?.name !== res.globalVarInfo.name;
         this.activeEntityKind = "GLOBAL_VAR";
         this.globalVarInfo = res.globalVarInfo;
         this.typeLayoutInfo = null;
         this.currentEnclosingId = res.enclosingSymbol?.id ?? null;
         this.currentMatchedBy = res.matchedBy;
+        if (changed) {
+          this.pushHistoryEntry({
+            kind: "GLOBAL_VAR",
+            id: res.globalVarInfo.name,
+            label: res.globalVarInfo.name,
+          });
+        }
         this.postState();
         return;
       }
       if (res?.entityKind === "TYPE_DEF" && res.typeLayoutInfo) {
+        const changed =
+          this.activeEntityKind !== "TYPE_DEF" ||
+          this.typeLayoutInfo?.name !== res.typeLayoutInfo.name;
         this.activeEntityKind = "TYPE_DEF";
         this.typeLayoutInfo = res.typeLayoutInfo;
         this.globalVarInfo = null;
         this.currentEnclosingId = res.enclosingSymbol?.id ?? null;
         this.currentMatchedBy = res.matchedBy;
+        if (changed) {
+          this.pushHistoryEntry({
+            kind: "TYPE_DEF",
+            id: res.typeLayoutInfo.name,
+            label: res.typeLayoutInfo.name,
+          });
+        }
         this.postState();
         return;
       }
@@ -496,7 +588,7 @@ export class RelationViewController
         if (!sameFile) return false;
         const nearStart = Math.abs((n.lineStart || 0) - line) <= 3;
         const nearName = n.nameLine ? Math.abs(n.nameLine - line) <= 3 : false;
-        return nearStart || nearName || n.name === name;
+        return nearStart || nearName;
       });
     };
 
@@ -681,6 +773,13 @@ export class RelationViewController
       }
       return;
     }
+    if (type === "OPEN_IN_STUDIO") {
+      const sid = String(msg.symbolId || this.currentFocusId || "");
+      if (sid) {
+        await this.openSymbol(sid, true, true);
+      }
+      return;
+    }
     if (type === "RETURN_TO_FUNCTION") {
       this.activeEntityKind = "FUNCTION";
       this.globalVarInfo = null;
@@ -709,7 +808,10 @@ export class RelationViewController
     if (type === "INSPECT_TYPE") {
       const name = String(msg.name || "");
       const archBits = typeof msg.archBits === "number" ? msg.archBits : undefined;
-      const pushHist = msg.archBits === undefined;
+      const pushHist =
+        msg.pushHistory !== undefined
+          ? Boolean(msg.pushHistory)
+          : name !== this.typeLayoutInfo?.name || this.activeEntityKind !== "TYPE_DEF";
       if (name) {
         await this.inspectTypeByName(name, archBits, pushHist);
       }
@@ -880,7 +982,11 @@ export class RelationViewController
               ? vscode.ConfigurationTarget.Workspace
               : vscode.ConfigurationTarget.Global;
             await cfg.update("noiseFilterPatterns", [...cur, escaped], target);
-            this.postState();
+            if (this.currentFocusId && this.activeEntityKind === "FUNCTION") {
+              await this.focusSymbol(this.currentFocusId, false);
+            } else {
+              this.postState();
+            }
             vscode.window.setStatusBarMessage(`FlowSight: 已将 ${name}() 加入噪点过滤列表`, 2500);
           }
         } catch (err) {
@@ -900,7 +1006,11 @@ export class RelationViewController
             ? vscode.ConfigurationTarget.Workspace
             : vscode.ConfigurationTarget.Global;
           await cfg.update("noiseFilterPatterns", next, target);
-          this.postState();
+          if (this.currentFocusId && this.activeEntityKind === "FUNCTION") {
+            await this.focusSymbol(this.currentFocusId, false);
+          } else {
+            this.postState();
+          }
         } catch (err) {
           vscode.window.showErrorMessage(`移除噪点规则失败: ${String(err)}`);
         }
@@ -916,7 +1026,8 @@ export class RelationViewController
             language: "markdown",
             content,
           });
-          await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.Beside });
+          const col = vscode.window.activeTextEditor?.viewColumn ?? vscode.ViewColumn.One;
+          await vscode.window.showTextDocument(doc, { viewColumn: col });
           vscode.window.showInformationMessage("FlowSight: 已导出 Mermaid 架构图并复制到剪贴板。");
         } catch (err) {
           vscode.window.showErrorMessage(`导出 Mermaid 失败: ${String(err)}`);
@@ -994,18 +1105,21 @@ export class RelationViewController
       return;
     }
     if (type === "NAVIGATE_HISTORY_INDEX") {
-      const idx = Number(msg.index);
-      if (Number.isInteger(idx) && idx >= 0 && idx < this.history.length) {
-        this.historyIdx = idx;
+      const relIdx = Number(msg.index);
+      const realIdx = this.lastHistoryWindowStart + relIdx;
+      if (Number.isInteger(relIdx) && realIdx >= 0 && realIdx < this.history.length) {
+        this.historyIdx = realIdx;
         await this.navigateToHistoryEntry(this.history[this.historyIdx]);
       }
       return;
     }
     if (type === "SET_UI_MODE") {
       const mode = msg.mode === "STUDIO" ? "STUDIO" : "LIVE_BUTTERFLY";
+      const targetSid = typeof msg.symbolId === "string" && msg.symbolId ? msg.symbolId : this.currentFocusId;
       this.uiMode = mode;
-      if (mode === "STUDIO" && this.currentFocusId) {
-        await this.loadStudioChain(this.currentFocusId);
+      if (mode === "STUDIO" && targetSid) {
+        this.currentFocusId = targetSid;
+        await this.loadStudioChain(targetSid);
       } else {
         this.postState();
       }
@@ -1125,7 +1239,8 @@ export class RelationViewController
           language: "markdown",
           content: bundle.portingChecklistMd,
         });
-        await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.One });
+        const col = vscode.window.activeTextEditor?.viewColumn ?? vscode.ViewColumn.One;
+        await vscode.window.showTextDocument(doc, { viewColumn: col });
       } catch (err) {
         vscode.window.showErrorMessage(`预览移植清单失败: ${String(err)}`);
       }
@@ -1146,11 +1261,13 @@ export class RelationViewController
           rootSymbolId: rootId,
           layerOverrides: this.studioLayerOverrides,
         });
+        const lang = bundle.adapterFileName.endsWith(".cpp") ? "cpp" : "c";
         const doc = await vscode.workspace.openTextDocument({
-          language: "c",
+          language: lang,
           content: bundle.adapterCode,
         });
-        await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.One });
+        const col = vscode.window.activeTextEditor?.viewColumn ?? vscode.ViewColumn.One;
+        await vscode.window.showTextDocument(doc, { viewColumn: col });
       } catch (err) {
         vscode.window.showErrorMessage(`生成移植桩失败: ${String(err)}`);
       }
@@ -1211,19 +1328,25 @@ export class RelationViewController
       "spin_lock.*",
       "spin_unlock.*",
     ]);
-    const hideNoiseByDefault = cfg.get<boolean>("hideNoiseByDefault", true);
-    this.postMessage({
+    // Window history around active `historyIdx` (up to 12 items) and track `lastHistoryWindowStart`
+    const histWinSize = 12;
+    const histStart =
+      this.history.length > histWinSize
+        ? Math.max(0, Math.min(this.history.length - histWinSize, this.historyIdx - 6))
+        : 0;
+    this.lastHistoryWindowStart = histStart;
+    const historyWindow = this.history.slice(histStart, histStart + histWinSize);
+    const historyRelIndex = Math.max(0, this.historyIdx - histStart);
+
+    const buildPayload = (isBottom: boolean) => ({
       type: "STATE_SYNC",
       payload: {
         uiMode: this.uiMode,
         locked: this.locked,
         canGoBack: this.historyIdx > 0,
         canGoForward: this.historyIdx + 1 < this.history.length,
-        historyEntries: this.history.slice(-12),
-        historyIndex:
-          this.history.length > 12
-            ? Math.max(0, this.historyIdx - (this.history.length - 12))
-            : this.historyIdx,
+        historyEntries: historyWindow,
+        historyIndex: historyRelIndex,
         returnUiModeAfterInspect: this.returnUiModeAfterInspect,
         includeBindEdges: this.includeBindEdges,
         upstreamDepth: this.upstreamDepth,
@@ -1247,7 +1370,7 @@ export class RelationViewController
           this.lastLspHints && this.lastLspHints.centerSymbolId === this.currentSlice?.center.id
             ? this.lastLspHints
             : null,
-        isBottomDocked: Boolean(this.bottomView && !this.sidePanel),
+        isBottomDocked: isBottom,
         expandedUpstreamIds: Array.from(this.expandedUpstreamIds),
         expandedDownstreamIds: Array.from(this.expandedDownstreamIds),
         noisePatterns,
@@ -1256,14 +1379,31 @@ export class RelationViewController
         excludedDirs: this.excludedDirs,
       },
     });
+    if (this.sidePanel) {
+      void this.sidePanel.webview.postMessage(buildPayload(false));
+    }
+    if (this.bottomView) {
+      void this.bottomView.webview.postMessage(buildPayload(true));
+    }
   }
 
   private postMessage(data: unknown): void {
-    // Route exclusively to sidePanel when open, otherwise bottomView (prevents dual-webview duplicate delivery)
-    if (this.sidePanel) {
+    // Deliver to every visible webview so a background sidePanel never freezes an active bottomView
+    let sent = false;
+    if (this.sidePanel?.visible) {
       void this.sidePanel.webview.postMessage(data);
-    } else if (this.bottomView) {
+      sent = true;
+    }
+    if (this.bottomView?.visible) {
       void this.bottomView.webview.postMessage(data);
+      sent = true;
+    }
+    if (!sent) {
+      if (this.sidePanel) {
+        void this.sidePanel.webview.postMessage(data);
+      } else if (this.bottomView) {
+        void this.bottomView.webview.postMessage(data);
+      }
     }
   }
 

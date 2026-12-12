@@ -88,11 +88,19 @@ jobs:
             plat: darwin
             arch: arm64
             bin: flowsightd
+            target: ""
+          - os: macos-latest
+            plat: darwin
+            arch: x64
+            bin: flowsightd
+            target: x86_64-apple-darwin
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.plat }}-${{ matrix.arch }}
@@ -101,16 +109,24 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --release -p flowsightd
-          test -f "target/release/${{ matrix.bin }}" || {
-            echo "::error::missing daemon binary target/release/${{ matrix.bin }}"; exit 1; }
-          ls -l "target/release/${{ matrix.bin }}"
+          if [ -n "${{ matrix.target }}" ]; then
+            cargo build --release -p flowsightd --target "${{ matrix.target }}"
+            BIN_PATH="target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          else
+            cargo build --release -p flowsightd
+            BIN_PATH="target/release/${{ matrix.bin }}"
+          fi
+          test -f "$BIN_PATH" || {
+            echo "::error::missing daemon binary $BIN_PATH"; exit 1; }
+          mkdir -p dist-bin
+          cp -f "$BIN_PATH" "dist-bin/${{ matrix.bin }}"
+          ls -l "dist-bin/${{ matrix.bin }}"
 
       - name: Upload daemon artifact
         uses: actions/upload-artifact@v4
         with:
           name: flowsightd-${{ matrix.plat }}-${{ matrix.arch }}
-          path: target/release/${{ matrix.bin }}
+          path: dist-bin/${{ matrix.bin }}
           if-no-files-found: error
           retention-days: 7
 
@@ -145,14 +161,15 @@ jobs:
           # 运行期约定：extension/bin/<process.platform>-<process.arch>/flowsightd[.exe]
           # 见 extension/src/daemonClient.ts 的 resolveBinaryPath
           rm -rf extension/bin
-          mkdir -p extension/bin/linux-x64 extension/bin/linux-arm64 extension/bin/win32-x64 extension/bin/darwin-arm64
+          mkdir -p extension/bin/linux-x64 extension/bin/linux-arm64 extension/bin/win32-x64 extension/bin/darwin-arm64 extension/bin/darwin-x64
           cp -f artifacts/flowsightd-linux-x64/flowsightd      extension/bin/linux-x64/flowsightd
           cp -f artifacts/flowsightd-linux-arm64/flowsightd    extension/bin/linux-arm64/flowsightd
           cp -f artifacts/flowsightd-win32-x64/flowsightd.exe  extension/bin/win32-x64/flowsightd.exe
           cp -f artifacts/flowsightd-darwin-arm64/flowsightd   extension/bin/darwin-arm64/flowsightd
-          chmod +x extension/bin/linux-x64/flowsightd extension/bin/linux-arm64/flowsightd extension/bin/darwin-arm64/flowsightd
+          cp -f artifacts/flowsightd-darwin-x64/flowsightd     extension/bin/darwin-x64/flowsightd
+          chmod +x extension/bin/linux-x64/flowsightd extension/bin/linux-arm64/flowsightd extension/bin/darwin-arm64/flowsightd extension/bin/darwin-x64/flowsightd
           find extension/bin -type f -exec ls -l {} \;
-          EXTRA="$(ls extension/bin | grep -v -E '^(linux-x64|linux-arm64|win32-x64|darwin-arm64)$' || true)"
+          EXTRA="$(ls extension/bin | grep -v -E '^(linux-x64|linux-arm64|win32-x64|darwin-arm64|darwin-x64)$' || true)"
           if [ -n "$EXTRA" ]; then
             echo "::error::unexpected platform dirs in extension/bin: $EXTRA"
             exit 1

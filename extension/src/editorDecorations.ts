@@ -112,7 +112,11 @@ export class EditorSyncManager
           `⚡ ${item.incomingCallCount} 上游 / ${item.outgoingCallCount} 下游`,
         ];
         if (item.callbackTriggerSources.length > 0) {
-          parts.push(`回调触发: ${item.callbackTriggerSources[0]}`);
+          const extra =
+            item.callbackTriggerSources.length > 1
+              ? ` +${item.callbackTriggerSources.length - 1}`
+              : "";
+          parts.push(`回调/多态: ${item.callbackTriggerSources[0]}${extra}`);
         }
         parts.push(`栈帧 ~${item.selfStackBytes}B`);
         if (item.stackWarning) {
@@ -126,6 +130,15 @@ export class EditorSyncManager
             arguments: [item.symbolId],
           })
         );
+        if (item.stackWarning || (item.incomingCallCount === 0 && item.outgoingCallCount >= 2)) {
+          lenses.push(
+            new vscode.CodeLens(range, {
+              title: "全景台 Studio",
+              command: "flowsight.openSymbolInGraph",
+              arguments: [item.symbolId, true],
+            })
+          );
+        }
       }
       return lenses;
     } catch {
@@ -149,7 +162,7 @@ export class EditorSyncManager
       return null;
     }
     const word = document.getText(wordRange);
-    if (!word) {
+    if (!word || C_CPP_HOVER_STOPWORDS.has(word)) {
       return null;
     }
     try {
@@ -166,8 +179,14 @@ export class EditorSyncManager
       if (token?.isCancellationRequested || !info?.markdown) {
         return null;
       }
-      const md = new vscode.MarkdownString(info.markdown);
-      md.isTrusted = false;
+      let content = info.markdown;
+      if (info.kind === "FUNCTION") {
+        content += `\n\n[⚡ 打开关系图](command:flowsight.toggleLiveRelation) · [🧭 打开全景台 Studio](command:flowsight.openStudio)`;
+      }
+      const md = new vscode.MarkdownString(content);
+      md.isTrusted = {
+        enabledCommands: ["flowsight.toggleLiveRelation", "flowsight.openStudio"],
+      };
       return new vscode.Hover(md, wordRange);
     } catch {
       return null;
@@ -184,3 +203,14 @@ export class EditorSyncManager
     this._onDidChangeCodeLenses.dispose();
   }
 }
+
+const C_CPP_HOVER_STOPWORDS = new Set([
+  "if", "else", "for", "while", "do", "switch", "case", "default", "break", "continue",
+  "return", "goto", "sizeof", "alignof", "typeof", "struct", "union", "enum", "class",
+  "typedef", "using", "namespace", "template", "typename", "public", "private", "protected",
+  "virtual", "override", "final", "static", "extern", "inline", "constexpr", "const",
+  "volatile", "mutable", "register", "auto", "void", "bool", "char", "short", "int",
+  "long", "float", "double", "signed", "unsigned", "true", "false", "NULL", "nullptr",
+  "this", "new", "delete", "try", "catch", "throw", "noexcept", "operator", "friend",
+  "include", "define", "ifdef", "ifndef", "endif", "elif", "undef", "pragma",
+]);

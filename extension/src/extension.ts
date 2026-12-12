@@ -76,7 +76,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   };
 
   const resolveCdbOutputDir = (): { outDir?: string; loc: string } => {
-    const folder = vscode.workspace.workspaceFolders?.[0] ?? getActiveWorkspaceFolder();
+    const folder = getActiveWorkspaceFolder() ?? vscode.workspace.workspaceFolders?.[0];
     const loc = vscode.workspace
       .getConfiguration("flowsight")
       .get<string>("clangd.outputLocation", "storage");
@@ -316,12 +316,41 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     cfgWatcher.onDidChange((uri) => triggerConfigReindex(uri)),
     cfgWatcher.onDidCreate((uri) => triggerConfigReindex(uri)),
     vscode.workspace.onDidChangeWorkspaceFolders(() => {
-      void initWorkspace(latestReady?.activeTarget);
+      if (!vscode.workspace.workspaceFolders || vscode.workspace.workspaceFolders.length === 0) {
+        latestReady = null;
+        entryTree.clear();
+        relationController.resetWorkspaceState();
+        return;
+      }
+      void initWorkspace();
     }),
     vscode.workspace.onDidChangeConfiguration((ev) => {
-      if (ev.affectsConfiguration("flowsight")) {
-        editorSync.refreshCodeLenses();
-        relationController.refreshConfig();
+      if (!ev.affectsConfiguration("flowsight")) {
+        return;
+      }
+      editorSync.refreshCodeLenses();
+      if (ev.affectsConfiguration("flowsight.daemonPath")) {
+        try {
+          daemon.forceRestart();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      if (ev.affectsConfiguration("flowsight.targetArchBits")) {
+        void initWorkspace(latestReady?.activeTarget);
+        return;
+      }
+      const reloadBudget = ev.affectsConfiguration("flowsight.stackBudgetBytes");
+      const reloadNoise =
+        ev.affectsConfiguration("flowsight.noiseFilterPatterns") ||
+        ev.affectsConfiguration("flowsight.hideNoiseByDefault");
+      relationController.refreshConfig({ reloadBudget, reloadNoise });
+      if (
+        ev.affectsConfiguration("flowsight.clangd.autoSync") &&
+        vscode.workspace.getConfiguration("flowsight").get<boolean>("clangd.autoSync", false)
+      ) {
+        void syncCdb(false);
       }
     })
   );
@@ -464,7 +493,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         placeHolder: `当前 Target: ${latestReady?.activeTarget}`,
       });
       if (picked && picked !== latestReady?.activeTarget) {
-        await daemon.request("workspace/switchTarget", { targetName: picked }, 15000);
+        try {
+          await daemon.request("workspace/switchTarget", { targetName: picked }, 30000);
+        } catch (err) {
+          vscode.window.showErrorMessage(`FlowSight: 切换构建目标失败: ${String(err)}`);
+        }
       }
     }),
     vscode.commands.registerCommand("flowsight.synthesizeCdb", async () => {
@@ -574,10 +607,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }),
     vscode.commands.registerCommand("flowsight.jumpEntrySource", async (node?: TreeNode) => {
       if (node && node.kind === "entry") {
-        const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? "";
-        const targetPath = path.isAbsolute(node.entry.file)
-          ? node.entry.file
-          : path.join(root, node.entry.file);
+        let targetPath = node.entry.file;
+        if (!path.isAbsolute(targetPath)) {
+          const folders = vscode.workspace.workspaceFolders ?? [];
+          const matched = folders
+            .map((f) => path.join(f.uri.fsPath, targetPath))
+            .find((cand) => fs.existsSync(cand));
+          targetPath = matched ?? path.join(folders[0]?.uri.fsPath ?? "", targetPath);
+        }
         await editorSync.jumpAndFlash(targetPath, node.entry.lineStart || 1);
       }
     })

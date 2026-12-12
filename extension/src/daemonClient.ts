@@ -134,10 +134,11 @@ export class DaemonClient implements vscode.Disposable {
     this.consecutiveTimeouts = 0;
 
     child.on("error", (err) => {
-      this.log(`flowsightd spawn error: ${String(err)}`);
-      if (this.proc === child) {
-        this.proc = null;
+      if (this.proc !== child) {
+        return;
       }
+      this.log(`flowsightd spawn error: ${String(err)}`);
+      this.proc = null;
       this.offlineReason = String(err);
       this._onOffline.fire(this.offlineReason);
       for (const [id, req] of this.pending.entries()) {
@@ -148,16 +149,25 @@ export class DaemonClient implements vscode.Disposable {
     });
 
     child.stdin.on("error", (err) => {
+      if (this.proc !== child) {
+        return;
+      }
       this.log(`flowsightd stdin error: ${String(err)}`);
     });
 
     child.stdout.on("data", (chunk: Buffer) => {
+      if (this.proc !== child) {
+        return;
+      }
       this.chunks.push(chunk);
       this.bufferedLen += chunk.length;
       this.drainMessages();
     });
 
     child.stderr.on("data", (chunk: Buffer) => {
+      if (this.proc !== child) {
+        return;
+      }
       const msg = chunk.toString("utf8").trim();
       if (msg) {
         this.log(`[stderr] ${msg}`);
@@ -165,9 +175,11 @@ export class DaemonClient implements vscode.Disposable {
     });
 
     child.on("exit", (code, signal) => {
-      if (this.proc === child) {
-        this.proc = null;
+      if (this.proc !== child) {
+        // Stale exit event from a previously killed/replaced daemon instance — ignore!
+        return;
       }
+      this.proc = null;
       this.log(`flowsightd exited (code=${code}, signal=${signal})`);
       for (const [id, req] of this.pending.entries()) {
         clearTimeout(req.timer);
@@ -278,18 +290,23 @@ export class DaemonClient implements vscode.Disposable {
     });
     const frame = `Content-Length: ${Buffer.byteLength(payload, "utf8")}\r\n\r\n${payload}`;
 
+    const isBestEffort =
+      method === "hover/getSymbolInfo" || method === "codelens/getFileSummary";
+
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         this.notify("$/cancelRequest", { id });
-        this.consecutiveTimeouts += 1;
-        if (this.consecutiveTimeouts >= 3 && !this.disposed && this.proc) {
-          this.log(`Daemon appears hung (${this.consecutiveTimeouts} consecutive timeouts); forcing restart...`);
-          this.consecutiveTimeouts = 0;
-          try {
-            this.proc.kill();
-          } catch {
-            // ignore
+        if (!isBestEffort) {
+          this.consecutiveTimeouts += 1;
+          if (this.consecutiveTimeouts >= 3 && !this.disposed && this.proc) {
+            this.log(`Daemon appears hung (${this.consecutiveTimeouts} consecutive timeouts); forcing restart...`);
+            this.consecutiveTimeouts = 0;
+            try {
+              this.proc.kill();
+            } catch {
+              // ignore
+            }
           }
         }
         reject(new Error(`RPC timeout (${timeoutMs}ms): ${method}`));
