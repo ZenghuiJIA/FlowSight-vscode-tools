@@ -4,7 +4,7 @@
   --fs-bg: var(--vscode-editor-background, #0d1117);
   --fs-fg: var(--vscode-editor-foreground, #e6edf3);
   --fs-panel: var(--vscode-sideBar-background, #161b22);
-  --fs-border: var(--vscode-panel-border, rgba(255, 255, 255, 0.12));
+  --fs-border: var(--vscode-panel-border, rgba(255, 255, 255, 0.14));
   --fs-muted: var(--vscode-descriptionForeground, #8b949e);
   --fs-accent: var(--vscode-focusBorder, #38bdf8);
   --fs-btn-bg: var(--vscode-button-background, #0284c7);
@@ -12,17 +12,67 @@
   --fs-input-bg: var(--vscode-input-background, #1c2128);
   --fs-code-bg: rgba(0, 0, 0, 0.38);
   --fs-code-fg: #e2e8f0;
-  --fs-accent-text: #67e8f9;
-  --fs-chip-bg: rgba(255, 255, 255, 0.08);
+  --fs-accent-text: #38bdf8;
+  --fs-chip-bg: rgba(148, 163, 184, 0.14);
   --fs-swimlane-bg: rgba(148, 163, 184, 0.06);
+  --fs-sky-fg: #7dd3fc;
+  --fs-emerald-fg: #6ee7b7;
+  --fs-amber-fg: #fcd34d;
+  --fs-rose-fg: #fda4af;
+  --fs-danger-fg: #fca5a5;
+  --fs-purple-fg: #d8b4fe;
+  /* Fix React Flow Controls dark-theme white-on-white visibility */
+  --xy-controls-button-background-color: var(--fs-panel);
+  --xy-controls-button-background-color-hover: var(--fs-chip-bg);
+  --xy-controls-button-color: var(--fs-fg);
+  --xy-controls-button-color-hover: var(--fs-accent-text);
+  --xy-controls-button-border-color: var(--fs-border);
+  --xy-controls-box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
 }
 
-body.vscode-light {
+body.vscode-light,
+body.vscode-high-contrast-light {
+  --fs-border: var(--vscode-panel-border, rgba(15, 23, 42, 0.18));
   --fs-code-bg: rgba(15, 23, 42, 0.06);
-  --fs-code-fg: #1e293b;
+  --fs-code-fg: #0f172a;
   --fs-accent-text: #0369a1;
   --fs-chip-bg: rgba(15, 23, 42, 0.08);
-  --fs-swimlane-bg: rgba(15, 23, 42, 0.03);
+  --fs-swimlane-bg: rgba(15, 23, 42, 0.035);
+  --fs-sky-fg: #0369a1;
+  --fs-emerald-fg: #047857;
+  --fs-amber-fg: #b45309;
+  --fs-rose-fg: #be123c;
+  --fs-danger-fg: #b91c1c;
+  --fs-purple-fg: #7e22ce;
+  --xy-controls-box-shadow: 0 2px 6px rgba(15, 23, 42, 0.12);
+}
+
+body.vscode-high-contrast {
+  --fs-border: var(--vscode-contrastBorder, #6fc3df);
+  --fs-code-bg: #000000;
+  --fs-code-fg: #ffffff;
+  --fs-accent-text: #7dd3fc;
+  --fs-chip-bg: rgba(255, 255, 255, 0.16);
+  --fs-sky-fg: #7dd3fc;
+  --fs-emerald-fg: #86efac;
+  --fs-amber-fg: #fde047;
+  --fs-rose-fg: #fda4af;
+  --fs-danger-fg: #fca5a5;
+  --fs-purple-fg: #e9d5ff;
+}
+
+.react-flow__controls-button {
+  background: var(--fs-panel) !important;
+  color: var(--fs-fg) !important;
+  border-bottom-color: var(--fs-border) !important;
+}
+
+.react-flow__controls-button:hover {
+  background: var(--fs-chip-bg) !important;
+}
+
+.react-flow__controls-button svg {
+  fill: currentColor !important;
 }
 
 html,

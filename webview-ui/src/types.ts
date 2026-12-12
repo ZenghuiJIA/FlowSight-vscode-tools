@@ -188,9 +188,18 @@ export interface PathFinderResponse {
   edges: RelationEdgeDto[];
 }
 
+export interface IndexProgressPayload {
+  percent: number;
+  stage: string;
+  detail: string;
+  indexedFiles: number;
+  totalFiles: number;
+}
+
 export interface PinnedSymbolItem {
   id: string;
   name: string;
+  qualifiedName?: string;
   file: string;
 }
 
@@ -232,6 +241,26 @@ export interface TypeFieldLayoutDto {
   arrayDims: string[];
 }
 
+export interface MethodDeclSummaryDto {
+  name: string;
+  qualifiedName: string;
+  className: string;
+  relFile?: string;
+  paramTypeSig: string[];
+  minArity: number;
+  maxArity: number;
+  isConst: boolean;
+  isVirtual: boolean;
+  isPureVirtual: boolean;
+  isOverride: boolean;
+  isFinal: boolean;
+  isStatic: boolean;
+  isSignal?: boolean;
+  isSlot?: boolean;
+  lineStart: number;
+  signature: string;
+}
+
 export interface TypeLayoutDto {
   name: string;
   kind: string;
@@ -239,10 +268,14 @@ export interface TypeLayoutDto {
   alignBytes: number;
   tailPaddingBytes: number;
   archBits: number;
+  file?: string;
+  absPath?: string;
+  line?: number;
+  isPacked?: boolean;
   baseClasses: string[];
   derivedClasses: string[];
   fields: TypeFieldLayoutDto[];
-  methods: unknown[];
+  methods: MethodDeclSummaryDto[];
   usedBy: SymbolRefDto[];
 }
 
@@ -252,6 +285,8 @@ export interface HostStatePayload {
   canGoBack: boolean;
   canGoForward: boolean;
   includeBindEdges: boolean;
+  upstreamDepth?: number;
+  downstreamDepth?: number;
   enclosingSymbolId: string | null;
   matchedBy: string;
   activeEntityKind?: "FUNCTION" | "GLOBAL_VAR" | "TYPE_DEF";
@@ -259,7 +294,16 @@ export interface HostStatePayload {
   typeLayoutInfo?: TypeLayoutDto | null;
   butterfly: ButterflySliceResponse | null;
   studio: FeatureChainResponse | null;
+  studioSuText?: string;
   readyInfo: IndexReadyPayload | null;
+  progressInfo?: IndexProgressPayload | null;
+  errorMessage?: string | null;
+  pinnedSymbols?: PinnedSymbolItem[];
+  lspHints?: {
+    centerSymbolId: string;
+    lspOutgoingHints: LspHintItem[];
+    lspIncomingHints: LspHintItem[];
+  } | null;
   isBottomDocked: boolean;
   expandedUpstreamIds?: string[];
   expandedDownstreamIds?: string[];

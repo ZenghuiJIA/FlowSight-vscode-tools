@@ -23,13 +23,24 @@ export interface ButterflyNodeData extends Record<string, unknown> {
 }
 
 const LAYER_BADGE: Record<ArchLayer, { label: string; cls: string }> = {
-  APP: { label: "APP", cls: "bg-sky-500/20 text-sky-300 border-sky-400/40" },
-  CORE: { label: "CORE", cls: "bg-emerald-500/20 text-emerald-300 border-emerald-400/40" },
-  CALLBACK: { label: "CB", cls: "bg-amber-500/20 text-amber-300 border-amber-400/40" },
-  HAL: { label: "HAL", cls: "bg-rose-500/20 text-rose-300 border-rose-400/40" },
+  APP: { label: "APP", cls: "bg-sky-500/15 text-[var(--fs-sky-fg)] border-sky-500/40" },
+  CORE: { label: "CORE", cls: "bg-emerald-500/15 text-[var(--fs-emerald-fg)] border-emerald-500/40" },
+  CALLBACK: { label: "CB", cls: "bg-amber-500/15 text-[var(--fs-amber-fg)] border-amber-500/40" },
+  HAL: { label: "HAL", cls: "bg-rose-500/15 text-[var(--fs-rose-fg)] border-rose-500/40" },
 };
 
-export const ButterflyNode: React.FC<{ data: ButterflyNodeData; selected?: boolean }> = ({
+function formatDisplayLabel(symbol: SymbolNodeDto): { qualifierPrefix: string; shortName: string } {
+  const qn = symbol.qualifiedName || symbol.name;
+  const idx = qn.lastIndexOf("::");
+  if (idx > 0) {
+    const scopeParts = qn.slice(0, idx).split("::");
+    const lastScope = scopeParts[scopeParts.length - 1];
+    return { qualifierPrefix: `${lastScope}::`, shortName: symbol.name };
+  }
+  return { qualifierPrefix: "", shortName: symbol.name };
+}
+
+export const ButterflyNode: React.FC<{ data: ButterflyNodeData; selected?: boolean }> = React.memo(({
   data,
   selected,
 }) => {
@@ -74,44 +85,64 @@ export const ButterflyNode: React.FC<{ data: ButterflyNodeData; selected?: boole
     .join("\n");
 
   if (compact) {
+    const { qualifierPrefix, shortName } = formatDisplayLabel(symbol);
     const layerStrip =
       symbol.layer === "APP"
-        ? "bg-sky-400"
+        ? "bg-sky-500"
         : symbol.layer === "HAL"
-        ? "bg-rose-400"
+        ? "bg-rose-500"
         : symbol.layer === "CALLBACK"
-        ? "bg-amber-400"
-        : "bg-emerald-400";
+        ? "bg-amber-500"
+        : "bg-emerald-500";
 
     return (
       <div
         title={tooltipText}
         className={`group relative flex h-[34px] items-center justify-between gap-1.5 overflow-hidden rounded-md border bg-[var(--fs-panel)] pl-2.5 pr-1.5 text-left transition-all ${borderCls} ${
           isDimmed ? "opacity-20" : ""
-        } ${isCenter ? "w-[210px]" : "w-[180px]"}`}
+        } ${isCenter ? "w-[220px]" : "w-[192px]"}`}
       >
         <div className={`absolute inset-y-0 left-0 w-1 ${layerStrip}`} />
-        <Handle type="target" position={Position.Left} className="!h-1.5 !w-1.5 !bg-cyan-400" />
-        <Handle type="source" position={Position.Right} className="!h-1.5 !w-1.5 !bg-amber-400" />
+        <Handle type="target" position={Position.Left} className="!h-1.5 !w-1.5 !bg-cyan-500" />
+        <Handle type="source" position={Position.Right} className="!h-1.5 !w-1.5 !bg-amber-500" />
 
         <div className="flex min-w-0 items-center gap-1">
-          {symbol.isIsr && <Zap className="h-3 w-3 shrink-0 text-amber-400" />}
-          {symbol.isExternal && <Cpu className="h-3 w-3 shrink-0 text-rose-400" />}
+          {symbol.isIsr && <Zap className="h-3 w-3 shrink-0 text-amber-500" />}
+          {symbol.isExternal && <Cpu className="h-3 w-3 shrink-0 text-rose-500" />}
           <span
             className={`truncate font-mono text-[11px] font-semibold ${
               isCenter ? "text-[var(--fs-accent-text)]" : "text-[var(--fs-fg)]"
             }`}
           >
-            {symbol.name}()
+            {qualifierPrefix && (
+              <span className="font-normal text-[var(--fs-muted)]">{qualifierPrefix}</span>
+            )}
+            {shortName}()
           </span>
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
+          {symbol.candidates && symbol.candidates.length > 1 && data.onSwitchCandidate && (
+            <select
+              value={symbol.id}
+              onClick={(e) => e.stopPropagation()}
+              onChange={(e) => data.onSwitchCandidate?.(e.target.value)}
+              className="max-w-[56px] rounded border border-[var(--fs-border)] bg-[var(--fs-input-bg)] px-0.5 py-0 text-[8px] text-[var(--fs-fg)]"
+              title="切换同名/多平台/重载实现"
+              aria-label="切换候选实现"
+            >
+              {symbol.candidates.map((cid, idx) => (
+                <option key={cid} value={cid}>
+                  #{idx + 1} {cid.split("#")[1] ?? cid}
+                </option>
+              ))}
+            </select>
+          )}
           {showStack && !symbol.isExternal && symbol.stackBytes > 0 && (
             <span
               className={`rounded px-1 font-mono text-[9px] ${
                 hasStackWarn
-                  ? "bg-red-500/20 text-red-400 font-semibold"
+                  ? "bg-red-500/20 text-[var(--fs-danger-fg)] font-semibold"
                   : "bg-[var(--fs-chip-bg)] text-[var(--fs-muted)]"
               }`}
             >
@@ -125,8 +156,9 @@ export const ButterflyNode: React.FC<{ data: ButterflyNodeData; selected?: boole
                 e.stopPropagation();
                 data.onCollapseNode?.(symbol.id, "UPSTREAM");
               }}
-              className="flex items-center rounded bg-slate-500/25 px-1 py-0.5 text-[9px] font-semibold text-slate-300 hover:bg-slate-500/40"
+              className="flex items-center rounded bg-[var(--fs-chip-bg)] px-1 py-0.5 text-[9px] font-semibold text-[var(--fs-fg)] hover:opacity-80"
               title="收起此节点展开的上游分支"
+              aria-label="收起上游分支"
             >
               <Minus className="h-2.5 w-2.5" />
             </button>
@@ -138,8 +170,9 @@ export const ButterflyNode: React.FC<{ data: ButterflyNodeData; selected?: boole
                 e.stopPropagation();
                 data.onExpandNode?.(symbol.id, "UPSTREAM");
               }}
-              className="flex items-center rounded bg-sky-500/20 px-1 py-0.5 text-[9px] font-semibold text-sky-400 hover:bg-sky-500/35"
+              className="flex items-center rounded bg-sky-500/20 px-1 py-0.5 text-[9px] font-semibold text-[var(--fs-sky-fg)] hover:bg-sky-500/30"
               title="展开此节点的更多上游调用"
+              aria-label="展开上游调用"
             >
               <Plus className="h-2.5 w-2.5" />
               {symbol.unexpandedIncomingCount}
@@ -152,8 +185,9 @@ export const ButterflyNode: React.FC<{ data: ButterflyNodeData; selected?: boole
                 e.stopPropagation();
                 data.onCollapseNode?.(symbol.id, "DOWNSTREAM");
               }}
-              className="flex items-center rounded bg-slate-500/25 px-1 py-0.5 text-[9px] font-semibold text-slate-300 hover:bg-slate-500/40"
+              className="flex items-center rounded bg-[var(--fs-chip-bg)] px-1 py-0.5 text-[9px] font-semibold text-[var(--fs-fg)] hover:opacity-80"
               title="收起此节点展开的下游分支"
+              aria-label="收起下游分支"
             >
               <Minus className="h-2.5 w-2.5" />
             </button>
@@ -165,8 +199,9 @@ export const ButterflyNode: React.FC<{ data: ButterflyNodeData; selected?: boole
                 e.stopPropagation();
                 data.onExpandNode?.(symbol.id, "DOWNSTREAM");
               }}
-              className="flex items-center rounded bg-amber-500/20 px-1 py-0.5 text-[9px] font-semibold text-amber-500 hover:bg-amber-500/35"
+              className="flex items-center rounded bg-amber-500/20 px-1 py-0.5 text-[9px] font-semibold text-[var(--fs-amber-fg)] hover:bg-amber-500/30"
               title="展开此节点的更多下游调用"
+              aria-label="展开下游调用"
             >
               <Plus className="h-2.5 w-2.5" />
               {symbol.unexpandedOutgoingCount}
@@ -176,6 +211,8 @@ export const ButterflyNode: React.FC<{ data: ButterflyNodeData; selected?: boole
       </div>
     );
   }
+
+  const { qualifierPrefix, shortName } = formatDisplayLabel(symbol);
 
   return (
     <div
@@ -194,9 +231,12 @@ export const ButterflyNode: React.FC<{ data: ButterflyNodeData; selected?: boole
             className={`truncate font-mono text-xs font-semibold ${
               isCenter ? "text-[var(--fs-accent-text)]" : "text-[var(--fs-fg)]"
             }`}
-            title={symbol.qualifiedName || symbol.name}
+            title={tooltipText}
           >
-            {symbol.name}()
+            {qualifierPrefix && (
+              <span className="font-normal text-[var(--fs-muted)]">{qualifierPrefix}</span>
+            )}
+            {shortName}()
           </span>
         </div>
 
@@ -246,8 +286,9 @@ export const ButterflyNode: React.FC<{ data: ButterflyNodeData; selected?: boole
                 e.stopPropagation();
                 data.onCollapseNode?.(symbol.id, "UPSTREAM");
               }}
-              className="flex items-center rounded bg-slate-500/25 px-1 py-0.5 text-[9px] font-semibold text-slate-300 hover:bg-slate-500/40"
+              className="flex items-center rounded bg-[var(--fs-chip-bg)] px-1 py-0.5 text-[9px] font-semibold text-[var(--fs-fg)] hover:opacity-80"
               title="收起此节点展开的上游分支"
+              aria-label="收起上游分支"
             >
               <Minus className="h-2.5 w-2.5" />
             </button>
@@ -259,8 +300,9 @@ export const ButterflyNode: React.FC<{ data: ButterflyNodeData; selected?: boole
                 e.stopPropagation();
                 data.onExpandNode?.(symbol.id, "UPSTREAM");
               }}
-              className="flex items-center rounded bg-sky-500/20 px-1 py-0.5 text-[9px] font-semibold text-sky-400 hover:bg-sky-500/35"
+              className="flex items-center rounded bg-sky-500/20 px-1 py-0.5 text-[9px] font-semibold text-[var(--fs-sky-fg)] hover:bg-sky-500/30"
               title="展开此节点的更多上游调用"
+              aria-label="展开上游调用"
             >
               <Plus className="h-2.5 w-2.5" />
               {symbol.unexpandedIncomingCount}
@@ -273,8 +315,9 @@ export const ButterflyNode: React.FC<{ data: ButterflyNodeData; selected?: boole
                 e.stopPropagation();
                 data.onCollapseNode?.(symbol.id, "DOWNSTREAM");
               }}
-              className="flex items-center rounded bg-slate-500/25 px-1 py-0.5 text-[9px] font-semibold text-slate-300 hover:bg-slate-500/40"
+              className="flex items-center rounded bg-[var(--fs-chip-bg)] px-1 py-0.5 text-[9px] font-semibold text-[var(--fs-fg)] hover:opacity-80"
               title="收起此节点展开的下游分支"
+              aria-label="收起下游分支"
             >
               <Minus className="h-2.5 w-2.5" />
             </button>
@@ -286,8 +329,9 @@ export const ButterflyNode: React.FC<{ data: ButterflyNodeData; selected?: boole
                 e.stopPropagation();
                 data.onExpandNode?.(symbol.id, "DOWNSTREAM");
               }}
-              className="flex items-center rounded bg-amber-500/20 px-1 py-0.5 text-[9px] font-semibold text-amber-500 hover:bg-amber-500/35"
+              className="flex items-center rounded bg-amber-500/20 px-1 py-0.5 text-[9px] font-semibold text-[var(--fs-amber-fg)] hover:bg-amber-500/30"
               title="展开此节点的更多下游调用"
+              aria-label="展开下游调用"
             >
               <Plus className="h-2.5 w-2.5" />
               {symbol.unexpandedOutgoingCount}
@@ -323,7 +367,7 @@ export const ButterflyNode: React.FC<{ data: ButterflyNodeData; selected?: boole
               onClick={() => data.onChangeLayer?.(symbol.id, ly)}
               className={`rounded px-1 py-0.2 border ${
                 symbol.layer === ly
-                  ? "border-cyan-400 bg-cyan-500/20 text-cyan-200 font-bold"
+                  ? "border-cyan-500 bg-cyan-500/20 text-[var(--fs-accent-text)] font-bold"
                   : "border-transparent text-[var(--fs-muted)] hover:border-[var(--fs-border)]"
               }`}
             >
@@ -340,4 +384,4 @@ export const ButterflyNode: React.FC<{ data: ButterflyNodeData; selected?: boole
       )}
     </div>
   );
-};
+});

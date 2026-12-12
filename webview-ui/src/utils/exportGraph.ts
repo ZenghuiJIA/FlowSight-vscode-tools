@@ -1,7 +1,17 @@
 import { ArchLayer, ButterflySliceResponse, FeatureChainResponse, RelationEdgeDto, SymbolNodeDto } from "../types";
 
+function fnv1aHex(raw: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < raw.length; i++) {
+    h ^= raw.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16).padStart(8, "0");
+}
+
 function safeId(raw: string): string {
-  return "n_" + raw.replace(/[^a-zA-Z0-9_]/g, "_").slice(0, 48);
+  const prefix = raw.replace(/[^a-zA-Z0-9_]/g, "_").slice(0, 36);
+  return `n_${prefix}_${fnv1aHex(raw)}`;
 }
 
 function escapeMermaid(text: string): string {
@@ -120,10 +130,26 @@ function escapeXml(s: string): string {
 export function buildStandaloneSvg(
   nodes: SimpleSvgNode[],
   edges: SimpleSvgEdge[],
-  title: string
+  title: string,
+  options?: { theme?: "dark" | "light"; direction?: "LR" | "TB" }
 ): string {
+  const isLight =
+    options?.theme === "light" ||
+    (options?.theme === undefined &&
+      typeof document !== "undefined" &&
+      (document.body.classList.contains("vscode-light") ||
+        document.body.classList.contains("vscode-high-contrast-light")));
+  const bg = isLight ? "#f8fafc" : "#0f172a";
+  const nodeBg = isLight ? "#ffffff" : "#1e293b";
+  const nodeStroke = isLight ? "#cbd5e1" : "#334155";
+  const titleFg = isLight ? "#0369a1" : "#38bdf8";
+  const textFg = isLight ? "#0f172a" : "#f1f5f9";
+  const centerFg = isLight ? "#0369a1" : "#67e8f9";
+  const mutedFg = isLight ? "#64748b" : "#94a3b8";
+  const labelFg = isLight ? "#334155" : "#cbd5e1";
+
   if (nodes.length === 0) {
-    return `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="120"><text x="20" y="60" fill="#94a3b8" font-family="monospace">Empty Graph</text></svg>`;
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="120"><rect width="100%" height="100%" fill="${bg}" /><text x="20" y="60" fill="${mutedFg}" font-family="monospace">Empty Graph</text></svg>`;
   }
 
   let minX = Infinity;
@@ -143,29 +169,46 @@ export function buildStandaloneSvg(
   const vbH = Math.max(220, Math.round(maxY - minY + pad * 2 + headerH));
   const offX = pad - minX;
   const offY = pad + headerH - minY;
+  const dir = options?.direction ?? "LR";
 
   const byId = new Map(nodes.map((n) => [n.id, n]));
   const parts: string[] = [
     `<svg xmlns="http://www.w3.org/2000/svg" width="${vbW}" height="${vbH}" viewBox="0 0 ${vbW} ${vbH}">`,
     `<defs>`,
     `<marker id="fs-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">`,
-    `<path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8" />`,
+    `<path d="M 0 1 L 10 5 L 0 9 z" fill="${mutedFg}" />`,
     `</marker>`,
     `</defs>`,
-    `<rect width="100%" height="100%" fill="#0f172a" />`,
-    `<text x="${pad}" y="26" fill="#38bdf8" font-family="ui-monospace, Consolas, monospace" font-size="14" font-weight="700">${escapeXml(title)}</text>`,
+    `<rect width="100%" height="100%" fill="${bg}" />`,
+    `<text x="${pad}" y="26" fill="${titleFg}" font-family="ui-monospace, Consolas, monospace" font-size="14" font-weight="700">${escapeXml(title)}</text>`,
   ];
 
   for (const e of edges) {
     const s = byId.get(e.sourceId);
     const t = byId.get(e.targetId);
     if (!s || !t) continue;
-    const x1 = s.x + offX + s.width;
-    const y1 = s.y + offY + s.height / 2;
-    const x2 = t.x + offX;
-    const y2 = t.y + offY + t.height / 2;
-    const midX = (x1 + x2) / 2;
-    const d = `M ${x1} ${y1} L ${midX} ${y1} L ${midX} ${y2} L ${x2} ${y2}`;
+    let d: string;
+    let lx: number;
+    let ly: number;
+    if (dir === "TB") {
+      const x1 = s.x + offX + s.width / 2;
+      const y1 = s.y + offY + s.height;
+      const x2 = t.x + offX + t.width / 2;
+      const y2 = t.y + offY;
+      const midY = (y1 + y2) / 2;
+      d = `M ${x1} ${y1} L ${x1} ${midY} L ${x2} ${midY} L ${x2} ${y2}`;
+      lx = (x1 + x2) / 2;
+      ly = midY - 4;
+    } else {
+      const x1 = s.x + offX + s.width;
+      const y1 = s.y + offY + s.height / 2;
+      const x2 = t.x + offX;
+      const y2 = t.y + offY + t.height / 2;
+      const midX = (x1 + x2) / 2;
+      d = `M ${x1} ${y1} L ${midX} ${y1} L ${midX} ${y2} L ${x2} ${y2}`;
+      lx = midX;
+      ly = (y1 + y2) / 2 - 4;
+    }
     parts.push(
       `<path d="${d}" fill="none" stroke="${e.color}" stroke-width="1.6" ${
         e.dashed ? 'stroke-dasharray="5 4"' : ""
@@ -173,7 +216,7 @@ export function buildStandaloneSvg(
     );
     if (e.label) {
       parts.push(
-        `<text x="${midX}" y="${(y1 + y2) / 2 - 4}" text-anchor="middle" fill="#cbd5e1" font-family="ui-monospace, Consolas, monospace" font-size="9">${escapeXml(
+        `<text x="${lx}" y="${ly}" text-anchor="middle" fill="${labelFg}" font-family="ui-monospace, Consolas, monospace" font-size="9">${escapeXml(
           e.label.slice(0, 28)
         )}</text>`
       );
@@ -183,22 +226,22 @@ export function buildStandaloneSvg(
   for (const n of nodes) {
     const rx = n.x + offX;
     const ry = n.y + offY;
-    const stroke = n.isCenter ? "#38bdf8" : "#334155";
+    const stroke = n.isCenter ? titleFg : nodeStroke;
     parts.push(
       `<g>`,
-      `<rect x="${rx}" y="${ry}" width="${n.width}" height="${n.height}" rx="6" fill="#1e293b" stroke="${stroke}" stroke-width="${
+      `<rect x="${rx}" y="${ry}" width="${n.width}" height="${n.height}" rx="6" fill="${nodeBg}" stroke="${stroke}" stroke-width="${
         n.isCenter ? 2 : 1
       }" />`,
       `<rect x="${rx}" y="${ry}" width="4" height="${n.height}" rx="2" fill="${n.accentColor}" />`,
       `<text x="${rx + 12}" y="${ry + (n.subtitle ? 17 : n.height / 2 + 4)}" fill="${
-        n.isCenter ? "#67e8f9" : "#f1f5f9"
+        n.isCenter ? centerFg : textFg
       }" font-family="ui-monospace, Consolas, monospace" font-size="11" font-weight="600">${escapeXml(
         n.title.slice(0, 26)
       )}</text>`
     );
     if (n.subtitle) {
       parts.push(
-        `<text x="${rx + 12}" y="${ry + 31}" fill="#94a3b8" font-family="ui-monospace, Consolas, monospace" font-size="9">${escapeXml(
+        `<text x="${rx + 12}" y="${ry + 31}" fill="${mutedFg}" font-family="ui-monospace, Consolas, monospace" font-size="9">${escapeXml(
           n.subtitle.slice(0, 32)
         )}</text>`
       );

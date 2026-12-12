@@ -17,9 +17,10 @@ export interface RelationEdgeCustomData extends Record<string, unknown> {
   isRecursion?: boolean;
   isHighlighted?: boolean;
   isDimmed?: boolean;
+  labelOffsetY?: number;
 }
 
-export const RelationEdge: React.FC<EdgeProps> = ({
+export const RelationEdge: React.FC<EdgeProps> = React.memo(({
   sourceX,
   sourceY,
   targetX,
@@ -98,7 +99,9 @@ export const RelationEdge: React.FC<EdgeProps> = ({
           <div
             style={{
               position: "absolute",
-              transform: `translate(-50%, -50%) translate(${labelX}px,${labelY}px)`,
+              transform: `translate(-50%, -50%) translate(${labelX}px,${
+                labelY + (edgeData?.labelOffsetY ?? 0)
+              }px)`,
               pointerEvents: "all",
               opacity: isDimmed ? 0.16 : 1,
             }}
@@ -120,4 +123,4 @@ export const RelationEdge: React.FC<EdgeProps> = ({
       )}
     </>
   );
-};
+});

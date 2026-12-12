@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import "@xyflow/react/dist/style.css";
+import { AlertTriangle, RefreshCw } from "lucide-react";
 import {
   HostStatePayload,
   LspHintItem,
@@ -18,11 +19,18 @@ const INITIAL_STATE: HostStatePayload = {
   canGoBack: false,
   canGoForward: false,
   includeBindEdges: true,
+  upstreamDepth: 1,
+  downstreamDepth: 2,
   enclosingSymbolId: null,
   matchedBy: "",
   butterfly: null,
   studio: null,
+  studioSuText: "",
   readyInfo: null,
+  progressInfo: null,
+  errorMessage: null,
+  pinnedSymbols: [],
+  lspHints: null,
   isBottomDocked: false,
   expandedUpstreamIds: [],
   expandedDownstreamIds: [],
@@ -45,16 +53,28 @@ export function App() {
     symbol: { id: string; name: string };
     seq: number;
   } | null>(null);
+  const centerIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     const onMsg = (ev: MessageEvent) => {
       const msg = ev.data;
       if (!msg || typeof msg !== "object") return;
       if (msg.type === "STATE_SYNC" && msg.payload) {
-        setState(msg.payload as HostStatePayload);
-        setLspOutgoingHints([]);
-        setLspIncomingHints([]);
+        const next = msg.payload as HostStatePayload;
+        const nextCenterId = next.butterfly?.center?.id ?? null;
+        setState(next);
+        if (next.lspHints && next.lspHints.centerSymbolId === nextCenterId) {
+          setLspOutgoingHints(next.lspHints.lspOutgoingHints ?? []);
+          setLspIncomingHints(next.lspHints.lspIncomingHints ?? []);
+        } else if (nextCenterId !== centerIdRef.current) {
+          setLspOutgoingHints([]);
+          setLspIncomingHints([]);
+        }
+        centerIdRef.current = nextCenterId;
       } else if (msg.type === "LSP_HINTS") {
+        if (msg.centerSymbolId && centerIdRef.current && msg.centerSymbolId !== centerIdRef.current) {
+          return;
+        }
         if (Array.isArray(msg.lspOutgoingHints)) {
           setLspOutgoingHints(msg.lspOutgoingHints as LspHintItem[]);
         }
@@ -85,42 +105,96 @@ export function App() {
     return () => window.removeEventListener("message", onMsg);
   }, []);
 
-  if (state.uiMode === "STUDIO") {
-    return <StudioView state={state} />;
-  }
-
-  if (state.activeEntityKind === "GLOBAL_VAR" && state.globalVarInfo) {
-    return (
-      <GlobalVarPanel
-        info={state.globalVarInfo}
-        canReturnToFunction={Boolean(state.butterfly || state.enclosingSymbolId)}
-      />
-    );
-  }
-
-  if (state.activeEntityKind === "TYPE_DEF" && state.typeLayoutInfo) {
-    return (
-      <TypeLayoutPanel
-        info={state.typeLayoutInfo}
-        canReturnToFunction={Boolean(state.butterfly || state.enclosingSymbolId)}
-      />
-    );
-  }
+  const showStudio = state.uiMode === "STUDIO";
+  const showGlobal = !showStudio && state.activeEntityKind === "GLOBAL_VAR" && Boolean(state.globalVarInfo);
+  const showType = !showStudio && state.activeEntityKind === "TYPE_DEF" && Boolean(state.typeLayoutInfo);
+  const showButterfly = !showStudio && !showGlobal && !showType;
 
   return (
-    <LiveButterflyView
-      state={state}
-      lspOutgoingHints={lspOutgoingHints}
-      lspIncomingHints={lspIncomingHints}
-      pathFinderResult={pathFinderResult}
-      pathFinderError={pathFinderError}
-      symbolSearchResults={symbolSearchResults}
-      presetPathEndpoint={presetPathEndpoint}
-      onClearPathResult={() => {
-        setPathFinderResult(null);
-        setPathFinderError(null);
-      }}
-    />
+    <div className="flex h-full w-full flex-col overflow-hidden bg-[var(--fs-bg)] text-[var(--fs-fg)]">
+      {state.progressInfo && (
+        <div className="shrink-0 border-b border-[var(--fs-border)] bg-[var(--fs-panel)] px-3 py-1.5">
+          <div className="flex items-center justify-between gap-2 text-[10px]">
+            <span className="truncate font-semibold text-[var(--fs-accent-text)]">
+              {state.progressInfo.stage || "正在构建索引..."}
+            </span>
+            <span className="shrink-0 font-mono text-[var(--fs-muted)]">
+              {state.progressInfo.percent}%
+              {state.progressInfo.totalFiles > 0
+                ? ` (${state.progressInfo.indexedFiles}/${state.progressInfo.totalFiles})`
+                : ""}
+            </span>
+          </div>
+          <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-[var(--fs-chip-bg)]">
+            <div
+              className="h-full rounded-full bg-sky-500 transition-all duration-200"
+              style={{ width: `${Math.max(4, Math.min(100, state.progressInfo.percent))}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      {state.errorMessage && (
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-red-500/40 bg-red-500/10 px-3 py-1.5 text-[11px] text-[var(--fs-danger-fg)]">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate" title={state.errorMessage}>
+              FlowSight 后台服务异常: {state.errorMessage}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => postToHost({ type: "REQUEST_REINDEX" })}
+            className="flex shrink-0 items-center gap-1 rounded border border-red-400/40 bg-red-500/20 px-2 py-0.5 text-[10px] font-semibold hover:bg-red-500/30"
+          >
+            <RefreshCw className="h-3 w-3" />
+            重试
+          </button>
+        </div>
+      )}
+
+      <div className={showButterfly ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+        <LiveButterflyView
+          state={state}
+          lspOutgoingHints={lspOutgoingHints}
+          lspIncomingHints={lspIncomingHints}
+          pathFinderResult={pathFinderResult}
+          pathFinderError={pathFinderError}
+          symbolSearchResults={symbolSearchResults}
+          presetPathEndpoint={presetPathEndpoint}
+          onClearPathResult={() => {
+            setPathFinderResult(null);
+            setPathFinderError(null);
+          }}
+        />
+      </div>
+
+      {showStudio && (
+        <div className="flex min-h-0 flex-1 flex-col">
+          <StudioView state={state} />
+        </div>
+      )}
+
+      {showGlobal && state.globalVarInfo && (
+        <div className="flex min-h-0 flex-1 flex-col">
+          <GlobalVarPanel
+            info={state.globalVarInfo}
+            locked={state.locked}
+            canReturnToFunction={Boolean(state.butterfly || state.enclosingSymbolId)}
+          />
+        </div>
+      )}
+
+      {showType && state.typeLayoutInfo && (
+        <div className="flex min-h-0 flex-1 flex-col">
+          <TypeLayoutPanel
+            info={state.typeLayoutInfo}
+            locked={state.locked}
+            canReturnToFunction={Boolean(state.butterfly || state.enclosingSymbolId)}
+          />
+        </div>
+      )}
+    </div>
   );
 }
 
