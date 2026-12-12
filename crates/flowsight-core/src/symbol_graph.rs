@@ -47,6 +47,8 @@ pub struct SymbolGraph {
     global_readers: HashMap<String, Vec<String>>,
     type_users: HashMap<String, Vec<String>>,
     derived_classes_map: HashMap<String, Vec<String>>,
+    iface_nodes_by_class_method: HashMap<(String, String), Vec<String>>,
+    macro_names: HashSet<String>,
     next_edge_seq: usize,
 }
 
@@ -153,11 +155,18 @@ impl SymbolGraph {
             }
         }
 
-        // Pre-collect defined virtual methods by (short_cls, fn_name) for implicit override propagation
-        let mut virtual_method_keys: HashSet<(String, String)> = HashSet::new();
+        // Pre-collect defined virtual methods by (short_cls, fn_name, param_sig, is_const)
+        // for accurate C++ implicit override propagation (avoids falsely marking non-overriding overloads).
+        let mut virtual_method_sigs: HashMap<(String, String), Vec<(Vec<String>, bool)>> =
+            HashMap::new();
         for ((cls_k, m_k), decls) in &method_decls_idx {
-            if decls.iter().any(|m| m.is_virtual || m.is_pure_virtual) {
-                virtual_method_keys.insert((cls_k.clone(), m_k.clone()));
+            for m in decls {
+                if m.is_virtual || m.is_pure_virtual {
+                    virtual_method_sigs
+                        .entry((cls_k.clone(), m_k.clone()))
+                        .or_default()
+                        .push((m.param_type_sig.clone(), m.is_const));
+                }
             }
         }
         for sum in summaries.values() {
@@ -165,9 +174,19 @@ impl SymbolGraph {
                 if f.is_virtual {
                     if let Some(ref cls) = f.class_name {
                         let short_cls = cls.rsplit("::").next().unwrap_or(cls).to_string();
-                        virtual_method_keys.insert((short_cls, f.name.clone()));
+                        virtual_method_sigs
+                            .entry((short_cls, f.name.clone()))
+                            .or_default()
+                            .push((f.param_type_sig.clone(), f.is_const_method));
                     }
                 }
+            }
+        }
+
+        let mut macro_names: HashSet<String> = HashSet::new();
+        for sum in summaries.values() {
+            for m in sum.macro_call_bodies.keys() {
+                macro_names.insert(m.clone());
             }
         }
 
@@ -204,12 +223,20 @@ impl SymbolGraph {
                             f.is_slot |= matched.is_slot;
                         }
                     }
-                    // C++ rule: overriding any base virtual method implicitly makes this method virtual & override
+                    // C++ rule: overriding any base virtual method with matching signature
+                    // implicitly makes this method virtual & override.
                     if let Some(bases) = all_bases.get(&short_cls) {
-                        if bases
-                            .iter()
-                            .any(|b| virtual_method_keys.contains(&(b.clone(), f.name.clone())))
-                        {
+                        let overrides_base = bases.iter().any(|b| {
+                            virtual_method_sigs
+                                .get(&(b.clone(), f.name.clone()))
+                                .map(|sigs| {
+                                    sigs.iter().any(|(bsig, bconst)| {
+                                        *bsig == f.param_type_sig && *bconst == f.is_const_method
+                                    })
+                                })
+                                .unwrap_or(false)
+                        });
+                        if overrides_base {
                             f.is_virtual = true;
                             f.is_override = true;
                         }
@@ -619,7 +646,9 @@ impl SymbolGraph {
             );
 
             let mut stack_is_su = false;
-            if let Some(&exact_su) = su_stacks.get(&f.name) {
+            if let Some(exact_su) =
+                crate::stack_porting::lookup_su_stack(su_stacks, &f.rel_file, &f.qualified_name, &f.name)
+            {
                 stack_bytes = exact_su;
                 stack_is_su = true;
                 su_calibrated_count += 1;
@@ -1113,6 +1142,8 @@ impl SymbolGraph {
             global_readers,
             type_users,
             derived_classes_map,
+            iface_nodes_by_class_method,
+            macro_names,
             next_edge_seq: edge_seq,
         };
 
@@ -1149,16 +1180,14 @@ impl SymbolGraph {
         // If any call in the edited file targets a known macro wrapper or Qt emit signal,
         // fall back to full graph build so macro-penetration and virtual signal edges are never lost.
         let has_macro_or_virt_call = new_sum.functions.iter().any(|f| {
-            f.direct_calls.iter().any(|c| {
-                c.is_emit
-                    || all_summaries
-                        .values()
-                        .any(|s| s.macro_call_bodies.contains_key(&c.callee))
-            })
+            f.direct_calls
+                .iter()
+                .any(|c| c.is_emit || self.macro_names.contains(&c.callee))
         });
         if has_macro_or_virt_call {
             return false;
         }
+        let _ = all_summaries;
 
         fn build_fn_map<'a>(
             rel_file: &str,
@@ -1296,6 +1325,25 @@ impl SymbolGraph {
                     }
                 }
             }
+            for new_p in &merged_f.params {
+                if let Some(ref tn) = new_p.type_name {
+                    if self.type_map.contains_key(tn) {
+                        let list = self.type_users.entry(tn.clone()).or_default();
+                        if !list.contains(sid) {
+                            list.push(sid.clone());
+                        }
+                    }
+                }
+            }
+            if let Some(ref cls) = merged_f.class_name {
+                let short_cls = cls.rsplit("::").next().unwrap_or(cls).to_string();
+                if self.type_map.contains_key(&short_cls) {
+                    let list = self.type_users.entry(short_cls).or_default();
+                    if !list.contains(sid) {
+                        list.push(sid.clone());
+                    }
+                }
+            }
             self.func_meta.insert(sid.clone(), merged_f);
 
             let (local_vars, mut stack_bytes, stack_warnings) = compute_func_stack(
@@ -1307,7 +1355,9 @@ impl SymbolGraph {
                 &self.const_map,
             );
             let mut stack_is_su = false;
-            if let Some(&exact_su) = su_stacks.get(&f.name) {
+            if let Some(exact_su) =
+                crate::stack_porting::lookup_su_stack(su_stacks, &f.rel_file, &f.qualified_name, &f.name)
+            {
                 stack_bytes = exact_su;
                 stack_is_su = true;
             }
@@ -1391,13 +1441,43 @@ impl SymbolGraph {
             }
 
             for call in &f.direct_calls {
-                if let Some(callee_id) = self.resolve_callee_with_headers(
+                let inferred_qual: Option<String> = if call.qualifier.is_some() {
+                    call.qualifier.clone()
+                } else if let (Some(ref rv), Some(ref cls)) = (&call.receiver_var, &f.class_name) {
+                    resolve_member_field_type(cls, rv, &self.type_map, &self.all_bases)
+                } else {
+                    None
+                };
+                let eff_qual = inferred_qual.as_deref();
+                let mut resolved_id = self.resolve_callee_with_headers(
                     &f.rel_file,
                     &call.callee,
-                    call.qualifier.as_deref(),
+                    eff_qual,
                     f.class_name.as_deref(),
                     &included_headers,
-                ) {
+                );
+                if resolved_id.is_none() {
+                    if let Some(q) = eff_qual.or(f.class_name.as_deref()) {
+                        let qs = q.rsplit("::").next().unwrap_or(q);
+                        if let Some(vids) = self
+                            .iface_nodes_by_class_method
+                            .get(&(qs.to_string(), call.callee.clone()))
+                        {
+                            resolved_id = vids.first().cloned();
+                        } else if let Some(bases) = self.all_bases.get(qs) {
+                            for b in bases {
+                                if let Some(vids) = self
+                                    .iface_nodes_by_class_method
+                                    .get(&(b.clone(), call.callee.clone()))
+                                {
+                                    resolved_id = vids.first().cloned();
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(callee_id) = resolved_id {
                     if callee_id == *sid || !self.nodes.contains_key(&callee_id) {
                         continue;
                     }
@@ -1934,130 +2014,193 @@ impl SymbolGraph {
         if word.is_empty() {
             return None;
         }
-        // 1. Check struct/class/typedef layout
-        if let Some(tl) = self.inspect_type_layout(word) {
-            let total_pad: u32 = tl
-                .fields
-                .iter()
-                .map(|f| f.padding_before_bytes)
-                .sum::<u32>()
-                .saturating_add(tl.tail_padding_bytes);
-            let mut md = format!(
-                "**FlowSight `{}` `{}`** (`{}-bit`)\n\n- `sizeof`: **{} B** · 对齐: **{} B** · 填充字节: **{} B**\n",
-                tl.kind, tl.name, tl.arch_bits, tl.total_bytes, tl.align_bytes, total_pad
-            );
-            if !tl.base_classes.is_empty() {
-                md.push_str(&format!("- 基类: `{}`\n", tl.base_classes.join(", ")));
-            }
-            if !tl.derived_classes.is_empty() {
-                md.push_str(&format!("- 派生类: `{}`\n", tl.derived_classes.join(", ")));
-            }
-            if !tl.fields.is_empty() {
-                md.push_str("\n| Offset | Size | Field |\n| :--- | :--- | :--- |\n");
-                for f in tl.fields.iter().take(10) {
-                    md.push_str(&format!(
-                        "| `+{}` | `{}B` | `{} {}`{} |\n",
-                        f.offset_bytes,
-                        f.size_bytes,
-                        f.type_str,
-                        f.name,
-                        if f.padding_before_bytes > 0 {
-                            format!(" *(pad +{}B)*", f.padding_before_bytes)
-                        } else {
-                            String::new()
-                        }
-                    ));
-                }
-                if tl.fields.len() > 10 {
-                    md.push_str(&format!("| ... | ... | *共 {} 个字段* |\n", tl.fields.len()));
-                }
-            }
-            return Some(HoverInfoDto {
-                kind: "TYPE_DEF".to_string(),
-                title: tl.name,
-                markdown: md,
-            });
-        }
-
-        // 2. Check global variable read/write & race
-        if let Some(gv) = self.inspect_global_var(word) {
-            let mut md = format!(
-                "**FlowSight 全局变量 `{}`**\n\n- 类型: `{}` · 占用: **{} B** · 定义: `{}:{}`\n- 写入方 ({}): `{}`\n- 读取方 ({}): `{}`\n",
-                gv.name,
-                gv.type_str,
-                gv.bytes,
-                gv.file,
-                gv.line,
-                gv.writers.len(),
-                if gv.writers.is_empty() {
-                    "无".to_string()
-                } else {
-                    gv.writers.iter().take(6).map(|w| w.name.as_str()).collect::<Vec<_>>().join(", ")
-                },
-                gv.readers.len(),
-                if gv.readers.is_empty() {
-                    "无".to_string()
-                } else {
-                    gv.readers.iter().take(6).map(|r| r.name.as_str()).collect::<Vec<_>>().join(", ")
-                }
-            );
-            if let Some(ref race) = gv.race_summary {
-                md.push_str(&format!("\n> ⚠️ **跨上下文竞态提示**: {}\n", race));
-            }
-            return Some(HoverInfoDto {
-                kind: "GLOBAL_VAR".to_string(),
-                title: gv.name,
-                markdown: md,
-            });
-        }
-
-        // 3. Check function (prefer cursor resolution if matching word, else name_to_ids)
+        // 0. Resolve cursor first so function calls (e.g. `stat()`) win over homonymous types (`struct stat`),
+        //    and check if `word` is shadowed by a local variable or parameter in the enclosing function.
         let resolved = self.resolve_at_cursor(abs_or_rel_file, line_1based, col_0based);
+        let enc_id_opt = resolved
+            .enclosing_symbol
+            .as_ref()
+            .map(|n| n.id.as_str())
+            .or_else(|| {
+                if resolved.matched_by == "ENCLOSING_FUNCTION" || resolved.matched_by == "FUNCTION_HEADER" {
+                    resolved.focus_symbol.as_ref().map(|n| n.id.as_str())
+                } else {
+                    None
+                }
+            });
+        let shadowed_by_local = enc_id_opt
+            .and_then(|eid| self.func_meta.get(eid))
+            .map(|fm| {
+                fm.local_decls.iter().any(|l| l.name == word)
+                    || fm.params.iter().any(|p| p.name == word)
+            })
+            .unwrap_or(false);
+
+        let build_func_hover = |target_node: SymbolNodeDto| -> HoverInfoDto {
+            let in_cnt = self.incoming.get(&target_node.id).map(|v| v.len()).unwrap_or(0);
+            let out_cnt = self.outgoing.get(&target_node.id).map(|v| v.len()).unwrap_or(0);
+            let mut cb_triggers: Vec<String> = Vec::new();
+            if let Some(in_eids) = self.incoming.get(&target_node.id) {
+                for eid in in_eids {
+                    if let Some(e) = self.edges.get(eid) {
+                        if matches!(e.kind, EdgeKind::OpsTable | EdgeKind::AsyncCallback | EdgeKind::VirtualDispatch) {
+                            if let Some(ref r) = e.registered_at {
+                                cb_triggers.push(r.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            let mut md = format!(
+                "**FlowSight 函数 `{}()`** `[{}]`\n\n- 上游 **{}** 处调用 / 下游 **{}** 处调用 · 单帧栈 **{}{:?} B**\n- 位置: `{}:{}`\n",
+                target_node.qualified_name,
+                target_node.layer.as_str(),
+                in_cnt,
+                out_cnt,
+                if target_node.stack_is_su { "" } else { "~" },
+                target_node.stack_bytes,
+                target_node.file,
+                target_node.line_start
+            );
+            if !cb_triggers.is_empty() {
+                cb_triggers.sort();
+                cb_triggers.dedup();
+                md.push_str(&format!(
+                    "- 隐式回调/多态触发: `{}`\n",
+                    cb_triggers.into_iter().take(3).collect::<Vec<_>>().join("`; `")
+                ));
+            }
+            if !target_node.stack_warnings.is_empty() {
+                md.push_str(&format!("- ⚠️ 栈风险: {}\n", target_node.stack_warnings.join("; ")));
+            }
+            HoverInfoDto {
+                kind: "FUNCTION".to_string(),
+                title: target_node.name,
+                markdown: md,
+            }
+        };
+
+        if let Some(focus_fn) = resolved.focus_symbol.clone() {
+            if focus_fn.name == word
+                && matches!(resolved.matched_by.as_str(), "CALL_SITE" | "FUNCTION_HEADER")
+            {
+                return Some(build_func_hover(focus_fn));
+            }
+        }
+
+        // 1. Check struct/class/typedef layout
+        if !shadowed_by_local {
+            if let Some(tl) = self.inspect_type_layout(word) {
+                let total_pad: u32 = tl
+                    .fields
+                    .iter()
+                    .map(|f| f.padding_before_bytes)
+                    .sum::<u32>()
+                    .saturating_add(tl.tail_padding_bytes);
+                let mut md = format!(
+                    "**FlowSight `{}` `{}`** (`{}-bit`)\n\n- `sizeof`: **{} B** · 对齐: **{} B** · 填充字节: **{} B**\n",
+                    tl.kind, tl.name, tl.arch_bits, tl.total_bytes, tl.align_bytes, total_pad
+                );
+                if !tl.base_classes.is_empty() {
+                    md.push_str(&format!("- 基类: `{}`\n", tl.base_classes.join(", ")));
+                }
+                if !tl.derived_classes.is_empty() {
+                    md.push_str(&format!("- 派生类: `{}`\n", tl.derived_classes.join(", ")));
+                }
+                if !tl.fields.is_empty() {
+                    md.push_str("\n| Offset | Size | Field |\n| :--- | :--- | :--- |\n");
+                    for f in tl.fields.iter().take(10) {
+                        md.push_str(&format!(
+                            "| `+{}` | `{}B` | `{} {}`{} |\n",
+                            f.offset_bytes,
+                            f.size_bytes,
+                            f.type_str,
+                            f.name,
+                            if f.padding_before_bytes > 0 {
+                                format!(" *(pad +{}B)*", f.padding_before_bytes)
+                            } else {
+                                String::new()
+                            }
+                        ));
+                    }
+                    if tl.fields.len() > 10 {
+                        md.push_str(&format!("| ... | ... | *共 {} 个字段* |\n", tl.fields.len()));
+                    }
+                }
+                return Some(HoverInfoDto {
+                    kind: "TYPE_DEF".to_string(),
+                    title: tl.name,
+                    markdown: md,
+                });
+            }
+        }
+
+        // 2. Check `#define` constant macro value
+        if !shadowed_by_local {
+            if let Some(&val) = self.const_map.get(word) {
+                return Some(HoverInfoDto {
+                    kind: "MACRO_CONST".to_string(),
+                    title: word.to_string(),
+                    markdown: format!(
+                        "**FlowSight 常量宏 `#define {}`**\n\n- 数值: `{}` (`0x{:X}`)\n",
+                        word, val, val
+                    ),
+                });
+            }
+        }
+
+        // 3. Check global variable read/write & race (skip if shadowed by local/param)
+        if !shadowed_by_local {
+            if let Some(gv) = self.inspect_global_var(word) {
+                let mut md = format!(
+                    "**FlowSight 全局变量 `{}`**\n\n- 类型: `{}` · 占用: **{} B** · 定义: `{}:{}`\n- 写入方 ({}): `{}`\n- 读取方 ({}): `{}`\n",
+                    gv.name,
+                    gv.type_str,
+                    gv.bytes,
+                    gv.file,
+                    gv.line,
+                    gv.writers.len(),
+                    if gv.writers.is_empty() {
+                        "无".to_string()
+                    } else {
+                        gv.writers.iter().take(6).map(|w| w.name.as_str()).collect::<Vec<_>>().join(", ")
+                    },
+                    gv.readers.len(),
+                    if gv.readers.is_empty() {
+                        "无".to_string()
+                    } else {
+                        gv.readers.iter().take(6).map(|r| r.name.as_str()).collect::<Vec<_>>().join(", ")
+                    }
+                );
+                if let Some(ref race) = gv.race_summary {
+                    md.push_str(&format!("\n> ⚠️ **跨上下文竞态提示**: {}\n", race));
+                }
+                return Some(HoverInfoDto {
+                    kind: "GLOBAL_VAR".to_string(),
+                    title: gv.name,
+                    markdown: md,
+                });
+            }
+        }
+
+        // 4. Fallback function lookup (prefer same-file match if multiple overloads/statics exist)
+        let rel_file = self.to_rel_path(abs_or_rel_file);
         let target_node = resolved
             .focus_symbol
             .filter(|n| n.name == word)
+            .or_else(|| {
+                self.tu_name_lookup
+                    .get(&(rel_file, word.to_string()))
+                    .and_then(|ids| ids.first())
+                    .and_then(|id| self.nodes.get(id).cloned())
+            })
             .or_else(|| {
                 self.name_to_ids
                     .get(word)
                     .and_then(|ids| ids.first())
                     .and_then(|id| self.nodes.get(id).cloned())
             })?;
-
-        let in_cnt = self.incoming.get(&target_node.id).map(|v| v.len()).unwrap_or(0);
-        let out_cnt = self.outgoing.get(&target_node.id).map(|v| v.len()).unwrap_or(0);
-        let mut cb_triggers: Vec<String> = Vec::new();
-        if let Some(in_eids) = self.incoming.get(&target_node.id) {
-            for eid in in_eids {
-                if let Some(e) = self.edges.get(eid) {
-                    if matches!(e.kind, EdgeKind::OpsTable | EdgeKind::AsyncCallback | EdgeKind::VirtualDispatch) {
-                        if let Some(ref r) = e.registered_at {
-                            cb_triggers.push(r.clone());
-                        }
-                    }
-                }
-            }
-        }
-        let mut md = format!(
-            "**FlowSight 函数 `{}()`** `[{}]`\n\n- 上游 **{}** 处调用 / 下游 **{}** 处调用 · 单帧栈 **~{} B**\n- 位置: `{}:{}`\n",
-            target_node.qualified_name,
-            target_node.layer.as_str(),
-            in_cnt,
-            out_cnt,
-            target_node.stack_bytes,
-            target_node.file,
-            target_node.line_start
-        );
-        if !cb_triggers.is_empty() {
-            md.push_str(&format!("- 隐式回调/多态触发: `{}`\n", cb_triggers.into_iter().take(3).collect::<Vec<_>>().join("`; `")));
-        }
-        if !target_node.stack_warnings.is_empty() {
-            md.push_str(&format!("- ⚠️ 栈风险: {}\n", target_node.stack_warnings.join("; ")));
-        }
-        Some(HoverInfoDto {
-            kind: "FUNCTION".to_string(),
-            title: target_node.name,
-            markdown: md,
-        })
+        Some(build_func_hover(target_node))
     }
 
     /// Resolve cursor position `(filePath, line1Based, col0Based)` into the most relevant focus symbol
@@ -2106,11 +2249,7 @@ impl SymbolGraph {
         };
 
         let Some(sym_ids) = sym_ids_opt else {
-            if let Some(w) = word_at_cursor {
-                if let Some(hit) = inspect_word(w, None) {
-                    return hit;
-                }
-            }
+            // Return NO_FILE_INDEX so flowsightd can trigger lazy `ensure_file_indexed` for unindexed files
             return CursorResolveResponse {
                 focus_symbol: None,
                 enclosing_symbol: None,
@@ -2150,15 +2289,28 @@ impl SymbolGraph {
 
         let enclosing_dto = self.nodes.get(enc_sid).cloned();
 
-        // If cursor is specifically on a global var or type name inside the function (and not on the function's own name)
+        // If cursor is specifically on a global var or type name inside the function
+        // (and NOT on the function's own name, a call on this line, or a shadowing local/param)
         if let Some(w) = word_at_cursor {
             let is_own_name = enclosing_dto.as_ref().map(|n| n.name == w).unwrap_or(false);
-            let is_call_on_line = self
+            let (is_call_on_line, is_local_or_param) = self
                 .func_meta
                 .get(enc_sid)
-                .map(|fm| fm.direct_calls.iter().any(|dc| dc.line == line_1based && dc.callee == w))
-                .unwrap_or(false);
-            if !is_own_name && !is_call_on_line {
+                .map(|fm| {
+                    let on_call = fm
+                        .direct_calls
+                        .iter()
+                        .any(|dc| dc.line == line_1based && dc.callee == w)
+                        || fm.indirect_calls.iter().any(|ic| {
+                            ic.line == line_1based
+                                && (ic.receiver == w || ic.field.as_deref() == Some(w))
+                        });
+                    let local_shadow = fm.local_decls.iter().any(|l| l.name == w)
+                        || fm.params.iter().any(|p| p.name == w);
+                    (on_call, local_shadow)
+                })
+                .unwrap_or((false, false));
+            if !is_own_name && !is_call_on_line && !is_local_or_param {
                 if let Some(hit) = inspect_word(w, enclosing_dto.clone()) {
                     return hit;
                 }
@@ -2203,6 +2355,21 @@ impl SymbolGraph {
                                     0
                                 } else {
                                     col_0based.abs_diff(dc.col)
+                                };
+                                if dist < best_dist {
+                                    best_dist = dist;
+                                    best_edge = e;
+                                }
+                            }
+                        }
+                        for ic in &fm.indirect_calls {
+                            if ic.line == line_1based {
+                                let span_len = ic.field.as_deref().unwrap_or(&ic.receiver).len();
+                                let end_col = ic.col + span_len;
+                                let dist = if col_0based >= ic.col && col_0based <= end_col {
+                                    0
+                                } else {
+                                    col_0based.abs_diff(ic.col)
                                 };
                                 if dist < best_dist {
                                     best_dist = dist;
@@ -2570,7 +2737,7 @@ impl SymbolGraph {
         }
 
         let mut raw_paths: Vec<CallPathDto> = Vec::new();
-        if dist_to_target.contains_key(from_id) {
+        if from_id != to_id && dist_to_target.contains_key(from_id) {
             // Iterative deepening over hop depth so shortest paths are collected first
             let min_d = dist_to_target[from_id];
             for target_depth in min_d..=hop_limit {
@@ -2580,6 +2747,7 @@ impl SymbolGraph {
                 let mut visited: HashSet<String> = HashSet::from([from_id.to_string()]);
                 let mut cur_nodes: Vec<String> = vec![from_id.to_string()];
                 let mut cur_edges: Vec<String> = Vec::new();
+                let mut dead_states: HashSet<(String, usize)> = HashSet::new();
 
                 #[allow(clippy::too_many_arguments)]
                 fn dfs_paths(
@@ -2591,14 +2759,18 @@ impl SymbolGraph {
                     include_bind_edges: bool,
                     dist_to_target: &HashMap<String, usize>,
                     visited: &mut HashSet<String>,
+                    dead_states: &mut HashSet<(String, usize)>,
                     cur_nodes: &mut Vec<String>,
                     cur_edges: &mut Vec<String>,
                     out: &mut Vec<CallPathDto>,
                     path_limit: usize,
                     expansions: &mut usize,
-                ) {
+                ) -> bool {
                     if out.len() >= path_limit || *expansions >= 8000 {
-                        return;
+                        return false;
+                    }
+                    if dead_states.contains(&(curr.to_string(), depth)) {
+                        return false;
                     }
                     *expansions += 1;
                     if curr == to_id {
@@ -2629,15 +2801,18 @@ impl SymbolGraph {
                                 has_async_hop: has_async,
                                 total_stack_bytes: total_stack,
                             });
+                            return true;
                         }
-                        return;
+                        return false;
                     }
                     if depth >= target_depth {
-                        return;
+                        return false;
                     }
+                    let mut found_any = false;
+                    let mut seen_targets: HashSet<&str> = HashSet::new();
                     if let Some(out_eids) = graph.outgoing.get(curr) {
                         for eid in out_eids {
-                            if out.len() >= path_limit {
+                            if out.len() >= path_limit || *expansions >= 8000 {
                                 break;
                             }
                             let Some(edge) = graph.edges.get(eid) else {
@@ -2652,12 +2827,15 @@ impl SymbolGraph {
                             if depth + 1 + rem > target_depth {
                                 continue;
                             }
+                            if !seen_targets.insert(edge.target.as_str()) {
+                                continue;
+                            }
                             if !visited.insert(edge.target.clone()) {
                                 continue;
                             }
                             cur_nodes.push(edge.target.clone());
                             cur_edges.push(eid.clone());
-                            dfs_paths(
+                            if dfs_paths(
                                 graph,
                                 &edge.target,
                                 to_id,
@@ -2666,17 +2844,24 @@ impl SymbolGraph {
                                 include_bind_edges,
                                 dist_to_target,
                                 visited,
+                                dead_states,
                                 cur_nodes,
                                 cur_edges,
                                 out,
                                 path_limit,
                                 expansions,
-                            );
+                            ) {
+                                found_any = true;
+                            }
                             cur_edges.pop();
                             cur_nodes.pop();
                             visited.remove(&edge.target);
                         }
                     }
+                    if !found_any && *expansions < 8000 && out.len() < path_limit {
+                        dead_states.insert((curr.to_string(), depth));
+                    }
+                    found_any
                 }
 
                 let mut expansions = 0usize;
@@ -2689,6 +2874,7 @@ impl SymbolGraph {
                     include_bind_edges,
                     &dist_to_target,
                     &mut visited,
+                    &mut dead_states,
                     &mut cur_nodes,
                     &mut cur_edges,
                     &mut raw_paths,
@@ -2752,7 +2938,9 @@ impl SymbolGraph {
                     if let Some(e) = self.edges.get(eid) {
                         if matches!(
                             e.relation_type,
-                            EdgeRelationType::InvokeCb | EdgeRelationType::WeakHook
+                            EdgeRelationType::InvokeCb
+                                | EdgeRelationType::WeakHook
+                                | EdgeRelationType::VirtualCall
                         ) {
                             if let Some(reg) = &e.registered_at {
                                 cb_sources.push(reg.clone());

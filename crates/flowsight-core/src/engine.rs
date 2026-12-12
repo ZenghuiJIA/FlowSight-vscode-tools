@@ -21,10 +21,63 @@ use rayon::prelude::*;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const MAX_CLOSURE_HEADERS: usize = 4096;
 const CACHE_DEBOUNCE_MS: u64 = 1200;
+
+fn compute_effective_cache_key(model: &WorkspaceProjectModel) -> [u8; 32] {
+    let mut parts: Vec<(String, Option<String>)> = model
+        .active_target()
+        .map(|t| t.defines.clone())
+        .unwrap_or_default();
+    if let Some(t) = model.active_target() {
+        parts.push((
+            "__FS_META_FLAVOR__".to_string(),
+            Some(format!(
+                "{:?}|{}|{:?}|{:?}",
+                t.compiler_flavor, t.arch_bits, model.domain_profile, t.target_abi
+            )),
+        ));
+        let mut pf_keys: Vec<String> = t
+            .per_file_flags
+            .iter()
+            .map(|(p, fs)| format!("{}={}", normalize_slash(p), fs.join(" ")))
+            .collect();
+        pf_keys.sort();
+        if !pf_keys.is_empty() {
+            let pf_hash = blake3_bytes(pf_keys.join("\n").as_bytes());
+            parts.push((
+                "__FS_META_PERFILE__".to_string(),
+                Some(format!("{:02x}{:02x}{:02x}{:02x}", pf_hash[0], pf_hash[1], pf_hash[2], pf_hash[3])),
+            ));
+        }
+        // Hash config headers (`*conf*`/`*cfg*`) mtime+size+content so offline edits to `usb_conf.h`
+        // or `FreeRTOSConfig.h` invalidate cached `.c` summaries on cold start!
+        let mut cfg_sigs: Vec<String> = Vec::new();
+        let mut seen_cfg: HashSet<String> = HashSet::new();
+        for h in t.headers.iter().chain(model.all_header_files.iter()) {
+            let rel = to_workspace_rel(&model.root_dir, h);
+            if is_config_header_name(&rel) && seen_cfg.insert(rel.clone()) {
+                let (mt, sz) = file_mtime_and_size(h);
+                if let Some(txt) = read_text_auto(h) {
+                    let ch = blake3_bytes(txt.as_bytes());
+                    cfg_sigs.push(format!("{}|{}|{}|{:02x}{:02x}{:02x}{:02x}", rel, mt, sz, ch[0], ch[1], ch[2], ch[3]));
+                }
+            }
+        }
+        cfg_sigs.sort();
+        if !cfg_sigs.is_empty() {
+            let ch = blake3_bytes(cfg_sigs.join("\n").as_bytes());
+            parts.push((
+                "__FS_META_CFGHDRS__".to_string(),
+                Some(format!("{:02x}{:02x}{:02x}{:02x}", ch[0], ch[1], ch[2], ch[3])),
+            ));
+        }
+    }
+    hash_defines(&parts)
+}
 
 pub struct WorkspaceEngine {
     pub model: WorkspaceProjectModel,
@@ -34,6 +87,7 @@ pub struct WorkspaceEngine {
     pub graph: SymbolGraph,
     cache_writer: AsyncCacheWriter,
     last_change_fast_patched: bool,
+    unsaved_buffers: HashMap<String, String>,
 }
 
 impl WorkspaceEngine {
@@ -128,8 +182,22 @@ impl WorkspaceEngine {
     pub fn build_from_model<F>(
         model: WorkspaceProjectModel,
         cache_dir: PathBuf,
-        mut on_progress: F,
+        on_progress: F,
     ) -> (Self, IndexReadyPayload)
+    where
+        F: FnMut(IndexProgressPayload),
+    {
+        let never_cancel = AtomicBool::new(false);
+        Self::build_from_model_cancellable(model, cache_dir, &never_cancel, on_progress)
+            .expect("non-cancellable build cannot be cancelled")
+    }
+
+    pub fn build_from_model_cancellable<F>(
+        model: WorkspaceProjectModel,
+        cache_dir: PathBuf,
+        cancel: &AtomicBool,
+        mut on_progress: F,
+    ) -> Option<(Self, IndexReadyPayload)>
     where
         F: FnMut(IndexProgressPayload),
     {
@@ -141,7 +209,7 @@ impl WorkspaceEngine {
         let mut defines_map: HashMap<String, Option<String>> = active_defines.iter().cloned().collect();
         let strict_macros = !defines_map.is_empty();
         inject_target_builtin_defines(&mut defines_map, &model);
-        let def_hash = hash_defines(&active_defines);
+        let def_hash = compute_effective_cache_key(&model);
 
         let cached_map = load_cache(&cache_dir, def_hash);
 
@@ -215,6 +283,9 @@ impl WorkspaceEngine {
         let mut bfs_pass = 0usize;
 
         loop {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
             let prev_def_count = bfs_defines.len();
             while let Some(abs) = queue.pop_front() {
                 let rel = to_workspace_rel(&model.root_dir, &abs);
@@ -478,6 +549,10 @@ impl WorkspaceEngine {
             }
         }
 
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+
         if !to_parse_headers.is_empty() || !to_parse_sources.is_empty() {
             let _ = save_cache_merged(&cache_dir, def_hash, &summaries);
         }
@@ -528,8 +603,9 @@ impl WorkspaceEngine {
             graph,
             cache_writer: AsyncCacheWriter::new(Duration::from_millis(CACHE_DEBOUNCE_MS)),
             last_change_fast_patched: false,
+            unsaved_buffers: HashMap::new(),
         };
-        (engine, payload)
+        Some((engine, payload))
     }
 
     pub fn flush_cache(&self) {
@@ -729,21 +805,33 @@ impl WorkspaceEngine {
             &extra_var_types,
         );
         let updated_symbols = sum.functions.len();
+        if let Some(ov) = content_override {
+            self.unsaved_buffers.insert(rel.clone(), ov.to_string());
+        } else {
+            self.unsaved_buffers.remove(&rel);
+        }
         let old_sum = self.summaries.insert(rel.clone(), sum.clone());
 
         // When a header changes, re-parse dependent TUs/headers that include it (bounded to 128)
-        // so updated macros, structs, typedefs, and virtual methods propagate immediately!
+        // using freshly rebuilt `const_map` and `var_types` (so deleted macros/globals don't linger)
+        // and preserving any unsaved editor buffers in `self.unsaved_buffers`.
         let mut reparsed_dependents: Vec<(String, FileSymbolSummary)> = Vec::new();
         if is_header_path(&rel) {
             if is_config_header_name(&rel) {
                 merge_non_guard_defines(&mut effective_defines, &sum.all_defines);
             }
-            for (k, v) in &sum.const_macros {
-                extra_consts.insert(k.clone(), *v);
-            }
-            for g in &sum.globals {
-                if !g.base_type.is_empty() {
-                    extra_var_types.insert(g.name.clone(), g.base_type.clone());
+            let mut fresh_consts: HashMap<String, i64> = HashMap::new();
+            let mut fresh_var_types: HashMap<String, String> = HashMap::new();
+            for s in self.summaries.values() {
+                for (k, v) in &s.const_macros {
+                    fresh_consts.entry(k.clone()).or_insert(*v);
+                }
+                for g in &s.globals {
+                    if !g.base_type.is_empty() {
+                        fresh_var_types
+                            .entry(g.name.clone())
+                            .or_insert_with(|| g.base_type.clone());
+                    }
                 }
             }
             let dependents = collect_reverse_include_dependents(
@@ -755,7 +843,12 @@ impl WorkspaceEngine {
                 let Some(dep_abs) = self.summaries.get(&dep_rel).map(|s| s.abs_path.clone()) else {
                     continue;
                 };
-                let Some(dep_text) = read_text_auto(&dep_abs) else {
+                let Some(dep_text) = self
+                    .unsaved_buffers
+                    .get(&dep_rel)
+                    .cloned()
+                    .or_else(|| read_text_auto(&dep_abs))
+                else {
                     continue;
                 };
                 let (dep_mt, dep_sz) = file_mtime_and_size(&dep_abs);
@@ -772,8 +865,8 @@ impl WorkspaceEngine {
                     dep_chash,
                     dep_defs,
                     strict_macros,
-                    &extra_consts,
-                    &extra_var_types,
+                    &fresh_consts,
+                    &fresh_var_types,
                 );
                 self.summaries.insert(dep_rel.clone(), dep_sum.clone());
                 reparsed_dependents.push((dep_rel, dep_sum));
@@ -797,7 +890,7 @@ impl WorkspaceEngine {
         }
 
         if content_override.is_none() {
-            let def_hash = hash_defines(&active_defines);
+            let def_hash = compute_effective_cache_key(&self.model);
             for (h_rel, h_sum) in newly_indexed_headers {
                 self.cache_writer
                     .schedule_dirty(&self.cache_dir, def_hash, h_rel, h_sum);
@@ -871,6 +964,7 @@ impl WorkspaceEngine {
             abs_raw
         });
         let rel = to_workspace_rel(&self.model.root_dir, &abs);
+        self.unsaved_buffers.remove(&rel);
         self.summaries.remove(&rel);
         // Also remove any summary whose canonical/normalized abs_path matches
         let del_key = path_dedup_key(&abs);
@@ -885,14 +979,74 @@ impl WorkspaceEngine {
         self.model
             .all_header_files
             .retain(|p| p != &abs && path_dedup_key(p) != del_key && to_workspace_rel(&self.model.root_dir, p) != rel);
+
+        // If a header was deleted, reparse its reverse dependents so stale pruned branches/macros clear
+        if is_header_path(&rel) {
+            let active_defines: Vec<(String, Option<String>)> = self
+                .model
+                .active_target()
+                .map(|t| t.defines.clone())
+                .unwrap_or_default();
+            let mut eff_defs: HashMap<String, Option<String>> = active_defines.iter().cloned().collect();
+            let strict_macros = !eff_defs.is_empty();
+            inject_target_builtin_defines(&mut eff_defs, &self.model);
+            for (h_rel, h_sum) in &self.summaries {
+                if is_header_path(h_rel) && is_config_header_name(h_rel) {
+                    merge_non_guard_defines(&mut eff_defs, &h_sum.all_defines);
+                }
+            }
+            let mut fresh_consts: HashMap<String, i64> = HashMap::new();
+            let mut fresh_var_types: HashMap<String, String> = HashMap::new();
+            for s in self.summaries.values() {
+                for (k, v) in &s.const_macros {
+                    fresh_consts.entry(k.clone()).or_insert(*v);
+                }
+                for g in &s.globals {
+                    if !g.base_type.is_empty() {
+                        fresh_var_types
+                            .entry(g.name.clone())
+                            .or_insert_with(|| g.base_type.clone());
+                    }
+                }
+            }
+            let dependents = collect_reverse_include_dependents(
+                &rel,
+                &self.graph.file_includes_resolved,
+                128,
+            );
+            for dep_rel in dependents {
+                let Some(dep_abs) = self.summaries.get(&dep_rel).map(|s| s.abs_path.clone()) else {
+                    continue;
+                };
+                let Some(dep_text) = self
+                    .unsaved_buffers
+                    .get(&dep_rel)
+                    .cloned()
+                    .or_else(|| read_text_auto(&dep_abs))
+                else {
+                    continue;
+                };
+                let (dep_mt, dep_sz) = file_mtime_and_size(&dep_abs);
+                let dep_chash = blake3_bytes(dep_text.as_bytes());
+                let dep_sum = parse_file_summary(
+                    &dep_rel,
+                    &dep_abs,
+                    &dep_text,
+                    dep_mt,
+                    dep_sz,
+                    dep_chash,
+                    &eff_defs,
+                    strict_macros,
+                    &fresh_consts,
+                    &fresh_var_types,
+                );
+                self.summaries.insert(dep_rel, dep_sum);
+            }
+        }
+
         self.graph = SymbolGraph::build(&self.model, &self.summaries, &self.su_stacks);
         self.last_change_fast_patched = false;
-        let active_defines: Vec<(String, Option<String>)> = self
-            .model
-            .active_target()
-            .map(|t| t.defines.clone())
-            .unwrap_or_default();
-        let def_hash = hash_defines(&active_defines);
+        let def_hash = compute_effective_cache_key(&self.model);
         self.cache_writer
             .schedule_delete(&self.cache_dir, def_hash, rel);
         Ok((self.graph.nodes.len(), started.elapsed().as_millis() as u64))
@@ -3484,5 +3638,202 @@ void run_cpp(QSharedPointer<Sensor> sp, std::vector<Sensor*> items) {
             sgv.writers.iter().all(|w| w.file == sgv.file),
             "Static global variable must isolate writers to defining file"
         );
+    }
+
+    #[test]
+    fn test_round3_preprocessor_jump_table_nested_init_and_wcs_no_false_virtual_cycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        fs::write(
+            root.join("app.c"),
+            r#"
+#define LINUX_VERSION_CODE ((5 << 16) | (15 << 8) | 0)
+#define MSG_CN "中文测试" /* trailing comment */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
+static void cmd_alpha(void) { unsigned char big[128]; big[0] = 1; }
+#elifdef UNUSED_FLAG
+static void cmd_dead(void) {}
+#endif
+
+typedef struct {
+    void (*read)(void);
+} InnerOps;
+typedef struct {
+    InnerOps ops;
+} OuterDev;
+
+static void nested_read_impl(void) { unsigned char buf[96]; buf[0] = 2; }
+static OuterDev g_outer = {
+    .ops = {
+        .read = nested_read_impl,
+    },
+};
+
+typedef void (*CmdHandler)(void);
+static CmdHandler handlers[] = {
+    [0] = cmd_alpha,
+};
+
+void dispatch_all(int idx) {
+    handlers[idx]();
+    g_outer.ops.read();
+}
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("poly.cpp"),
+            r#"
+struct Base {
+    virtual void run() { int x = 1; (void)x; }
+};
+struct Derived : public Base {
+    void run() override {
+        Base::run();
+    }
+};
+const char* raw_text = R"(
+#ifdef FAKE_INSIDE_RAW_STRING
+void not_a_func() {}
+#endif
+)";
+void entry_poly(Derived* d) {
+    d->run();
+}
+"#,
+        )
+        .unwrap();
+
+        let (model, cache_dir, _) = WorkspaceEngine::prepare_model(root, None, None, Some(32));
+        let (engine, _) = WorkspaceEngine::build_from_model(model, cache_dir, |_| {});
+
+        // 1. KERNEL_VERSION & #elifdef worked
+        assert!(engine.graph.nodes.values().any(|n| n.name == "cmd_alpha"));
+        assert!(!engine.graph.nodes.values().any(|n| n.name == "cmd_dead"));
+        assert!(!engine.graph.nodes.values().any(|n| n.name == "not_a_func"));
+
+        // 2. Jump table `handlers[idx]()` -> `cmd_alpha`, nested init `.ops = { .read = nested_read_impl }` -> `nested_read_impl`
+        let disp_id = engine.graph.nodes.values().find(|n| n.name == "dispatch_all").unwrap().id.clone();
+        let alpha_id = engine.graph.nodes.values().find(|n| n.name == "cmd_alpha").unwrap().id.clone();
+        let nested_id = engine.graph.nodes.values().find(|n| n.name == "nested_read_impl").unwrap().id.clone();
+        assert!(
+            engine.graph.edges.values().any(|e| e.source == disp_id && e.target == alpha_id),
+            "Jump table handlers[idx]() must resolve to cmd_alpha"
+        );
+        assert!(
+            engine.graph.edges.values().any(|e| e.source == disp_id && e.target == nested_id),
+            "Nested designated init .ops = {{ .read = nested_read_impl }} must link"
+        );
+
+        // 3. Synchronous indirect call `handlers[idx]()` IS summed in WCS stack
+        let chain = engine
+            .get_feature_chain(&disp_id, 6, &HashMap::new(), None)
+            .expect("chain");
+        assert!(
+            chain.stack_metrics.max_stack_bytes >= 128,
+            "Synchronous jump-table callback stack must be summed into WCS; got {}",
+            chain.stack_metrics.max_stack_bytes
+        );
+
+        // 4. Derived::run() calling Base::run() must NOT report false recursion!
+        let poly_entry = engine.graph.nodes.values().find(|n| n.name == "entry_poly").unwrap().id.clone();
+        let poly_chain = engine
+            .get_feature_chain(&poly_entry, 6, &HashMap::new(), None)
+            .expect("poly chain");
+        assert!(
+            !poly_chain.stack_metrics.has_recursion,
+            "Derived::run -> Base::run must NOT trigger false virtual recursion!"
+        );
+    }
+
+    #[test]
+    fn test_round3_cold_cache_invalidation_shadowing_and_fast_patch_member_edges() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        fs::write(root.join("usb_conf.h"), "#define USE_HS 0\n").unwrap();
+        fs::write(
+            root.join("usb.c"),
+            r#"
+#include "usb_conf.h"
+int state = 0;
+#if USE_HS
+void hs_path(void) {}
+#else
+void fs_path(void) {}
+#endif
+void helper(void) {
+    int state = 42;
+    state += 1;
+}
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("worker.hpp"),
+            r#"
+struct Engine {
+    void tick();
+};
+struct Runner {
+    Engine* m_eng;
+    void step();
+};
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("worker.cpp"),
+            r#"
+#include "worker.hpp"
+void Engine::tick() {}
+void Runner::step() {
+    m_eng->tick();
+}
+"#,
+        )
+        .unwrap();
+
+        let (m1, c1, _) = WorkspaceEngine::prepare_model(root, None, None, Some(64));
+        let (mut eng1, _) = WorkspaceEngine::build_from_model(m1, c1.clone(), |_| {});
+        assert!(eng1.graph.nodes.values().any(|n| n.name == "fs_path"));
+        assert!(!eng1.graph.nodes.values().any(|n| n.name == "hs_path"));
+
+        // Local variable `state` inside `helper()` must NOT resolve to global `int state`!
+        let usb_abs = root.join("usb.c").to_string_lossy().to_string();
+        let cur_res = eng1.resolve_at_cursor_with_word(&usb_abs, 10, 4, Some("state"));
+        assert_eq!(
+            cur_res.entity_kind, "FUNCTION",
+            "Local shadowing variable `state` must stay on enclosing function, not jump to global"
+        );
+
+        // Fast-path edit on worker.cpp must preserve `m_eng->tick()` edge
+        let worker_abs = root.join("worker.cpp").to_string_lossy().to_string();
+        eng1.did_change_file(
+            &worker_abs,
+            Some("#include \"worker.hpp\"\nvoid Engine::tick() {}\nvoid Runner::step() {\n    int y = 1; (void)y;\n    m_eng->tick();\n}\n"),
+        )
+        .unwrap();
+        let step_id = eng1.graph.nodes.values().find(|n| n.name == "step").unwrap().id.clone();
+        let tick_id = eng1.graph.nodes.values().find(|n| n.name == "tick").unwrap().id.clone();
+        assert!(
+            eng1.graph.edges.values().any(|e| e.source == step_id && e.target == tick_id),
+            "try_patch_single_file must preserve m_eng->tick() C++ member edge"
+        );
+        eng1.flush_cache();
+        drop(eng1);
+
+        // Simulate offline edit to `usb_conf.h` while IDE is closed -> cold start MUST invalidate `usb.c` cache!
+        fs::write(root.join("usb_conf.h"), "#define USE_HS 1\n").unwrap();
+        let (m2, c2, _) = WorkspaceEngine::prepare_model(root, None, None, Some(64));
+        let (eng2, _) = WorkspaceEngine::build_from_model(m2, c2, |_| {});
+        assert!(
+            eng2.graph.nodes.values().any(|n| n.name == "hs_path"),
+            "Cold start must invalidate cached usb.c when usb_conf.h changed offline"
+        );
+        assert!(!eng2.graph.nodes.values().any(|n| n.name == "fs_path"));
     }
 }

@@ -29,6 +29,15 @@ pub fn is_cpp_file(rel_file: &str, content: &str) -> bool {
             || content.starts_with("namespace ")
             || content.contains("template<")
             || content.contains("template <")
+            || content.contains("std::")
+            || content.contains("nullptr")
+            || content.contains("enum class ")
+            || content.contains("constexpr ")
+            || content.contains("\nusing ")
+            || content.starts_with("using ")
+            || content.contains("public:")
+            || content.contains("private:")
+            || content.contains("protected:")
             || content.contains("Q_OBJECT")
             || content.contains("Q_GADGET")
             || content.contains("Q_SIGNALS")
@@ -1578,6 +1587,44 @@ fn parse_aggregate_type(
                 parse_aggregate_type(actual, src, rel_file, None, nested_ns, qt_norm, out);
                 continue;
             }
+            // Handle class-nested `using Alias = TargetType;` and `typedef TargetType Alias;`
+            if actual.kind() == "alias_declaration" {
+                if let (Some(name_n), Some(type_n)) = (
+                    actual.child_by_field_name("name"),
+                    actual.child_by_field_name("type"),
+                ) {
+                    let alias_name = node_text(name_n, src).trim().to_string();
+                    let raw_target = node_text(type_n, src).trim();
+                    let is_ptr_alias = raw_target.contains('*');
+                    let target_t = clean_type_name(raw_target);
+                    if !alias_name.is_empty() && !target_t.is_empty() {
+                        let full_name = if !qual_cls.is_empty() {
+                            format!("{}::{}", qual_cls, alias_name)
+                        } else {
+                            alias_name.clone()
+                        };
+                        out.push(TypeDefSummary {
+                            name: full_name,
+                            kind: TypeKind::TypedefAlias(target_t),
+                            fields: Vec::new(),
+                            methods: Vec::new(),
+                            base_classes: Vec::new(),
+                            is_ptr_alias,
+                            rel_file: rel_file.to_string(),
+                            line_start: actual.start_position().row + 1,
+                            is_packed: false,
+                            pack_align: None,
+                            explicit_align: None,
+                            enum_underlying: None,
+                        });
+                    }
+                }
+                continue;
+            }
+            if actual.kind() == "type_definition" {
+                parse_typedef(actual, src, rel_file, qt_norm, out);
+                continue;
+            }
             if matches!(actual.kind(), "field_declaration" | "declaration" | "function_definition") {
                 if let Some(fn_decl) = find_first_kind(actual, "function_declarator") {
                     if !is_func_ptr_declarator(actual) {
@@ -2124,31 +2171,59 @@ fn parse_top_level_decl(
 fn extract_init_bindings(node: Node, src: &[u8], out: &mut Vec<StructInitFieldBinding>) {
     if node.kind() == "initializer_pair" {
         let mut field_name: Option<String> = None;
+        let mut is_subscript_desig = false;
         if let Some(desig) = node.child_by_field_name("designator") {
-            let dtxt = node_text(desig, src).trim().trim_start_matches('.').trim();
-            if is_c_ident(dtxt) {
-                field_name = Some(dtxt.to_string());
+            let raw_d = node_text(desig, src).trim();
+            if raw_d.starts_with('[') && raw_d.ends_with(']') {
+                is_subscript_desig = true;
+                field_name = Some(raw_d.to_string());
+            } else {
+                // Handle chained designators like `.driver.pm` -> `pm`
+                let last_seg = raw_d.rsplit('.').next().unwrap_or(raw_d).trim();
+                if is_c_ident(last_seg) {
+                    field_name = Some(last_seg.to_string());
+                }
             }
         }
         if field_name.is_none() {
             let mut c = node.walk();
             for ch in node.children(&mut c) {
                 if ch.kind() == "field_designator" {
-                    let dtxt = node_text(ch, src).trim().trim_start_matches('.').trim();
-                    if is_c_ident(dtxt) {
-                        field_name = Some(dtxt.to_string());
-                        break;
+                    let raw_d = node_text(ch, src).trim();
+                    let last_seg = raw_d.rsplit('.').next().unwrap_or(raw_d).trim();
+                    if is_c_ident(last_seg) {
+                        field_name = Some(last_seg.to_string());
+                    }
+                } else if ch.kind() == "subscript_designator" {
+                    let raw_d = node_text(ch, src).trim();
+                    if !raw_d.is_empty() {
+                        is_subscript_desig = true;
+                        field_name = Some(raw_d.to_string());
                     }
                 }
             }
         }
-        if let (Some(fld), Some(val)) = (field_name, node.child_by_field_name("value")) {
-            if let Some(target_fn) = extract_fn_ident_from_expr(val, src) {
-                out.push(StructInitFieldBinding {
-                    field: fld,
-                    target_fn,
-                    line: node.start_position().row + 1,
-                });
+        if let Some(val) = node.child_by_field_name("value") {
+            if val.kind() == "initializer_list" {
+                // Recurse into nested struct/array initializers such as `.ops = { .read = my_read }`
+                extract_init_bindings(val, src, out);
+                return;
+            }
+            if let Some(fld) = field_name {
+                if let Some(target_fn) = extract_fn_ident_from_expr(val, src) {
+                    if !is_subscript_desig
+                        || (!is_c_keyword(&target_fn)
+                            && !target_fn
+                                .chars()
+                                .all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit()))
+                    {
+                        out.push(StructInitFieldBinding {
+                            field: fld,
+                            target_fn,
+                            line: node.start_position().row + 1,
+                        });
+                    }
+                }
             }
         }
         return;
@@ -2467,6 +2542,8 @@ fn extract_function(
 
     let mut ctx = BodyWalkCtx {
         src,
+        current_class: scope_cls.as_deref(),
+        local_class_fields,
         param_name_to_idx,
         local_var_types,
         file_var_types,
@@ -2538,7 +2615,7 @@ fn extract_function(
     Some(FuncSummary {
         name: fn_name,
         qualified_name,
-        class_name: scope_cls,
+        class_name: scope_cls.clone(),
         namespace: clean_ns,
         return_type,
         signature,
@@ -2703,6 +2780,8 @@ fn extract_preceding_doc_brief(lines: &[&str], fn_start_idx: usize) -> Option<St
 
 struct BodyWalkCtx<'a> {
     src: &'a [u8],
+    current_class: Option<&'a str>,
+    local_class_fields: &'a HashMap<String, HashMap<String, String>>,
     param_name_to_idx: HashMap<String, usize>,
     local_var_types: HashMap<String, String>,
     file_var_types: &'a HashMap<String, String>,
@@ -3089,10 +3168,15 @@ impl<'a> BodyWalkCtx<'a> {
 
         if rhs.kind() == "lambda_expression" {
             for lc in self.extract_lambda_calls(rhs) {
+                let rhs_ident = if let Some(ref q) = lc.qualifier {
+                    format!("{}::{}", q, lc.callee)
+                } else {
+                    lc.callee
+                };
                 self.slot_writes.push(AstSlotWrite {
                     lhs_slots: lhs_slots.clone(),
                     lhs_field: lhs_field.clone(),
-                    rhs_ident: lc.callee,
+                    rhs_ident,
                     rhs_param_index: None,
                     line,
                     expr: expr.clone(),
@@ -3100,6 +3184,38 @@ impl<'a> BodyWalkCtx<'a> {
                 });
             }
             return;
+        }
+
+        // Handle `m_cb = std::bind(&Worker::run, this, ...)`
+        if rhs.kind() == "call_expression" {
+            if let Some(fn_n) = rhs.child_by_field_name("function") {
+                let fn_txt = node_text(fn_n, self.src).trim();
+                if fn_txt == "bind" || fn_txt.ends_with("::bind") || fn_txt == "bind_front" || fn_txt.ends_with("::bind_front") {
+                    if let Some(al) = rhs.child_by_field_name("arguments") {
+                        let first_arg = {
+                            let mut ac = al.walk();
+                            let found = al
+                                .children(&mut ac)
+                                .find(|ch| !matches!(ch.kind(), "(" | ")" | ","));
+                            found
+                        };
+                        if let Some(first_arg) = first_arg {
+                            if let Some(bound_fn) = extract_fn_ident_from_expr(first_arg, self.src) {
+                                self.slot_writes.push(AstSlotWrite {
+                                    lhs_slots,
+                                    lhs_field,
+                                    rhs_ident: bound_fn,
+                                    rhs_param_index: None,
+                                    line,
+                                    expr,
+                                    conditions: self.conditions.clone(),
+                                });
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         if let Some(rhs_ident) = extract_fn_ident_from_expr(rhs, self.src) {
@@ -3230,8 +3346,56 @@ impl<'a> BodyWalkCtx<'a> {
                     }
                 }
 
-                // Keep both direct call (if it's a normal function) AND check if variable is actually a global fp
-                if self.file_var_types.contains_key(&callee)
+                // Keep both direct call (if it's a normal function) AND check if callee is:
+                // 1) a local fn-ptr / std::function, 2) an implicit `this->m_cb()` field, or 3) a global fp
+                let is_local_callable = self.local_decls.iter().any(|d| {
+                    d.name == callee
+                        && (d.type_str.contains("(*")
+                            || d.base_type.contains("function")
+                            || d.type_str.contains("std::function"))
+                });
+                let is_explicit_local = self.local_decls.iter().any(|d| d.name == callee);
+                let class_member_ty = self.current_class.and_then(|cls| {
+                    let short_cls = cls.rsplit("::").next().unwrap_or(cls);
+                    self.local_class_fields
+                        .get(cls)
+                        .or_else(|| self.local_class_fields.get(short_cls))
+                        .and_then(|m| m.get(&callee))
+                        .cloned()
+                });
+                if is_local_callable {
+                    self.indirect_calls.push(AstIndirectCall {
+                        receiver: callee.clone(),
+                        receiver_type: None,
+                        field: None,
+                        callee_param_index: None,
+                        slot_keys: vec![SlotKey::GlobalVar(callee.clone())],
+                        line,
+                        col,
+                        expr: expr.clone(),
+                        conditions: self.conditions.clone(),
+                    });
+                } else if class_member_ty.is_some() && !is_explicit_local {
+                    let cls_name = self.current_class.unwrap_or("this").to_string();
+                    let short_cls = cls_name.rsplit("::").next().unwrap_or(&cls_name).to_string();
+                    let slot_keys = vec![
+                        SlotKey::StructField(short_cls.clone(), callee.clone()),
+                        SlotKey::VarField(short_cls, callee.clone()),
+                        SlotKey::FieldOnly(callee.clone()),
+                        SlotKey::GlobalVar(callee.clone()),
+                    ];
+                    self.indirect_calls.push(AstIndirectCall {
+                        receiver: "this".to_string(),
+                        receiver_type: self.current_class.map(|s| s.to_string()),
+                        field: Some(callee.clone()),
+                        callee_param_index: None,
+                        slot_keys,
+                        line,
+                        col,
+                        expr: expr.clone(),
+                        conditions: self.conditions.clone(),
+                    });
+                } else if self.file_var_types.contains_key(&callee)
                     && !self.local_var_types.contains_key(&callee)
                 {
                     let slot_keys = vec![SlotKey::GlobalVar(callee.clone())];
@@ -3370,6 +3534,11 @@ impl<'a> BodyWalkCtx<'a> {
                 let is_val_recv = is_dot_op && !self.local_decls.iter().any(|d| d.name == receiver && d.is_ptr);
                 let slot_keys = self.extract_slot_keys_from_expr(eff_fn);
 
+                let field_col = eff_fn
+                    .child_by_field_name("field")
+                    .map(|f| f.start_position().column)
+                    .unwrap_or(col);
+
                 // Also emit direct call candidate for C++ `obj->method()` / `this->method()` / `getBus()->method()`
                 if let Some(ref fld) = field_name {
                     self.direct_calls.push(AstDirectCall {
@@ -3378,7 +3547,7 @@ impl<'a> BodyWalkCtx<'a> {
                         receiver_var: Some(receiver.clone()),
                         receiver_call,
                         line,
-                        col,
+                        col: field_col,
                         expr: expr.clone(),
                         args: args.clone(),
                         arg_types,
@@ -3396,7 +3565,7 @@ impl<'a> BodyWalkCtx<'a> {
                     callee_param_index: None,
                     slot_keys,
                     line,
-                    col,
+                    col: field_col,
                     expr,
                     conditions: self.conditions.clone(),
                 });
@@ -3478,6 +3647,8 @@ impl<'a> BodyWalkCtx<'a> {
         }
         let mut sub_ctx = BodyWalkCtx {
             src: self.src,
+            current_class: self.current_class,
+            local_class_fields: self.local_class_fields,
             param_name_to_idx: HashMap::new(),
             local_var_types: lambda_vars,
             file_var_types: self.file_var_types,
@@ -3521,6 +3692,20 @@ impl<'a> BodyWalkCtx<'a> {
                 let v = node_text(expr, self.src).trim();
                 if is_c_ident(v) && !is_c_keyword(v) {
                     keys.push(SlotKey::GlobalVar(v.to_string()));
+                    if let Some(cls) = self.current_class {
+                        let short_cls = cls.rsplit("::").next().unwrap_or(cls);
+                        let is_field = self
+                            .local_class_fields
+                            .get(cls)
+                            .or_else(|| self.local_class_fields.get(short_cls))
+                            .map(|m| m.contains_key(v))
+                            .unwrap_or(false);
+                        if is_field {
+                            keys.push(SlotKey::StructField(short_cls.to_string(), v.to_string()));
+                            keys.push(SlotKey::VarField(short_cls.to_string(), v.to_string()));
+                            keys.push(SlotKey::FieldOnly(v.to_string()));
+                        }
+                    }
                 }
             }
             "subscript_expression" => {
@@ -3698,6 +3883,16 @@ fn extract_fn_ident_from_expr(node: Node, src: &[u8]) -> Option<String> {
             let t = node_text(node, src).trim();
             if is_c_ident(t) && !is_c_keyword(t) && t != "NULL" && t != "nullptr" {
                 Some(t.to_string())
+            } else {
+                None
+            }
+        }
+        "qualified_identifier" | "scoped_identifier" => {
+            let t = node_text(node, src).trim().trim_start_matches("::");
+            let clean = t.split('<').next().unwrap_or(t).trim();
+            let last = clean.rsplit("::").next().unwrap_or(clean).trim();
+            if is_c_ident(last) && !is_c_keyword(last) {
+                Some(clean.to_string())
             } else {
                 None
             }

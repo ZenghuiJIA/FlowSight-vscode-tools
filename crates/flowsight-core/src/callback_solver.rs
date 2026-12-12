@@ -107,7 +107,12 @@ where
     for summary in summaries.values() {
         for g in &summary.globals {
             for b in &g.struct_init_bindings {
-                let Some(target_id) = resolve_callee(&summary.rel_file, &b.target_fn, None, None) else {
+                let (b_qual, b_name) = if let Some((q, n)) = b.target_fn.rsplit_once("::") {
+                    (Some(q), n)
+                } else {
+                    (None, b.target_fn.as_str())
+                };
+                let Some(target_id) = resolve_callee(&summary.rel_file, b_name, b_qual, None) else {
                     continue;
                 };
                 // Resolve positional initializer `[idx]` against struct TypeDefSummary field list
@@ -127,11 +132,19 @@ where
                 };
                 let binding = CallbackBinding {
                     target_symbol_id: target_id.clone(),
-                    target_name: b.target_fn.clone(),
+                    target_name: b_name.to_string(),
                     origin_file: summary.rel_file.clone(),
                     origin_line: b.line,
                     hop_chain: vec![format!("{}.{}", g.name, resolved_field)],
                 };
+                // Seed GlobalVar(g.name) for function-pointer arrays / jump tables (`handlers[cmd]()`)
+                if !g.array_dims.is_empty() || b.field.starts_with('[') {
+                    push_slot(
+                        &mut slot_values,
+                        SlotKey::GlobalVar(g.name.clone()),
+                        binding.clone(),
+                    );
+                }
                 if !g.base_type.is_empty() {
                     push_slot(
                         &mut slot_values,
@@ -395,15 +408,20 @@ where
             }
         }
 
-        // Seed direct `slot = known_fn` writes
+        // Seed direct `slot = known_fn` / `slot = &Foo::bar` / `slot = std::bind(&Worker::run, ...)` writes
         for sw in &func.slot_writes {
             if sw.rhs_param_index.is_some() {
                 continue;
             }
+            let (sw_qual, sw_name) = if let Some((q, n)) = sw.rhs_ident.rsplit_once("::") {
+                (Some(q), n)
+            } else {
+                (None, sw.rhs_ident.as_str())
+            };
             let Some(target_id) = resolve_callee(
                 &func.rel_file,
-                &sw.rhs_ident,
-                None,
+                sw_name,
+                sw_qual,
                 func.class_name.as_deref(),
             ) else {
                 continue;
@@ -668,7 +686,6 @@ where
             }
 
             for b in bindings {
-                let is_ops = ic.field.is_some();
                 let label = match &ic.field {
                     Some(fld) => format!("{}->{}()", ic.receiver, fld),
                     None => format!("{}()", ic.receiver),
@@ -679,14 +696,13 @@ where
                     b.origin_line,
                     b.hop_chain.join(" -> ")
                 );
+                // Synchronous indirect invocations (`ops->write()`, `fp()`, `param_cb()`, `handlers[cmd]()`)
+                // execute synchronously on the caller's stack frame, so tag as `EdgeKind::OpsTable`
+                // rather than `AsyncCallback` (reserved for true async tasks/IRQs/timers/signals).
                 push_edge(SolvedCallbackEdge {
                     source_id: caller_id.clone(),
                     target_id: b.target_symbol_id,
-                    kind: if is_ops {
-                        EdgeKind::OpsTable
-                    } else {
-                        EdgeKind::AsyncCallback
-                    },
+                    kind: EdgeKind::OpsTable,
                     relation_type: EdgeRelationType::InvokeCb,
                     label,
                     registered_at: Some(reg_trace),

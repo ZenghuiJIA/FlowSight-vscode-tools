@@ -322,22 +322,29 @@ pub fn synthesize_compile_commands_detailed(
     let dir_str = normalize_slash(&model.root_dir);
     let raw_c_compiler = match target.compiler_flavor {
         CompilerFlavor::Clang | CompilerFlavor::Armclang => "clang",
+        CompilerFlavor::Msvc => "clang-cl",
         CompilerFlavor::IarRl78 => "rl78-elf-gcc",
         CompilerFlavor::KernelGcc => "gcc",
-        _ if target.arch_bits == 32 => "arm-none-eabi-gcc",
+        _ if target.arch_bits == 32 && model.domain_profile == DomainProfile::EmbeddedMcu => {
+            "arm-none-eabi-gcc"
+        }
         _ => "gcc",
     };
     let raw_cpp_compiler = match target.compiler_flavor {
         CompilerFlavor::Clang | CompilerFlavor::Armclang => "clang++",
+        CompilerFlavor::Msvc => "clang-cl",
         CompilerFlavor::IarRl78 => "rl78-elf-g++",
         CompilerFlavor::KernelGcc => "g++",
-        _ if target.arch_bits == 32 => "arm-none-eabi-g++",
+        _ if target.arch_bits == 32 && model.domain_profile == DomainProfile::EmbeddedMcu => {
+            "arm-none-eabi-g++"
+        }
         _ => "g++",
     };
     // If the cross-compiler binary (e.g. arm-none-eabi-gcc) is not installed on host PATH,
     // fall back to `clang --target=arm-none-eabi` so clangd doesn't silently switch to host x86_64/MSVC.
     let use_clang_cross_fallback = target.arch_bits == 32
-        && !matches!(raw_c_compiler, "clang")
+        && !matches!(raw_c_compiler, "clang" | "clang-cl")
+        && raw_c_compiler.contains("arm-none-eabi")
         && detect_query_driver(raw_c_compiler).is_none();
     let c_compiler = if use_clang_cross_fallback {
         "clang"
@@ -430,7 +437,22 @@ pub fn synthesize_compile_commands_detailed(
         let file_str = normalize_slash(src);
         let mut args = Vec::new();
         args.push(driver.to_string());
-        if target.arch_bits == 32 && matches!(driver, "clang" | "clang++") {
+        let has_explicit_target_or_arch = target
+            .per_file_flags
+            .get(src)
+            .map(|fs| {
+                fs.iter()
+                    .any(|f| f.starts_with("--target=") || f.starts_with("-march="))
+            })
+            .unwrap_or(false);
+        let is_arm_32 = target.arch_bits == 32
+            && !has_explicit_target_or_arch
+            && (matches!(
+                target.compiler_flavor,
+                CompilerFlavor::Armcc | CompilerFlavor::Armclang | CompilerFlavor::IarArm
+            ) || (model.domain_profile == DomainProfile::EmbeddedMcu
+                && !matches!(target.compiler_flavor, CompilerFlavor::Msvc | CompilerFlavor::IarRl78)));
+        if is_arm_32 && matches!(driver, "clang" | "clang++") {
             args.push("--target=arm-none-eabi".to_string());
         }
         if is_cpp_src {
@@ -475,7 +497,13 @@ pub fn synthesize_compile_commands_detailed(
         }
         let cmd = args
             .iter()
-            .map(|a| if a.contains(' ') { format!("\"{}\"", a) } else { a.clone() })
+            .map(|a| {
+                if a.contains(' ') || a.contains('"') {
+                    format!("\"{}\"", a.replace('"', "\\\""))
+                } else {
+                    a.clone()
+                }
+            })
             .collect::<Vec<_>>()
             .join(" ");
 
@@ -597,7 +625,12 @@ pub fn infer_include_dirs_from_sources(
             for cand in candidates {
                 let norm_cand = normalize_slash(cand);
                 let suffix = format!("/{}", inc_parts.join("/"));
-                if norm_cand.ends_with(&suffix) {
+                let matched = norm_cand
+                    .to_ascii_lowercase()
+                    .ends_with(&suffix.to_ascii_lowercase())
+                    && norm_cand.len() >= suffix.len()
+                    && norm_cand.is_char_boundary(norm_cand.len() - suffix.len());
+                if matched {
                     let prefix = &norm_cand[..norm_cand.len() - suffix.len()];
                     let inc_root = if prefix.is_empty() {
                         PathBuf::from("/")
@@ -690,16 +723,43 @@ fn find_compile_commands_json(root: &Path) -> Option<PathBuf> {
         }
     }
     // Also support CMake Presets layout: `out/build/<preset>/compile_commands.json`
-    let out_build = root.join("out").join("build");
-    if let Ok(rd) = fs::read_dir(&out_build) {
-        let mut presets: Vec<PathBuf> = rd
-            .flatten()
-            .map(|e| e.path().join("compile_commands.json"))
-            .filter(|p| p.is_file())
-            .collect();
-        presets.sort();
-        if let Some(first) = presets.into_iter().next() {
-            return Some(first);
+    // and PlatformIO layout: `.pio/build/<env>/compile_commands.json`
+    for parent_rel in ["out/build", ".pio/build"] {
+        let dir = root.join(parent_rel);
+        if let Ok(rd) = fs::read_dir(&dir) {
+            let mut presets: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path().join("compile_commands.json"))
+                .filter(|p| p.is_file())
+                .collect();
+            presets.sort();
+            if let Some(first) = presets.into_iter().next() {
+                return Some(first);
+            }
+        }
+    }
+    // Check `CMakePresets.json` / `CMakeUserPresets.json` `configurePresets[*].binaryDir`
+    for preset_name in ["CMakeUserPresets.json", "CMakePresets.json"] {
+        let pf = root.join(preset_name);
+        if let Some(txt) = read_text_auto(&pf) {
+            if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                if let Some(arr) = v.get("configurePresets").and_then(|x| x.as_array()) {
+                    for p in arr {
+                        let name = p.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                        if let Some(bdir) = p.get("binaryDir").and_then(|x| x.as_str()) {
+                            let resolved = bdir
+                                .replace("${sourceDir}", &normalize_slash(root))
+                                .replace("${presetName}", name);
+                            if !resolved.contains("${") {
+                                let cand = PathBuf::from(resolved).join("compile_commands.json");
+                                if cand.is_file() {
+                                    return Some(cand);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     None
@@ -773,8 +833,9 @@ fn expand_response_files(tokens: Vec<String>, base_dir: &Path, depth: u8) -> Vec
                 if let Some(rsp_path) = resolve_existing_path(base_dir, rsp_raw) {
                     if let Some(txt) = read_text_auto(&rsp_path) {
                         let sub = shell_split(&txt);
-                        let rsp_dir = rsp_path.parent().unwrap_or(base_dir);
-                        out.extend(expand_response_files(sub, rsp_dir, depth + 1));
+                        // GCC/Clang resolve nested `@rsp` relative to the compiler's working directory
+                        // (`base_dir`) first, falling back to the response file's parent directory.
+                        out.extend(expand_response_files(sub, base_dir, depth + 1));
                         continue;
                     }
                 }
@@ -865,8 +926,10 @@ fn parse_compile_commands_json(
     let mut seen_src = HashSet::new();
     let mut include_dirs = Vec::new();
     let mut seen_inc = HashSet::new();
-    let mut defines = Vec::new();
-    let mut seen_def = HashSet::new();
+    let mut defines: Vec<(String, Option<String>)> = Vec::new();
+    let mut def_order: Vec<String> = Vec::new();
+    let mut def_counts: HashMap<String, (Option<String>, usize)> = HashMap::new();
+    let mut tu_count = 0usize;
     let mut per_file_flags: HashMap<PathBuf, Vec<String>> = HashMap::new();
     let mut flavor = CompilerFlavor::Unknown;
     let mut arch_bits = 64u8;
@@ -916,6 +979,10 @@ fn parse_compile_commands_json(
             }
         }
 
+        let mut tu_seen_defs: HashSet<String> = HashSet::new();
+        if src_path_opt.is_some() {
+            tu_count += 1;
+        }
         let mut i = 0;
         while i < tokens.len() {
             let tok = &tokens[i];
@@ -961,8 +1028,14 @@ fn parse_compile_commands_json(
                             };
                             per_file_flags.entry(sp.clone()).or_default().push(flag);
                         }
-                        if seen_def.insert(k.clone()) {
-                            defines.push((k, v));
+                        if tu_seen_defs.insert(k.clone()) {
+                            def_counts
+                                .entry(k.clone())
+                                .and_modify(|e| e.1 += 1)
+                                .or_insert_with(|| {
+                                    def_order.push(k);
+                                    (v, 1)
+                                });
                         }
                     }
                     i += 2;
@@ -977,8 +1050,14 @@ fn parse_compile_commands_json(
                         };
                         per_file_flags.entry(sp.clone()).or_default().push(flag);
                     }
-                    if seen_def.insert(k.clone()) {
-                        defines.push((k, v));
+                    if tu_seen_defs.insert(k.clone()) {
+                        def_counts
+                            .entry(k.clone())
+                            .and_modify(|e| e.1 += 1)
+                            .or_insert_with(|| {
+                                def_order.push(k);
+                                (v, 1)
+                            });
                     }
                 }
             } else if tok == "-U" || tok == "/U" {
@@ -1078,6 +1157,18 @@ fn parse_compile_commands_json(
 
     if sources.is_empty() {
         return None;
+    }
+
+    // Only promote `-D` into global `target.defines` if shared by at least half of TUs
+    // (or when there is a single TU). TU-specific `-D` (e.g. `-DUNIT_TEST` on one test file)
+    // stays isolated in `per_file_flags` so it never pollutes production sources or headers.
+    let min_global_tus = if tu_count <= 2 { 1 } else { (tu_count + 1) / 2 };
+    for k in def_order {
+        if let Some((val, cnt)) = def_counts.remove(&k) {
+            if cnt >= min_global_tus {
+                defines.push((k, val));
+            }
+        }
     }
 
     let is_kernel = defines.iter().any(|(k, _)| k == "__KERNEL__")
@@ -1902,11 +1993,21 @@ fn try_parse_linux_kbuild(
                     }
                 }
             } else {
-                let entry = vars.entry(lhs.to_string()).or_default();
+                let resolved_toks: Vec<String> = tokens
+                    .into_iter()
+                    .map(|tok| resolve_rel_obj(root, kf_dir, &tok))
+                    .collect();
+                let dir_key = format!("{}::{}", normalize_slash(kf_dir), lhs);
+                let entry = vars.entry(dir_key).or_default();
                 if !op_append {
                     entry.clear();
                 }
-                entry.extend(tokens);
+                entry.extend(resolved_toks.iter().cloned());
+                let flat_entry = vars.entry(lhs.to_string()).or_default();
+                if !op_append {
+                    flat_entry.clear();
+                }
+                flat_entry.extend(resolved_toks);
             }
         }
     }
@@ -1916,15 +2017,20 @@ fn try_parse_linux_kbuild(
     for (_cfg, obj_tok) in obj_entries {
         if obj_tok.ends_with(".o") {
             let stem = obj_tok.trim_end_matches(".o");
-            // Check composite module `<name>-objs` or `<name>-y`
+            // Check composite module `<name>-objs` or `<name>-y` (prefer same-directory key first)
             let mut found_composite = false;
+            let obj_dir = Path::new(&obj_tok)
+                .parent()
+                .map(|p| normalize_slash(&root.join(p)))
+                .unwrap_or_else(|| normalize_slash(root));
             let stem_base = Path::new(stem)
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or(stem);
             for suffix in ["-objs", "-y"] {
-                let key = format!("{}{}", stem_base, suffix);
-                if let Some(sub_objs) = vars.get(&key) {
+                let dir_key = format!("{}::{}{}", obj_dir, stem_base, suffix);
+                let flat_key = format!("{}{}", stem_base, suffix);
+                if let Some(sub_objs) = vars.get(&dir_key).or_else(|| vars.get(&flat_key)) {
                     found_composite = true;
                     for sub in sub_objs {
                         push_c_from_obj(root, sub, &mut target_sources, &mut seen_src);
@@ -2107,16 +2213,24 @@ fn parse_keil_uvproj(
         let mut seen_inc = HashSet::new();
         let mut defines = Vec::new();
         let mut seen_def = HashSet::new();
+        let mut per_file_flags: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        let mut target_misc_flags: Vec<String> = Vec::new();
 
-        if let Some(vc) = find_descendant(
-            target_node,
-            &["TargetOption", "TargetArmAds", "Cads", "VariousControls"],
-        ) {
+        let is_c51 = find_descendant(target_node, &["TargetOption", "Target51"]).is_some()
+            || find_descendant(target_node, &["TargetOption", "Target251"]).is_some();
+        let target_arch_bits: u8 = if is_c51 { 16 } else { 32 };
+
+        let parse_keil_various = |vc: roxmltree::Node,
+                                  inc_out: &mut Vec<PathBuf>,
+                                  seen_i: &mut HashSet<PathBuf>,
+                                  def_out: &mut Vec<(String, Option<String>)>,
+                                  seen_d: &mut HashSet<String>,
+                                  misc_out: &mut Vec<String>| {
             if let Some(inc_txt) = first_child_text(vc, "IncludePath") {
                 for raw in inc_txt.split(';') {
                     if let Some(p) = resolve_existing_path(proj_dir, raw) {
-                        if p.is_dir() && seen_inc.insert(p.clone()) {
-                            include_dirs.push(p);
+                        if p.is_dir() && seen_i.insert(p.clone()) {
+                            inc_out.push(p);
                         }
                     }
                 }
@@ -2124,12 +2238,82 @@ fn parse_keil_uvproj(
             if let Some(def_txt) = first_child_text(vc, "Define") {
                 for raw in def_txt.split([',', ';', ' ']) {
                     if let Some((k, v)) = parse_define_token(raw) {
-                        if seen_def.insert(k.clone()) {
-                            defines.push((k, v));
+                        if seen_d.insert(k.clone()) {
+                            def_out.push((k, v));
                         }
                     }
                 }
             }
+            if let Some(misc_txt) = first_child_text(vc, "MiscControls") {
+                let toks = shell_split(misc_txt);
+                let mut ti = 0usize;
+                while ti < toks.len() {
+                    let tok = &toks[ti];
+                    if tok == "-D" && ti + 1 < toks.len() {
+                        if let Some((k, v)) = parse_define_token(&toks[ti + 1]) {
+                            if seen_d.insert(k.clone()) {
+                                def_out.push((k, v));
+                            }
+                        }
+                        ti += 2;
+                        continue;
+                    } else if let Some(rest) = tok.strip_prefix("-D") {
+                        if let Some((k, v)) = parse_define_token(rest) {
+                            if seen_d.insert(k.clone()) {
+                                def_out.push((k, v));
+                            }
+                        }
+                    } else if tok == "-I" && ti + 1 < toks.len() {
+                        if let Some(p) = resolve_existing_path(proj_dir, &toks[ti + 1]) {
+                            if p.is_dir() && seen_i.insert(p.clone()) {
+                                inc_out.push(p);
+                            }
+                        }
+                        ti += 2;
+                        continue;
+                    } else if let Some(rest) = tok.strip_prefix("-I") {
+                        if let Some(p) = resolve_existing_path(proj_dir, rest) {
+                            if p.is_dir() && seen_i.insert(p.clone()) {
+                                inc_out.push(p);
+                            }
+                        }
+                    } else if (tok == "--include" || tok == "-include") && ti + 1 < toks.len() {
+                        if let Some(p) = resolve_existing_path(proj_dir, &toks[ti + 1]) {
+                            misc_out.push(format!("-include={}", normalize_slash(&p)));
+                        }
+                        ti += 2;
+                        continue;
+                    } else if let Some(rest) = tok
+                        .strip_prefix("--include=")
+                        .or_else(|| tok.strip_prefix("-include="))
+                    {
+                        if let Some(p) = resolve_existing_path(proj_dir, rest) {
+                            misc_out.push(format!("-include={}", normalize_slash(&p)));
+                        }
+                    }
+                    ti += 1;
+                }
+            }
+        };
+
+        if let Some(vc) = find_descendant(
+            target_node,
+            &["TargetOption", "TargetArmAds", "Cads", "VariousControls"],
+        )
+        .or_else(|| {
+            find_descendant(
+                target_node,
+                &["TargetOption", "Target51", "C51", "VariousControls"],
+            )
+        }) {
+            parse_keil_various(
+                vc,
+                &mut include_dirs,
+                &mut seen_inc,
+                &mut defines,
+                &mut seen_def,
+                &mut target_misc_flags,
+            );
         }
 
         let mut sources = Vec::new();
@@ -2145,6 +2329,22 @@ fn parse_keil_uvproj(
                 .filter(|n| n.is_element() && n.tag_name().name() == "Group")
             {
                 let grp_excluded = is_keil_excluded(grp, "GroupOption");
+                let mut grp_defs = Vec::new();
+                let mut grp_seen_d = HashSet::new();
+                let mut grp_misc = Vec::new();
+                if let Some(gvc) = find_descendant(
+                    grp,
+                    &["GroupOption", "GroupArmAds", "Cads", "VariousControls"],
+                ) {
+                    parse_keil_various(
+                        gvc,
+                        &mut include_dirs,
+                        &mut seen_inc,
+                        &mut grp_defs,
+                        &mut grp_seen_d,
+                        &mut grp_misc,
+                    );
+                }
                 if let Some(files_node) = find_descendant(grp, &["Files"]) {
                     for fnode in files_node
                         .children()
@@ -2163,6 +2363,40 @@ fn parse_keil_uvproj(
                                         headers.push(p);
                                     }
                                 } else if is_source_ext(ext) && seen_src.insert(p.clone()) {
+                                    let mut f_flags = target_misc_flags.clone();
+                                    for (k, v) in &grp_defs {
+                                        f_flags.push(match v {
+                                            Some(val) => format!("-D{}={}", k, val),
+                                            None => format!("-D{}", k),
+                                        });
+                                    }
+                                    f_flags.extend(grp_misc.iter().cloned());
+                                    if let Some(fvc) = find_descendant(
+                                        fnode,
+                                        &["FileOption", "FileArmAds", "Cads", "VariousControls"],
+                                    ) {
+                                        let mut f_defs = Vec::new();
+                                        let mut f_seen_d = HashSet::new();
+                                        let mut f_misc = Vec::new();
+                                        parse_keil_various(
+                                            fvc,
+                                            &mut include_dirs,
+                                            &mut seen_inc,
+                                            &mut f_defs,
+                                            &mut f_seen_d,
+                                            &mut f_misc,
+                                        );
+                                        for (k, v) in f_defs {
+                                            f_flags.push(match v {
+                                                Some(val) => format!("-D{}={}", k, val),
+                                                None => format!("-D{}", k),
+                                            });
+                                        }
+                                        f_flags.extend(f_misc);
+                                    }
+                                    if !f_flags.is_empty() {
+                                        per_file_flags.insert(p.clone(), f_flags);
+                                    }
                                     sources.push(p);
                                 }
                             }
@@ -2177,14 +2411,14 @@ fn parse_keil_uvproj(
                 name: target_name,
                 project_file: Some(proj_file.to_path_buf()),
                 compiler_flavor: flavor,
-                arch_bits: 32,
+                arch_bits: target_arch_bits,
                 target_abi: None,
                 sources,
                 headers,
                 include_dirs,
                 defines,
                 excluded_files,
-                per_file_flags: HashMap::new(),
+                per_file_flags,
                 msp_stack_bytes: None,
                 msp_stack_source: None,
             });
@@ -2229,18 +2463,22 @@ fn parse_keil_uvproj(
 
 fn try_parse_iar(root: &Path) -> Option<WorkspaceProjectModel> {
     let mut ewp_files = Vec::new();
+    let mut eww_ws_dir: Option<PathBuf> = None;
     if let Some(eww) = find_file_with_exts(root, &["eww"], 3) {
         if let Some(xml) = read_text_auto(&eww) {
             if let Ok(doc) = roxmltree::Document::parse(&xml) {
-                let ws_dir = eww.parent().unwrap_or(root);
+                let ws_dir = eww.parent().unwrap_or(root).to_path_buf();
+                eww_ws_dir = Some(ws_dir.clone());
                 for n in doc
                     .descendants()
                     .filter(|n| n.is_element() && n.tag_name().name() == "path")
                 {
                     if let Some(raw) = n.text() {
                         let clean = raw.replace("$WS_DIR$", ".");
-                        if let Some(p) = resolve_existing_path(ws_dir, &clean) {
-                            if p.extension().and_then(|s| s.to_str()) == Some("ewp") {
+                        if let Some(p) = resolve_existing_path(&ws_dir, &clean) {
+                            if p.extension().and_then(|s| s.to_str()) == Some("ewp")
+                                && !ewp_files.contains(&p)
+                            {
                                 ewp_files.push(p);
                             }
                         }
@@ -2254,120 +2492,191 @@ fn try_parse_iar(root: &Path) -> Option<WorkspaceProjectModel> {
             ewp_files.push(ewp);
         }
     }
-    let ewp = ewp_files.into_iter().next()?;
-    let xml = read_text_auto(&ewp)?;
-    let doc = roxmltree::Document::parse(&xml).ok()?;
-    let proj_dir = ewp.parent().unwrap_or(root);
+    if ewp_files.is_empty() {
+        return None;
+    }
 
+    let ws_dir_str = normalize_slash(eww_ws_dir.as_deref().unwrap_or(root));
+    let multi_ewp = ewp_files.len() > 1;
     let mut cfg_targets = Vec::new();
-    for cfg in doc
-        .descendants()
-        .filter(|n| n.is_element() && n.tag_name().name() == "configuration")
-    {
-        let Some(cfg_name) = first_child_text(cfg, "name") else {
+    for ewp in ewp_files {
+        let Some(xml) = read_text_auto(&ewp) else {
             continue;
         };
-        if cfg.parent().map(|p| p.tag_name().name()) != Some("project") {
+        let Ok(doc) = roxmltree::Document::parse(&xml) else {
             continue;
-        }
-        let toolchain = first_child_text(cfg, "toolchain")
-            .unwrap_or("ARM")
-            .to_ascii_uppercase();
-        let (flavor, arch_bits) = if toolchain.contains("RL78") {
-            (CompilerFlavor::IarRl78, 16)
-        } else {
-            (CompilerFlavor::IarArm, 32)
+        };
+        let proj_dir = ewp.parent().unwrap_or(root);
+        let ewp_stem = ewp
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("IAR");
+
+        let expand_iar_path = |raw: &str| -> String {
+            raw.replace("$PROJ_DIR$", ".")
+                .replace("$WS_DIR$", &ws_dir_str)
         };
 
-        let mut include_dirs = Vec::new();
-        let mut seen_inc = HashSet::new();
-        let mut defines = Vec::new();
-        let mut seen_def = HashSet::new();
-
-        for opt in cfg
+        for cfg in doc
             .descendants()
-            .filter(|n| n.is_element() && n.tag_name().name() == "option")
+            .filter(|n| n.is_element() && n.tag_name().name() == "configuration")
         {
-            let opt_name = first_child_text(opt, "name").unwrap_or("");
-            if matches!(opt_name, "CCIncludePath2" | "CCIncludePath") {
-                for st in opt
-                    .children()
-                    .filter(|n| n.is_element() && n.tag_name().name() == "state")
-                {
-                    if let Some(raw) = st.text() {
-                        let clean = raw.replace("$PROJ_DIR$", ".");
-                        if let Some(p) = resolve_existing_path(proj_dir, &clean) {
-                            if p.is_dir() && seen_inc.insert(p.clone()) {
-                                include_dirs.push(p);
-                            }
-                        }
-                    }
-                }
-            } else if matches!(opt_name, "CCDefines" | "CCDefines2") {
-                for st in opt
-                    .children()
-                    .filter(|n| n.is_element() && n.tag_name().name() == "state")
-                {
-                    if let Some(raw) = st.text() {
-                        if let Some((k, v)) = parse_define_token(raw) {
-                            if seen_def.insert(k.clone()) {
-                                defines.push((k, v));
-                            }
-                        }
-                    }
-                }
+            let Some(cfg_name) = first_child_text(cfg, "name") else {
+                continue;
+            };
+            if cfg.parent().map(|p| p.tag_name().name()) != Some("project") {
+                continue;
             }
-        }
+            let toolchain = first_child_text(cfg, "toolchain")
+                .unwrap_or("ARM")
+                .to_ascii_uppercase();
+            let (flavor, arch_bits) = if toolchain.contains("RL78") {
+                (CompilerFlavor::IarRl78, 16)
+            } else {
+                (CompilerFlavor::IarArm, 32)
+            };
 
-        let mut sources = Vec::new();
-        let mut seen_src = HashSet::new();
-        let mut headers = Vec::new();
-        let mut seen_hdr = HashSet::new();
-        let mut excluded_files = Vec::new();
-        for fnode in doc
-            .descendants()
-            .filter(|n| n.is_element() && n.tag_name().name() == "file")
-        {
-            let Some(raw_name) = first_child_text(fnode, "name") else {
-                continue;
-            };
-            let clean = raw_name.replace("$PROJ_DIR$", ".");
-            let Some(p) = resolve_existing_path(proj_dir, &clean) else {
-                continue;
-            };
-            let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
-            let is_excl = fnode
+            let mut include_dirs = Vec::new();
+            let mut seen_inc = HashSet::new();
+            let mut defines = Vec::new();
+            let mut seen_def = HashSet::new();
+            let mut extra_preinc: Vec<String> = Vec::new();
+
+            for opt in cfg
                 .descendants()
-                .filter(|n| n.is_element() && n.tag_name().name() == "excluded")
-                .flat_map(|ex| ex.children())
-                .any(|c| c.text().map(str::trim) == Some(cfg_name));
-            if is_excl {
-                excluded_files.push(p);
-            } else if is_header_ext(ext) {
-                if seen_hdr.insert(p.clone()) {
-                    headers.push(p);
+                .filter(|n| n.is_element() && n.tag_name().name() == "option")
+            {
+                let opt_name = first_child_text(opt, "name").unwrap_or("");
+                if matches!(opt_name, "CCIncludePath2" | "CCIncludePath") {
+                    for st in opt
+                        .children()
+                        .filter(|n| n.is_element() && n.tag_name().name() == "state")
+                    {
+                        if let Some(raw) = st.text() {
+                            let clean = expand_iar_path(raw);
+                            if let Some(p) = resolve_existing_path(proj_dir, &clean) {
+                                if p.is_dir() && seen_inc.insert(p.clone()) {
+                                    include_dirs.push(p);
+                                }
+                            }
+                        }
+                    }
+                } else if matches!(opt_name, "CCDefines" | "CCDefines2") {
+                    for st in opt
+                        .children()
+                        .filter(|n| n.is_element() && n.tag_name().name() == "state")
+                    {
+                        if let Some(raw) = st.text() {
+                            if let Some((k, v)) = parse_define_token(raw) {
+                                if seen_def.insert(k.clone()) {
+                                    defines.push((k, v));
+                                }
+                            }
+                        }
+                    }
+                } else if opt_name == "CCPreInclude" {
+                    for st in opt
+                        .children()
+                        .filter(|n| n.is_element() && n.tag_name().name() == "state")
+                    {
+                        if let Some(raw) = st.text() {
+                            let clean = expand_iar_path(raw);
+                            if let Some(p) = resolve_existing_path(proj_dir, &clean) {
+                                extra_preinc.push(format!("-include={}", normalize_slash(&p)));
+                            }
+                        }
+                    }
+                } else if opt_name == "IExtraOptions" {
+                    for st in opt
+                        .children()
+                        .filter(|n| n.is_element() && n.tag_name().name() == "state")
+                    {
+                        if let Some(raw) = st.text() {
+                            for tok in shell_split(&expand_iar_path(raw)) {
+                                if let Some(rest) = tok.strip_prefix("-D") {
+                                    if let Some((k, v)) = parse_define_token(rest) {
+                                        if seen_def.insert(k.clone()) {
+                                            defines.push((k, v));
+                                        }
+                                    }
+                                } else if let Some(rest) = tok.strip_prefix("-I") {
+                                    if let Some(p) = resolve_existing_path(proj_dir, rest) {
+                                        if p.is_dir() && seen_inc.insert(p.clone()) {
+                                            include_dirs.push(p);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-            } else if is_source_ext(ext) && seen_src.insert(p.clone()) {
-                sources.push(p);
             }
-        }
 
-        if !sources.is_empty() {
-            cfg_targets.push(BuildTarget {
-                name: cfg_name.to_string(),
-                project_file: Some(ewp.clone()),
-                compiler_flavor: flavor,
-                arch_bits,
-                target_abi: None,
-                sources,
-                headers,
-                include_dirs,
-                defines,
-                excluded_files,
-                per_file_flags: HashMap::new(),
-                msp_stack_bytes: None,
-                msp_stack_source: None,
-            });
+            let mut sources = Vec::new();
+            let mut seen_src = HashSet::new();
+            let mut headers = Vec::new();
+            let mut seen_hdr = HashSet::new();
+            let mut excluded_files = Vec::new();
+            let mut per_file_flags: HashMap<PathBuf, Vec<String>> = HashMap::new();
+            for fnode in doc
+                .descendants()
+                .filter(|n| n.is_element() && n.tag_name().name() == "file")
+            {
+                let Some(raw_name) = first_child_text(fnode, "name") else {
+                    continue;
+                };
+                let clean = expand_iar_path(raw_name);
+                let Some(p) = resolve_existing_path(proj_dir, &clean) else {
+                    continue;
+                };
+                let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+                let node_or_group_excluded = |el: roxmltree::Node| -> bool {
+                    el.children()
+                        .filter(|n| n.is_element() && n.tag_name().name() == "excluded")
+                        .flat_map(|ex| ex.children())
+                        .any(|c| c.text().map(str::trim) == Some(cfg_name))
+                };
+                let is_excl = node_or_group_excluded(fnode)
+                    || fnode
+                        .ancestors()
+                        .filter(|a| a.is_element() && a.tag_name().name() == "group")
+                        .any(node_or_group_excluded);
+                if is_excl {
+                    excluded_files.push(p);
+                } else if is_header_ext(ext) {
+                    if seen_hdr.insert(p.clone()) {
+                        headers.push(p);
+                    }
+                } else if is_source_ext(ext) && seen_src.insert(p.clone()) {
+                    if !extra_preinc.is_empty() {
+                        per_file_flags.insert(p.clone(), extra_preinc.clone());
+                    }
+                    sources.push(p);
+                }
+            }
+
+            if !sources.is_empty() {
+                let tname = if multi_ewp {
+                    format!("{}:{}", ewp_stem, cfg_name)
+                } else {
+                    cfg_name.to_string()
+                };
+                cfg_targets.push(BuildTarget {
+                    name: tname,
+                    project_file: Some(ewp.clone()),
+                    compiler_flavor: flavor,
+                    arch_bits,
+                    target_abi: None,
+                    sources,
+                    headers,
+                    include_dirs,
+                    defines,
+                    excluded_files,
+                    per_file_flags,
+                    msp_stack_bytes: None,
+                    msp_stack_source: None,
+                });
+            }
         }
     }
 
@@ -2562,7 +2871,7 @@ fn parse_cmake_static(
     )
     .unwrap();
     let idf_inc_re =
-        Regex::new(r"(?is)idf_component_register\s*\([^)]*INCLUDE_DIRS\s+([^)\r\n]+)").unwrap();
+        Regex::new(r"(?is)idf_component_register\s*\(([^)]*)\)").unwrap();
     let def_cmd_re = Regex::new(
         r"(?is)(target_compile_definitions|add_compile_definitions|add_definitions)\s*\(([^)]*)\)",
     )
@@ -2614,14 +2923,29 @@ fn parse_cmake_static(
             }
         }
         for caps in idf_inc_re.captures_iter(&txt) {
+            let mut in_inc_section = false;
             for raw in caps[1].split_whitespace() {
+                if matches!(raw, "INCLUDE_DIRS" | "PRIV_INCLUDE_DIRS") {
+                    in_inc_section = true;
+                    continue;
+                }
                 if matches!(
                     raw,
-                    "SRCS" | "REQUIRES" | "PRIV_REQUIRES" | "EMBED_FILES" | "EMBED_TXTFILES" | "LDFRAGMENTS"
+                    "SRCS"
+                        | "SRC_DIRS"
+                        | "EXCLUDE_SRCS"
+                        | "REQUIRES"
+                        | "PRIV_REQUIRES"
+                        | "EMBED_FILES"
+                        | "EMBED_TXTFILES"
+                        | "LDFRAGMENTS"
+                        | "KCONFIG"
+                        | "KCONFIG_PROJBUILD"
                 ) {
-                    break;
+                    in_inc_section = false;
+                    continue;
                 }
-                if matches!(raw, "INCLUDE_DIRS" | "PRIV_INCLUDE_DIRS") {
+                if !in_inc_section {
                     continue;
                 }
                 let clean = raw.trim_matches('"');
@@ -2650,6 +2974,44 @@ fn parse_cmake_static(
                         defines.push((k, v));
                     }
                 }
+            }
+        }
+    }
+
+    // Auto-load ESP-IDF `sdkconfig` / Zephyr `prj.conf` / generated `autoconf.h` CONFIG_* defines
+    for cfg_rel in ["sdkconfig", "prj.conf", "build/zephyr/.config"] {
+        let p = root.join(cfg_rel);
+        if let Some(txt) = read_text_auto(&p) {
+            for line in txt.lines() {
+                let t = line.trim();
+                if t.starts_with("CONFIG_") {
+                    if let Some((k, v)) = t.split_once('=') {
+                        let key = k.trim();
+                        let val = v.trim();
+                        if val == "n" {
+                            continue;
+                        }
+                        if seen_def.insert(key.to_string()) {
+                            let mapped = if val == "y" {
+                                Some("1".to_string())
+                            } else {
+                                Some(val.to_string())
+                            };
+                            defines.push((key.to_string(), mapped));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for gen_hdr in [
+        "build/config/sdkconfig.h",
+        "build/zephyr/include/generated/autoconf.h",
+    ] {
+        let p = root.join(gen_hdr);
+        if let Some(parent) = p.parent() {
+            if parent.is_dir() && seen_inc.insert(parent.to_path_buf()) {
+                include_dirs.push(parent.to_path_buf());
             }
         }
     }
@@ -2729,7 +3091,33 @@ fn parse_makefile_static(
     scanned: &mut Option<(Vec<PathBuf>, Vec<PathBuf>)>,
 ) -> Option<WorkspaceProjectModel> {
     let raw = read_text_auto(makefile_path)?;
-    let joined = join_make_continuations(&raw);
+    let mut joined = join_make_continuations(&raw);
+    let mf_dir = makefile_path.parent().unwrap_or(root);
+    // Shallow `include *.mk` expansion (1 level)
+    let mut included_extra = String::new();
+    for line in joined.lines() {
+        let t = line.split('#').next().unwrap_or("").trim();
+        if let Some(rest) = t
+            .strip_prefix("include ")
+            .or_else(|| t.strip_prefix("-include "))
+            .or_else(|| t.strip_prefix("sinclude "))
+        {
+            for tok in rest.split_whitespace() {
+                if tok.contains('$') || tok.contains('*') {
+                    continue;
+                }
+                if let Some(inc_p) = resolve_existing_path(mf_dir, tok) {
+                    if let Some(inc_txt) = read_text_auto(&inc_p) {
+                        included_extra.push('\n');
+                        included_extra.push_str(&join_make_continuations(&inc_txt));
+                    }
+                }
+            }
+        }
+    }
+    if !included_extra.is_empty() {
+        joined.push_str(&included_extra);
+    }
     let mut vars: HashMap<String, String> = HashMap::new();
 
     for line in joined.lines() {
@@ -2737,34 +3125,78 @@ fn parse_makefile_static(
         if t.is_empty() {
             continue;
         }
-        let (lhs, append, rhs) = if let Some((l, r)) = t.split_once("+=") {
-            (l.trim(), true, r.trim())
+        let (lhs, mode, rhs) = if let Some((l, r)) = t.split_once("+=") {
+            (l.trim(), 1u8, r.trim())
+        } else if let Some((l, r)) = t.split_once("?=") {
+            (l.trim(), 2u8, r.trim())
         } else if let Some((l, r)) = t.split_once(":=") {
-            (l.trim(), false, r.trim())
+            (l.trim(), 0u8, r.trim())
         } else if let Some((l, r)) = t.split_once('=') {
-            (l.trim(), false, r.trim())
+            (l.trim(), 0u8, r.trim())
         } else {
             continue;
         };
-        if !lhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        if lhs.is_empty() || !lhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
             continue;
         }
-        if append {
-            let e = vars.entry(lhs.to_string()).or_default();
-            if !e.is_empty() {
-                e.push(' ');
+        match mode {
+            1 => {
+                let e = vars.entry(lhs.to_string()).or_default();
+                if !e.is_empty() {
+                    e.push(' ');
+                }
+                e.push_str(rhs);
             }
-            e.push_str(rhs);
-        } else {
-            vars.insert(lhs.to_string(), rhs.to_string());
+            2 => {
+                vars.entry(lhs.to_string()).or_insert_with(|| rhs.to_string());
+            }
+            _ => {
+                vars.insert(lhs.to_string(), rhs.to_string());
+            }
         }
     }
+
+    let expand_make_vars = |input: &str| -> String {
+        let mut cur = input.to_string();
+        for _ in 0..4 {
+            let mut changed = false;
+            let mut next = String::with_capacity(cur.len());
+            let bytes = cur.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'$' && i + 1 < bytes.len() && (bytes[i + 1] == b'(' || bytes[i + 1] == b'{') {
+                    let close = if bytes[i + 1] == b'(' { b')' } else { b'}' };
+                    if let Some(rel_end) = cur[i + 2..].find(close as char) {
+                        let vname = cur[i + 2..i + 2 + rel_end].trim();
+                        if let Some(val) = vars.get(vname) {
+                            next.push_str(val);
+                            changed = true;
+                            i = i + 2 + rel_end + 1;
+                            continue;
+                        }
+                    }
+                }
+                if let Some(ch) = cur[i..].chars().next() {
+                    next.push(ch);
+                    i += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            cur = next;
+            if !changed {
+                break;
+            }
+        }
+        cur
+    };
 
     let mut sources = Vec::new();
     let mut seen_src = HashSet::new();
     for var_key in ["C_SOURCES", "SRCS", "SOURCES", "CSRC", "CXX_SOURCES"] {
         if let Some(val) = vars.get(var_key) {
-            for tok in val.split_whitespace() {
+            let expanded = expand_make_vars(val);
+            for tok in expanded.split_whitespace() {
                 if let Some(p) = resolve_existing_path(root, tok) {
                     if seen_src.insert(p.clone()) {
                         sources.push(p);
@@ -2778,15 +3210,35 @@ fn parse_makefile_static(
     let mut seen_inc = HashSet::new();
     let mut defines = Vec::new();
     let mut seen_def = HashSet::new();
-    for var_key in ["C_INCLUDES", "INCLUDES", "INC", "CFLAGS", "C_DEFS", "DEFS", "CPPFLAGS"] {
+    for var_key in ["C_INCLUDES", "INCLUDES", "INC", "CFLAGS", "CXXFLAGS", "C_DEFS", "DEFS", "CPPFLAGS"] {
         if let Some(val) = vars.get(var_key) {
-            for tok in val.split_whitespace() {
-                if let Some(rest) = tok.strip_prefix("-I") {
+            let expanded = expand_make_vars(val);
+            let toks: Vec<&str> = expanded.split_whitespace().collect();
+            let mut ti = 0usize;
+            while ti < toks.len() {
+                let tok = toks[ti];
+                if tok == "-I" && ti + 1 < toks.len() {
+                    if let Some(p) = resolve_existing_path(root, toks[ti + 1]) {
+                        if p.is_dir() && seen_inc.insert(p.clone()) {
+                            include_dirs.push(p);
+                        }
+                    }
+                    ti += 2;
+                    continue;
+                } else if let Some(rest) = tok.strip_prefix("-I") {
                     if let Some(p) = resolve_existing_path(root, rest) {
                         if p.is_dir() && seen_inc.insert(p.clone()) {
                             include_dirs.push(p);
                         }
                     }
+                } else if tok == "-D" && ti + 1 < toks.len() {
+                    if let Some((k, v)) = parse_define_token(toks[ti + 1]) {
+                        if seen_def.insert(k.clone()) {
+                            defines.push((k, v));
+                        }
+                    }
+                    ti += 2;
+                    continue;
                 } else if let Some(rest) = tok.strip_prefix("-D") {
                     if let Some((k, v)) = parse_define_token(rest) {
                         if seen_def.insert(k.clone()) {
@@ -2794,6 +3246,7 @@ fn parse_makefile_static(
                         }
                     }
                 }
+                ti += 1;
             }
         }
     }

@@ -13,18 +13,100 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
+fn strip_cpp_return_type(before_paren: &str) -> &str {
+    // Strip leading return type while preserving spaces inside template `<...>` or `operator ...`
+    let s = before_paren.trim();
+    if let Some(op_idx) = s.find("operator") {
+        // Keep qualifier before `operator`, drop return type before qualifier
+        let prefix = &s[..op_idx];
+        let mut depth = 0i32;
+        let mut last_ws = None;
+        for (i, ch) in prefix.char_indices() {
+            match ch {
+                '<' => depth += 1,
+                '>' => depth = (depth - 1).max(0),
+                c if c.is_whitespace() && depth == 0 => last_ws = Some(i),
+                _ => {}
+            }
+        }
+        return match last_ws {
+            Some(ws) => s[ws..].trim(),
+            None => s,
+        };
+    }
+    let mut depth = 0i32;
+    let mut last_ws = None;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '<' => depth += 1,
+            '>' => depth = (depth - 1).max(0),
+            c if c.is_whitespace() && depth == 0 => last_ws = Some(i),
+            _ => {}
+        }
+    }
+    match last_ws {
+        Some(ws) => s[ws..].trim().trim_start_matches(['*', '&']),
+        None => s.trim_start_matches(['*', '&']),
+    }
+}
+
+pub fn lookup_su_stack(
+    su_map: &HashMap<String, u32>,
+    rel_file: &str,
+    qualified_name: &str,
+    name: &str,
+) -> Option<u32> {
+    let base_file = rel_file
+        .replace('\\', "/")
+        .rsplit('/')
+        .next()
+        .unwrap_or(rel_file)
+        .to_ascii_lowercase();
+    if !base_file.is_empty() {
+        if let Some(&b) = su_map.get(&format!("{}::{}", base_file, qualified_name)) {
+            return Some(b);
+        }
+        if let Some(&b) = su_map.get(&format!("{}::{}", base_file, name)) {
+            return Some(b);
+        }
+    }
+    su_map
+        .get(qualified_name)
+        .copied()
+        .or_else(|| su_map.get(name).copied())
+}
+
 fn insert_su_line(map: &mut HashMap<String, u32>, line: &str, re_cpp: &Regex, re_simple: &Regex) {
     let t = line.trim();
     if let Some(caps) = re_cpp.captures(t) {
         if let Ok(bytes) = caps[2].parse::<u32>() {
+            let file_prefix = t
+                .split(':')
+                .next()
+                .unwrap_or("")
+                .replace('\\', "/")
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
             let raw_sym = caps[1].trim();
-            // Extract unqualified & qualified C++ function name before `(`
-            let before_paren = raw_sym.split('(').next().unwrap_or(raw_sym).trim();
-            let qual = before_paren.split_whitespace().last().unwrap_or(before_paren);
+            // Extract unqualified & qualified C++ function name before parameter `(` (preserving `operator()`)
+            let before_paren = if let Some(op_idx) = raw_sym.find("operator()") {
+                &raw_sym[..op_idx + "operator()".len()]
+            } else {
+                raw_sym.split('(').next().unwrap_or(raw_sym).trim()
+            };
+            let qual = strip_cpp_return_type(before_paren);
             if !qual.is_empty() {
-                map.insert(qual.to_string(), bytes);
+                if !file_prefix.is_empty() {
+                    map.insert(format!("{}::{}", file_prefix, qual), bytes);
+                }
+                map.entry(qual.to_string()).or_insert(bytes);
                 if let Some(short) = qual.rsplit("::").next() {
                     if !short.is_empty() && short != qual {
+                        if !file_prefix.is_empty() {
+                            map.entry(format!("{}::{}", file_prefix, short)).or_insert(bytes);
+                        }
                         map.entry(short.to_string()).or_insert(bytes);
                     }
                 }
@@ -46,20 +128,24 @@ pub fn scan_su_stack_usage_files(root: &Path) -> HashMap<String, u32> {
     let re_cpp = Regex::new(r":\d+:\d+:(.+?)\s+(\d+)\s+(?:static|dynamic|bounded)").unwrap();
     let re_simple = Regex::new(r":([a-zA-Z_]\w*)\s+(\d+)\s+(?:static|dynamic|bounded)").unwrap();
     let re_keil_htm = Regex::new(
-        r"(?i)<strong[^>]*><a[^>]*></a>\s*([a-zA-Z_][\w:]*)\s*</strong>\s*\([^)]*Stack size\s+(\d+)\s+bytes",
+        r"(?i)<strong[^>]*><a[^>]*></a>\s*([^<]+?)\s*</strong>\s*\([^)]*Stack size\s+(\d+)\s+bytes",
     )
     .unwrap();
 
+    let mut htm_reads = 0usize;
     for entry in WalkDir::new(root)
         .max_depth(10)
         .into_iter()
         .filter_entry(|e| {
             let name = e.file_name().to_string_lossy();
+            let low = name.to_ascii_lowercase();
             e.depth() == 0
                 || !e.file_type().is_dir()
                 || ((name == ".pio" || name == ".build" || !name.starts_with('.'))
-                    && name != "node_modules"
-                    && name != "target")
+                    && !matches!(
+                        low.as_str(),
+                        "node_modules" | "target" | "docs" | "doc" | "doxygen" | "html" | ".git"
+                    ))
         })
         .flatten()
     {
@@ -77,12 +163,22 @@ pub fn scan_su_stack_usage_files(root: &Path) -> HashMap<String, u32> {
                     insert_su_line(&mut map, line, &re_cpp, &re_simple);
                 }
             }
-        } else if ext.as_deref() == Some("htm") {
+        } else if ext.as_deref() == Some("htm") && htm_reads < 64 {
+            htm_reads += 1;
             if let Some(txt) = read_text_auto(entry.path()) {
                 if txt.contains("Static Call Graph") || txt.contains("Stack size") {
                     for caps in re_keil_htm.captures_iter(&txt) {
                         if let Ok(bytes) = caps[2].parse::<u32>() {
-                            map.insert(caps[1].to_string(), bytes);
+                            let raw_sym = caps[1].trim();
+                            let sym = raw_sym.split('(').next().unwrap_or(raw_sym).trim();
+                            if !sym.is_empty() {
+                                map.insert(sym.to_string(), bytes);
+                                if let Some(short) = sym.rsplit("::").next() {
+                                    if !short.is_empty() && short != sym {
+                                        map.entry(short.to_string()).or_insert(bytes);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -186,7 +282,7 @@ pub fn build_feature_chain_with_budget(
             if let Some(ov) = layer_overrides.get(id) {
                 n.layer = *ov;
             }
-            if let Some(&su_b) = extra_su_stacks.get(&n.name) {
+            if let Some(su_b) = lookup_su_stack(&extra_su_stacks, &n.file, &n.qualified_name, &n.name) {
                 n.stack_bytes = su_b;
                 n.stack_is_su = true;
             }
@@ -197,12 +293,22 @@ pub fn build_feature_chain_with_budget(
     let node_map: HashMap<String, SymbolNodeDto> =
         nodes.iter().map(|n| (n.id.clone(), n.clone())).collect();
 
-    let edges: Vec<_> = graph
-        .edges
-        .values()
-        .filter(|e| seen.contains(&e.source) && seen.contains(&e.target))
-        .map(edge_to_dto)
-        .collect();
+    // Collect subgraph edges via `graph.outgoing` (O(subgraph)) instead of scanning all workspace edges
+    let mut edges = Vec::new();
+    let mut seen_eids: HashSet<&str> = HashSet::new();
+    for nid in &collected_ids {
+        if let Some(out_eids) = graph.outgoing.get(nid) {
+            for eid in out_eids {
+                if seen_eids.insert(eid.as_str()) {
+                    if let Some(e) = graph.edges.get(eid) {
+                        if seen.contains(&e.target) {
+                            edges.push(edge_to_dto(e));
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let stack_metrics = compute_stack_metrics(
         graph,
@@ -260,8 +366,16 @@ fn compute_stack_metrics(
     }
 
     // Build synchronous-only adjacency for stack frame summation:
-    // exclude `Bind` (registration) and `AsyncCallback` (separate thread/task/ISR stack!)
-    // so spawned RTOS tasks / workqueues / IRQs are never summed onto the caller's stack.
+    // exclude `Bind` (registration) and `AsyncCallback` (separate thread/task/ISR stack!).
+    // Also detect explicit base-method super-calls (`Derived::f -> Base::f` paired with CHA
+    // `Base::f --VirtualCall--> Derived::f`) so they don't form false recursion cycles.
+    let mut direct_call_pairs: HashSet<(&str, &str)> = HashSet::new();
+    for e in edges {
+        if e.relation_type == crate::types::EdgeRelationType::Call {
+            direct_call_pairs.insert((e.source.as_str(), e.target.as_str()));
+        }
+    }
+
     let mut sync_adj: HashMap<String, Vec<&crate::types::RelationEdgeDto>> = HashMap::new();
     for id in node_ids {
         sync_adj.insert(id.clone(), Vec::new());
@@ -272,50 +386,112 @@ fn compute_stack_metrics(
         {
             continue;
         }
+        // Skip CHA virtual back-edge `Base::f --VirtualCall--> Derived::f` when `Derived::f`
+        // explicitly super-calls `Base::f` (same method name), avoiding false recursion cycles.
+        if e.relation_type == crate::types::EdgeRelationType::VirtualCall
+            && direct_call_pairs.contains(&(e.target.as_str(), e.source.as_str()))
+        {
+            let same_method = node_map
+                .get(&e.source)
+                .zip(node_map.get(&e.target))
+                .map(|(s, t)| s.name == t.name)
+                .unwrap_or(false);
+            if same_method {
+                continue;
+            }
+        }
         if let Some(v) = sync_adj.get_mut(&e.source) {
             v.push(e);
         }
     }
 
-    // DFS cycle detection over synchronous edges
-    let mut color: HashMap<String, u8> = HashMap::new();
-    let mut trace: Vec<String> = Vec::new();
+    // Exact Tarjan SCC cycle detection over synchronous edges (captures ALL nodes in overlapping cycles)
     let mut rec_nodes: HashSet<String> = HashSet::new();
     let mut rec_edges: HashSet<String> = HashSet::new();
+    {
+        struct TarjanState<'a> {
+            adj: &'a HashMap<String, Vec<&'a crate::types::RelationEdgeDto>>,
+            index: usize,
+            indices: HashMap<String, usize>,
+            lowlink: HashMap<String, usize>,
+            on_stack: HashSet<String>,
+            stack: Vec<String>,
+            rec_nodes: &'a mut HashSet<String>,
+            rec_edges: &'a mut HashSet<String>,
+        }
+        fn strongconnect(u: &str, st: &mut TarjanState<'_>) {
+            let idx = st.index;
+            st.index += 1;
+            st.indices.insert(u.to_string(), idx);
+            st.lowlink.insert(u.to_string(), idx);
+            st.stack.push(u.to_string());
+            st.on_stack.insert(u.to_string());
 
-    fn dfs_cycle(
-        u: &str,
-        adj: &HashMap<String, Vec<&crate::types::RelationEdgeDto>>,
-        color: &mut HashMap<String, u8>,
-        trace: &mut Vec<String>,
-        rec_nodes: &mut HashSet<String>,
-        rec_edges: &mut HashSet<String>,
-    ) {
-        color.insert(u.to_string(), 1);
-        trace.push(u.to_string());
-        if let Some(list) = adj.get(u) {
-            for e in list {
-                let c = *color.get(&e.target).unwrap_or(&0);
-                if c == 1 {
-                    rec_edges.insert(e.id.clone());
-                    if let Some(pos) = trace.iter().position(|x| x == &e.target) {
-                        for item in &trace[pos..] {
-                            rec_nodes.insert(item.clone());
+            if let Some(list) = st.adj.get(u) {
+                for e in list {
+                    let v = e.target.as_str();
+                    if !st.indices.contains_key(v) {
+                        strongconnect(v, st);
+                        let lv = st.lowlink[v];
+                        if let Some(lu) = st.lowlink.get_mut(u) {
+                            *lu = (*lu).min(lv);
+                        }
+                    } else if st.on_stack.contains(v) {
+                        let iv = st.indices[v];
+                        if let Some(lu) = st.lowlink.get_mut(u) {
+                            *lu = (*lu).min(iv);
                         }
                     }
-                } else if c == 0 {
-                    dfs_cycle(&e.target, adj, color, trace, rec_nodes, rec_edges);
+                }
+            }
+
+            if st.lowlink[u] == st.indices[u] {
+                let mut scc = Vec::new();
+                while let Some(w) = st.stack.pop() {
+                    st.on_stack.remove(&w);
+                    let done = w == u;
+                    scc.push(w);
+                    if done {
+                        break;
+                    }
+                }
+                let has_self_loop = scc.len() == 1
+                    && st
+                        .adj
+                        .get(&scc[0])
+                        .map(|list| list.iter().any(|e| e.target == scc[0]))
+                        .unwrap_or(false);
+                if scc.len() > 1 || has_self_loop {
+                    let scc_set: HashSet<&str> = scc.iter().map(|s| s.as_str()).collect();
+                    for n in &scc {
+                        st.rec_nodes.insert(n.clone());
+                        if let Some(list) = st.adj.get(n) {
+                            for e in list {
+                                if scc_set.contains(e.target.as_str()) {
+                                    st.rec_edges.insert(e.id.clone());
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
-        trace.pop();
-        color.insert(u.to_string(), 2);
-    }
 
-    dfs_cycle(root_id, &sync_adj, &mut color, &mut trace, &mut rec_nodes, &mut rec_edges);
-    for id in node_ids {
-        if *color.get(id).unwrap_or(&0) == 0 {
-            dfs_cycle(id, &sync_adj, &mut color, &mut trace, &mut rec_nodes, &mut rec_edges);
+        let mut st = TarjanState {
+            adj: &sync_adj,
+            index: 0,
+            indices: HashMap::new(),
+            lowlink: HashMap::new(),
+            on_stack: HashSet::new(),
+            stack: Vec::new(),
+            rec_nodes: &mut rec_nodes,
+            rec_edges: &mut rec_edges,
+        };
+        strongconnect(root_id, &mut st);
+        for id in node_ids {
+            if !st.indices.contains_key(id) {
+                strongconnect(id, &mut st);
+            }
         }
     }
 
@@ -335,21 +511,24 @@ fn compute_stack_metrics(
         on_path: &mut HashSet<String>,
         memo: &mut HashMap<String, PathRes>,
         budget: &mut usize,
-    ) -> PathRes {
-        let can_memo = !rec_nodes.contains(u);
-        if can_memo {
+    ) -> (PathRes, bool) {
+        let can_use_memo = !rec_nodes.contains(u);
+        if can_use_memo {
             if let Some(cached) = memo.get(u) {
-                return cached.clone();
+                return (cached.clone(), false);
             }
         }
         let self_stk = node_map.get(u).map(|n| n.stack_bytes).unwrap_or(0);
         if *budget == 0 {
-            return PathRes {
-                stack: self_stk,
-                depth: 1,
-                nodes: vec![u.to_string()],
-                edges: Vec::new(),
-            };
+            return (
+                PathRes {
+                    stack: self_stk,
+                    depth: 1,
+                    nodes: vec![u.to_string()],
+                    edges: Vec::new(),
+                },
+                true,
+            );
         }
         *budget = budget.saturating_sub(1);
         on_path.insert(u.to_string());
@@ -359,12 +538,16 @@ fn compute_stack_metrics(
             nodes: Vec::new(),
             edges: Vec::new(),
         };
+        let mut hit_blocked = false;
         if let Some(list) = adj.get(u) {
             for e in list {
                 if on_path.contains(&e.target) {
+                    hit_blocked = true;
                     continue;
                 }
-                let r = best_from(&e.target, adj, node_map, rec_nodes, on_path, memo, budget);
+                let (r, child_blocked) =
+                    best_from(&e.target, adj, node_map, rec_nodes, on_path, memo, budget);
+                hit_blocked |= child_blocked;
                 if r.stack > best_child.stack
                     || (r.stack == best_child.stack && r.depth > best_child.depth)
                 {
@@ -388,16 +571,16 @@ fn compute_stack_metrics(
             nodes: np,
             edges: best_child.edges,
         };
-        if can_memo {
+        if can_use_memo && !hit_blocked {
             memo.insert(u.to_string(), res.clone());
         }
-        res
+        (res, hit_blocked)
     }
 
     let mut on_path = HashSet::new();
     let mut memo = HashMap::new();
     let mut budget = 4096usize;
-    let best = best_from(
+    let (best, _) = best_from(
         root_id,
         &sync_adj,
         node_map,
@@ -465,10 +648,16 @@ fn compute_stack_metrics(
         None => (default_budget_bytes, default_budget_label),
     };
 
+    let has_dynamic_on_critical = best.nodes.iter().any(|nid| {
+        node_map
+            .get(nid)
+            .map(|n| n.stack_is_dynamic)
+            .unwrap_or(false)
+    });
     let usage_pct = ((best.stack as f64 / budget_bytes.max(1) as f64) * 1000.0).round() / 10.0;
     let overflow_risk = if !rec_nodes.is_empty() || usage_pct >= 85.0 {
         "CRITICAL"
-    } else if usage_pct >= 60.0 {
+    } else if usage_pct >= 60.0 || has_dynamic_on_critical {
         "WARNING"
     } else {
         "SAFE"
@@ -824,14 +1013,37 @@ pub fn generate_porting_bundle(
         .collect();
     let feat_slug = feat_slug.trim_matches('_');
     let feat_slug = if feat_slug.is_empty() { "feature" } else { feat_slug };
-    let adapter_file_name = format!("port_{}_adapter.c", feat_slug);
+    let is_cpp_bundle = chain.porting_boundary.core_files_to_copy.iter().any(|f| {
+        let low = f.file.to_ascii_lowercase();
+        low.ends_with(".cpp") || low.ends_with(".cc") || low.ends_with(".cxx") || low.ends_with(".hpp")
+    }) || chain
+        .porting_boundary
+        .hal_interfaces_to_replace
+        .iter()
+        .any(|h| h.node.qualified_name.contains("::"));
+    let adapter_file_name = format!(
+        "port_{}_adapter.{}",
+        feat_slug,
+        if is_cpp_bundle { "cpp" } else { "c" }
+    );
 
     let header_includes: String = chain
         .porting_boundary
         .core_files_to_copy
         .iter()
-        .filter(|f| f.file.ends_with(".h") || f.file.ends_with(".hpp"))
-        .map(|f| format!("#include \"{}\"", f.file.replace('\\', "/")))
+        .filter(|f| {
+            let low = f.file.to_ascii_lowercase();
+            low.ends_with(".h") || low.ends_with(".hpp") || low.ends_with(".hh") || low.ends_with(".hxx")
+        })
+        .map(|f| {
+            let src_disk = if Path::new(&f.abs_path).is_file() {
+                PathBuf::from(&f.abs_path)
+            } else {
+                model.root_dir.join(&f.file)
+            };
+            let inc_rel = safe_export_rel_path(&f.file, &src_disk);
+            format!("#include \"{}\"", inc_rel)
+        })
         .collect::<Vec<_>>()
         .join("\n");
 
@@ -840,7 +1052,7 @@ pub fn generate_porting_bundle(
         .hal_interfaces_to_replace
         .iter()
         .map(|h| {
-            let clean_sig = h
+            let mut clean_sig = h
                 .node
                 .signature
                 .replace("__WEAK ", "")
@@ -848,7 +1060,13 @@ pub fn generate_porting_bundle(
                 .replace("extern ", "")
                 .replace("static ", "")
                 .replace("__inline ", "")
-                .replace("inline ", "");
+                .replace("inline ", "")
+                .trim()
+                .to_string();
+            // Convert synthetic external boundary signatures into valid C/C++ stub signatures
+            if clean_sig.starts_with("/*") || clean_sig.contains("(...)") || clean_sig.is_empty() {
+                clean_sig = format!("int {}(void)", h.node.name);
+            }
             let is_void = clean_sig.trim_start().starts_with("void ")
                 && !clean_sig.trim_start().starts_with("void *");
             format!(

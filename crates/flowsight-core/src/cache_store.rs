@@ -228,10 +228,20 @@ impl AsyncCacheWriter {
         let (lock, cvar) = &*self.inner;
         if let Ok(mut st) = lock.lock() {
             if st.cache_dir.as_deref() != Some(cache_dir) || st.defines_hash != defines_hash {
+                if let Some(prev_dir) = st.cache_dir.clone() {
+                    if !st.dirty_files.is_empty() || !st.deleted_files.is_empty() {
+                        let prev_dirty = std::mem::take(&mut st.dirty_files);
+                        let prev_del = std::mem::take(&mut st.deleted_files);
+                        let _ = save_cache_merged_with_deletes(
+                            &prev_dir,
+                            st.defines_hash,
+                            &prev_dirty,
+                            &prev_del,
+                        );
+                    }
+                }
                 st.cache_dir = Some(cache_dir.to_path_buf());
                 st.defines_hash = defines_hash;
-                st.dirty_files.clear();
-                st.deleted_files.clear();
             }
             st.deleted_files.remove(&rel);
             st.dirty_files.insert(rel, summary);
@@ -250,10 +260,20 @@ impl AsyncCacheWriter {
         let (lock, cvar) = &*self.inner;
         if let Ok(mut st) = lock.lock() {
             if st.cache_dir.as_deref() != Some(cache_dir) || st.defines_hash != defines_hash {
+                if let Some(prev_dir) = st.cache_dir.clone() {
+                    if !st.dirty_files.is_empty() || !st.deleted_files.is_empty() {
+                        let prev_dirty = std::mem::take(&mut st.dirty_files);
+                        let prev_del = std::mem::take(&mut st.deleted_files);
+                        let _ = save_cache_merged_with_deletes(
+                            &prev_dir,
+                            st.defines_hash,
+                            &prev_dirty,
+                            &prev_del,
+                        );
+                    }
+                }
                 st.cache_dir = Some(cache_dir.to_path_buf());
                 st.defines_hash = defines_hash;
-                st.dirty_files.clear();
-                st.deleted_files.clear();
             }
             st.dirty_files.remove(&rel);
             st.deleted_files.insert(rel);

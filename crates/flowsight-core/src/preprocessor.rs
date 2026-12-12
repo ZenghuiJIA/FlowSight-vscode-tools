@@ -17,6 +17,7 @@ struct PpFrame {
     /// so if a later `#elif UNKNOWN` requires balanced directives we can restore them.
     stripped_directive_lines: Vec<(usize, String)>,
     in_uncertain_alt: bool,
+    seen_unknown: bool,
     uncertain_mutated: HashMap<String, Option<Option<String>>>,
 }
 
@@ -82,17 +83,15 @@ fn eval_pp_expr_inner(
     }
     let s = strip_outer_parens(s);
 
-    // Ternary `cond ? a : b`
-    if let Some((cond, rest)) = split_top_level(s, "?") {
-        if let Some((t_branch, f_branch)) = split_top_level(rest, ":") {
-            let c = eval_pp_expr_inner(cond, defines, strict_macros, depth + 1)?;
-            return eval_pp_expr_inner(
-                if c { t_branch } else { f_branch },
-                defines,
-                strict_macros,
-                depth + 1,
-            );
-        }
+    // Ternary `cond ? a : b` (handles nested ternaries properly)
+    if let Some((cond, t_branch, f_branch)) = split_top_level_ternary(s) {
+        let c = eval_pp_expr_inner(cond, defines, strict_macros, depth + 1)?;
+        return eval_pp_expr_inner(
+            if c { t_branch } else { f_branch },
+            defines,
+            strict_macros,
+            depth + 1,
+        );
     }
 
     if let Some((lhs, rhs)) = split_top_level(s, "||") {
@@ -283,6 +282,49 @@ fn eval_pp_int_inner(
     if let Some(v) = eval_kernel_is_enabled(t, defines, strict_macros) {
         return Some(if v { 1 } else { 0 });
     }
+    // Ternary, logical, and comparison operators inside integer subexpressions
+    if let Some((cond, t_branch, f_branch)) = split_top_level_ternary(t) {
+        let c = eval_pp_expr_inner(cond, defines, strict_macros, depth + 1)?;
+        return eval_pp_int_inner(
+            if c { t_branch } else { f_branch },
+            defines,
+            strict_macros,
+            visited,
+            depth + 1,
+        );
+    }
+    if let Some((lhs, rhs)) = split_top_level(t, "||") {
+        let l = eval_pp_expr_inner(lhs, defines, strict_macros, depth + 1);
+        let r = eval_pp_expr_inner(rhs, defines, strict_macros, depth + 1);
+        return match (l, r) {
+            (Some(true), _) | (_, Some(true)) => Some(1),
+            (Some(false), Some(false)) => Some(0),
+            _ => None,
+        };
+    }
+    if let Some((lhs, rhs)) = split_top_level(t, "&&") {
+        let l = eval_pp_expr_inner(lhs, defines, strict_macros, depth + 1);
+        let r = eval_pp_expr_inner(rhs, defines, strict_macros, depth + 1);
+        return match (l, r) {
+            (Some(false), _) | (_, Some(false)) => Some(0),
+            (Some(true), Some(true)) => Some(1),
+            _ => None,
+        };
+    }
+    for (op, cmp_fn) in [
+        ("==", (|a: i64, b: i64| a == b) as fn(i64, i64) -> bool),
+        ("!=", |a, b| a != b),
+        ("<=", |a, b| a <= b),
+        (">=", |a, b| a >= b),
+        ("<", |a, b| a < b),
+        (">", |a, b| a > b),
+    ] {
+        if let Some((lhs, rhs)) = split_top_level_cmp(t, op) {
+            let l = eval_pp_int_inner(lhs, defines, strict_macros, visited, depth + 1)?;
+            let r = eval_pp_int_inner(rhs, defines, strict_macros, visited, depth + 1)?;
+            return Some(if cmp_fn(l, r) { 1 } else { 0 });
+        }
+    }
     // Bitwise / shift / arithmetic operators (lowest to highest precedence)
     if let Some((lhs, rhs)) = split_top_level_single(t, b'|') {
         let l = eval_pp_int_inner(lhs, defines, strict_macros, visited, depth + 1)?;
@@ -327,6 +369,12 @@ fn eval_pp_int_inner(
             _ => None,
         };
     }
+    if let Some(rest) = t.strip_prefix('!') {
+        if !rest.starts_with('=') {
+            return eval_pp_int_inner(rest, defines, strict_macros, visited, depth + 1)
+                .map(|v| if v == 0 { 1 } else { 0 });
+        }
+    }
     if let Some(rest) = t.strip_prefix('~') {
         return eval_pp_int_inner(rest, defines, strict_macros, visited, depth + 1).map(|v| !v);
     }
@@ -340,17 +388,59 @@ fn eval_pp_int_inner(
     if let Some(n) = parse_c_int_literal(t) {
         return Some(n);
     }
+    // Function-like macro invocation: `MACRO(a, b, ...)` (e.g. KERNEL_VERSION(5, 15, 0))
+    if let Some(open_p) = t.find('(') {
+        if t.ends_with(')') {
+            let mname = t[..open_p].trim();
+            if is_ident(mname) {
+                let args = split_macro_args(&t[open_p + 1..t.len() - 1]);
+                if let Some(Some(raw_def)) = defines.get(mname) {
+                    if let Some(fn_spec) = raw_def.strip_prefix("\x00FN(") {
+                        if let Some((params_str, body)) = fn_spec.split_once(")=") {
+                            let params: Vec<&str> = params_str
+                                .split(',')
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            if params.len() == args.len() && visited.insert(mname.to_string()) {
+                                let expanded = substitute_macro_params(body, &params, &args);
+                                let res = eval_pp_int_inner(
+                                    &expanded,
+                                    defines,
+                                    strict_macros,
+                                    visited,
+                                    depth + 1,
+                                );
+                                visited.remove(mname);
+                                return res;
+                            }
+                        }
+                    }
+                }
+                if (mname == "KERNEL_VERSION" || mname == "QT_VERSION_CHECK") && args.len() == 3 {
+                    let a = eval_pp_int_inner(&args[0], defines, strict_macros, visited, depth + 1)?;
+                    let b = eval_pp_int_inner(&args[1], defines, strict_macros, visited, depth + 1)?;
+                    let c = eval_pp_int_inner(&args[2], defines, strict_macros, visited, depth + 1)?;
+                    return Some((a << 16) | ((b & 0xff) << 8) | (c & 0xff));
+                }
+            }
+        }
+    }
     if is_ident(t) {
         if let Some(val_opt) = defines.get(t) {
             if !visited.insert(t.to_string()) {
                 return None;
             }
             let res = match val_opt {
+                Some(v) if v.starts_with("\x00FN(") => None,
                 Some(v) => eval_pp_int_inner(v, defines, strict_macros, visited, depth + 1),
                 None => Some(1),
             };
             visited.remove(t);
             return res;
+        }
+        if is_strict_project_macro(t, strict_macros) {
+            return Some(0);
         }
     }
     None
@@ -452,6 +542,7 @@ pub fn prune_inactive_branches(
     let mut pruned_lines = 0usize;
     let mut paren_depth: i32 = 0;
     let mut in_block_comment = false;
+    let mut in_raw_string: Option<String> = None;
 
     let mut live_defines = known_defines.clone();
     let mut undefs: HashSet<String> = HashSet::new();
@@ -469,15 +560,15 @@ pub fn prune_inactive_branches(
             .map(|f| f.parent_active && !matches!(f.current, BranchState::Inactive))
             .unwrap_or(true);
 
-        // Ignore pseudo-directives inside multi-line `/* ... */` block comments!
-        if in_block_comment {
+        // Ignore pseudo-directives inside multi-line `/* ... */` block comments or C++11 raw strings!
+        if in_block_comment || in_raw_string.is_some() {
             if parent_active {
-                update_paren_depth_safe(raw_line, &mut paren_depth, &mut in_block_comment);
+                update_paren_depth_safe(raw_line, &mut paren_depth, &mut in_block_comment, &mut in_raw_string);
                 out_lines.push(raw_line.to_string());
             } else {
-                // Still advance block-comment close marker `*/` even inside inactive branch
+                // Still advance block-comment / raw-string close marker even inside inactive branch
                 let mut dummy_depth = paren_depth;
-                update_paren_depth_safe(raw_line, &mut dummy_depth, &mut in_block_comment);
+                update_paren_depth_safe(raw_line, &mut dummy_depth, &mut in_block_comment, &mut in_raw_string);
                 pruned_lines += 1;
                 out_lines.push(String::new());
             }
@@ -508,10 +599,10 @@ pub fn prune_inactive_branches(
             .unwrap_or(trimmed);
 
         let sync_directive_block_comment =
-            |start: usize, end: usize, in_bc: &mut bool| {
+            |start: usize, end: usize, in_bc: &mut bool, in_rs: &mut Option<String>| {
                 let mut dummy = 0i32;
                 for l in &raw_lines[start..end] {
-                    update_paren_depth_safe(l, &mut dummy, in_bc);
+                    update_paren_depth_safe(l, &mut dummy, in_bc, in_rs);
                 }
             };
 
@@ -546,9 +637,10 @@ pub fn prune_inactive_branches(
                 strip_directives,
                 stripped_directive_lines,
                 in_uncertain_alt: false,
+                seen_unknown: matches!(state, BranchState::UnknownKeep),
                 uncertain_mutated: HashMap::new(),
             });
-            sync_directive_block_comment(idx, span_end, &mut in_block_comment);
+            sync_directive_block_comment(idx, span_end, &mut in_block_comment, &mut in_raw_string);
             idx = span_end;
             continue;
         }
@@ -582,9 +674,10 @@ pub fn prune_inactive_branches(
                 strip_directives,
                 stripped_directive_lines,
                 in_uncertain_alt: false,
+                seen_unknown: matches!(state, BranchState::UnknownKeep),
                 uncertain_mutated: HashMap::new(),
             });
-            sync_directive_block_comment(idx, span_end, &mut in_block_comment);
+            sync_directive_block_comment(idx, span_end, &mut in_block_comment, &mut in_raw_string);
             idx = span_end;
             continue;
         }
@@ -618,20 +711,56 @@ pub fn prune_inactive_branches(
                 strip_directives,
                 stripped_directive_lines,
                 in_uncertain_alt: false,
+                seen_unknown: matches!(state, BranchState::UnknownKeep),
                 uncertain_mutated: HashMap::new(),
             });
-            sync_directive_block_comment(idx, span_end, &mut in_block_comment);
+            sync_directive_block_comment(idx, span_end, &mut in_block_comment, &mut in_raw_string);
             idx = span_end;
             continue;
         }
 
-        if let Some(rest) = strip_pp_directive_expr(logical_trimmed, "elif") {
+        let elif_eval_opt: Option<Option<bool>> =
+            if let Some(rest) = strip_pp_directive(logical_trimmed, "elifdef") {
+                let ident_owned = strip_inline_comment(rest);
+                let ident = ident_owned.trim();
+                Some(if live_defines.contains_key(ident) {
+                    Some(true)
+                } else if undefs.contains(ident) || is_strict_macro(ident) {
+                    Some(false)
+                } else {
+                    None
+                })
+            } else if let Some(rest) = strip_pp_directive(logical_trimmed, "elifndef") {
+                let ident_owned = strip_inline_comment(rest);
+                let ident = ident_owned.trim();
+                Some(if live_defines.contains_key(ident) {
+                    Some(false)
+                } else if undefs.contains(ident) || is_strict_macro(ident) {
+                    Some(true)
+                } else {
+                    None
+                })
+            } else {
+                strip_pp_directive_expr(logical_trimmed, "elif")
+                    .map(|rest| eval_pp_expr(rest, &live_defines, strict_project_macros))
+            };
+
+        if let Some(elif_eval) = elif_eval_opt {
             if let Some(top) = stack.last_mut() {
                 if !top.parent_active || top.taken_any {
                     top.current = BranchState::Inactive;
                 } else {
-                    match eval_pp_expr(rest, &live_defines, strict_project_macros) {
+                    match elif_eval {
                         Some(true) => {
+                            if top.seen_unknown {
+                                for (k, prev) in top.uncertain_mutated.drain() {
+                                    match prev {
+                                        Some(v) => { live_defines.insert(k, v); }
+                                        None => { live_defines.remove(&k); }
+                                    }
+                                }
+                                top.in_uncertain_alt = true;
+                            }
                             top.current = BranchState::Active;
                             top.taken_any = true;
                         }
@@ -641,9 +770,6 @@ pub fn prune_inactive_branches(
                             top.taken_any = true;
                         }
                         None => {
-                            // Restore previously stripped `#if`/`#elif` directive lines so
-                            // tree-sitter receives balanced `#if/#elif/#else/#endif` instead
-                            // of emitting both `#elif` and `#else` bodies bare.
                             if top.strip_directives {
                                 for (line_i, orig) in top.stripped_directive_lines.drain(..) {
                                     if line_i < out_lines.len() {
@@ -652,7 +778,7 @@ pub fn prune_inactive_branches(
                                 }
                                 top.strip_directives = false;
                             }
-                            if matches!(top.current, BranchState::UnknownKeep) {
+                            if top.seen_unknown || matches!(top.current, BranchState::UnknownKeep) {
                                 for (k, prev) in top.uncertain_mutated.drain() {
                                     match prev {
                                         Some(v) => { live_defines.insert(k, v); }
@@ -661,6 +787,7 @@ pub fn prune_inactive_branches(
                                 }
                                 top.in_uncertain_alt = true;
                             }
+                            top.seen_unknown = true;
                             top.current = BranchState::UnknownKeep;
                         }
                     }
@@ -682,7 +809,7 @@ pub fn prune_inactive_branches(
                     out_lines.push(raw_lines[li].to_string());
                 }
             }
-            sync_directive_block_comment(idx, span_end, &mut in_block_comment);
+            sync_directive_block_comment(idx, span_end, &mut in_block_comment, &mut in_raw_string);
             idx = span_end;
             continue;
         }
@@ -691,7 +818,7 @@ pub fn prune_inactive_branches(
             if let Some(top) = stack.last_mut() {
                 if !top.parent_active || top.taken_any {
                     top.current = BranchState::Inactive;
-                } else if matches!(top.current, BranchState::Inactive) {
+                } else if matches!(top.current, BranchState::Inactive) && !top.seen_unknown {
                     top.current = BranchState::Active;
                     top.taken_any = true;
                 } else {
@@ -725,7 +852,7 @@ pub fn prune_inactive_branches(
                     out_lines.push(raw_lines[li].to_string());
                 }
             }
-            sync_directive_block_comment(idx, span_end, &mut in_block_comment);
+            sync_directive_block_comment(idx, span_end, &mut in_block_comment, &mut in_raw_string);
             idx = span_end;
             continue;
         }
@@ -739,7 +866,7 @@ pub fn prune_inactive_branches(
                     raw_lines[li].to_string()
                 });
             }
-            sync_directive_block_comment(idx, span_end, &mut in_block_comment);
+            sync_directive_block_comment(idx, span_end, &mut in_block_comment, &mut in_raw_string);
             idx = span_end;
             continue;
         }
@@ -766,8 +893,14 @@ pub fn prune_inactive_branches(
                         let name = &body[..name_end];
                         if is_ident(name) {
                             let after_name = &body[name_end..];
-                            let val_opt = if after_name.starts_with('(') {
-                                None
+                            let val_opt = if let Some(rest_fn) = after_name.strip_prefix('(') {
+                                if let Some(close_p) = rest_fn.find(')') {
+                                    let params = rest_fn[..close_p].trim();
+                                    let fn_body = rest_fn[close_p + 1..].trim();
+                                    Some(format!("\x00FN({})={}", params, fn_body))
+                                } else {
+                                    None
+                                }
                             } else {
                                 let v = after_name.trim();
                                 if v.is_empty() {
@@ -804,13 +937,13 @@ pub fn prune_inactive_branches(
                 }
             }
             for li in idx..span_end {
-                update_paren_depth_safe(raw_lines[li], &mut paren_depth, &mut in_block_comment);
+                update_paren_depth_safe(raw_lines[li], &mut paren_depth, &mut in_block_comment, &mut in_raw_string);
                 out_lines.push(raw_lines[li].to_string());
             }
         } else {
             for li in idx..span_end {
                 let mut dummy = paren_depth;
-                update_paren_depth_safe(raw_lines[li], &mut dummy, &mut in_block_comment);
+                update_paren_depth_safe(raw_lines[li], &mut dummy, &mut in_block_comment, &mut in_raw_string);
                 pruned_lines += 1;
                 out_lines.push(String::new());
             }
@@ -824,12 +957,26 @@ pub fn prune_inactive_branches(
     }
 }
 
-fn update_paren_depth_safe(line: &str, paren_depth: &mut i32, in_block_comment: &mut bool) {
+fn update_paren_depth_safe(
+    line: &str,
+    paren_depth: &mut i32,
+    in_block_comment: &mut bool,
+    in_raw_string: &mut Option<String>,
+) {
     let bytes = line.as_bytes();
     let mut i = 0;
     let mut in_str = false;
     let mut in_chr = false;
     while i < bytes.len() {
+        if let Some(end_pat) = in_raw_string.as_deref() {
+            if let Some(rel_end) = line[i..].find(end_pat) {
+                i += rel_end + end_pat.len();
+                *in_raw_string = None;
+                continue;
+            } else {
+                break;
+            }
+        }
         if *in_block_comment {
             if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
                 *in_block_comment = false;
@@ -884,6 +1031,7 @@ fn update_paren_depth_safe(line: &str, paren_depth: &mut i32, in_block_comment: 
                         i = body_start + rel_end + end_pat.len();
                         continue;
                     } else {
+                        *in_raw_string = Some(end_pat);
                         break;
                     }
                 }
@@ -944,27 +1092,35 @@ pub(crate) fn strip_inline_comment(s: &str) -> String {
     while i < bytes.len() {
         let b = bytes[i];
         if in_str {
-            out.push(b as char);
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_str = false;
+            if let Some(ch) = s[i..].chars().next() {
+                out.push(ch);
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_str = false;
+                }
+                i += ch.len_utf8();
+            } else {
+                break;
             }
-            i += 1;
             continue;
         }
         if in_chr {
-            out.push(b as char);
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'\'' {
-                in_chr = false;
+            if let Some(ch) = s[i..].chars().next() {
+                out.push(ch);
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '\'' {
+                    in_chr = false;
+                }
+                i += ch.len_utf8();
+            } else {
+                break;
             }
-            i += 1;
             continue;
         }
         if b == b'"' {
@@ -1052,6 +1208,97 @@ fn split_top_level<'a>(s: &'a str, op: &str) -> Option<(&'a str, &'a str)> {
         i += 1;
     }
     None
+}
+
+fn split_top_level_ternary<'a>(s: &'a str) -> Option<(&'a str, &'a str, &'a str)> {
+    let bytes = s.as_bytes();
+    let mut paren = 0i32;
+    let mut q_idx = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => paren += 1,
+            b')' => paren = (paren - 1).max(0),
+            b'?' if paren == 0 => {
+                q_idx = Some(i);
+                break;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let q = q_idx?;
+    let mut nested_q = 0i32;
+    let mut p2 = 0i32;
+    let mut j = q + 1;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'(' => p2 += 1,
+            b')' => p2 = (p2 - 1).max(0),
+            b'?' if p2 == 0 => nested_q += 1,
+            b':' if p2 == 0 => {
+                if nested_q == 0 {
+                    return Some((s[..q].trim(), s[q + 1..j].trim(), s[j + 1..].trim()));
+                }
+                nested_q -= 1;
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    None
+}
+
+fn split_macro_args(s: &str) -> Vec<String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (idx, ch) in trimmed.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = (depth - 1).max(0),
+            ',' if depth == 0 => {
+                out.push(trimmed[start..idx].trim().to_string());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(trimmed[start..].trim().to_string());
+    out
+}
+
+fn substitute_macro_params(body: &str, params: &[&str], args: &[String]) -> String {
+    let mut out = String::with_capacity(body.len() + 16);
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let tok = &body[start..i];
+            if let Some(pos) = params.iter().position(|p| *p == tok) {
+                out.push('(');
+                out.push_str(&args[pos]);
+                out.push(')');
+            } else {
+                out.push_str(tok);
+            }
+        } else if let Some(ch) = body[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 fn ends_with_line_cont(line: &str) -> bool {
