@@ -5,8 +5,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
+use std::time::{Duration, Instant};
 
 const MAX_CONCURRENT_READ_WORKERS: usize = 16;
 const MAX_CANCELLED_IDS: usize = 512;
@@ -38,26 +40,68 @@ impl Drop for ReadSlotGuard {
     }
 }
 
+type MutationJob = Box<dyn FnOnce() + Send + 'static>;
+
 pub struct DaemonState {
     pub engine: RwLock<Option<WorkspaceEngine>>,
     pub indexing: AtomicBool,
     pub init_generation: AtomicU64,
+    pub active_init_cancel: Mutex<Option<Arc<AtomicBool>>>,
     pub cancelled_ids: Mutex<(HashSet<String>, VecDeque<String>)>,
     pub read_slots: Arc<(Mutex<usize>, Condvar)>,
+    mutation_tx: Mutex<mpsc::Sender<MutationJob>>,
 }
 
 impl DaemonState {
     pub fn new() -> Self {
+        let (tx, rx) = mpsc::channel::<MutationJob>();
+        let _ = thread::Builder::new()
+            .name("flowsightd-mutation".to_string())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    job();
+                }
+            });
         Self {
             engine: RwLock::new(None),
             indexing: AtomicBool::new(false),
             init_generation: AtomicU64::new(0),
+            active_init_cancel: Mutex::new(None),
             cancelled_ids: Mutex::new((HashSet::new(), VecDeque::new())),
             read_slots: Arc::new((Mutex::new(0), Condvar::new())),
+            mutation_tx: Mutex::new(tx),
+        }
+    }
+
+    pub fn enqueue_mutation<F: FnOnce() + Send + 'static>(&self, job: F) {
+        if let Ok(tx) = self.mutation_tx.lock() {
+            let _ = tx.send(Box::new(job));
+        }
+    }
+
+    pub fn begin_new_init_generation(&self) -> (u64, Arc<AtomicBool>) {
+        let gen = self.init_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Ok(mut guard) = self.active_init_cancel.lock() {
+            if let Some(prev) = guard.replace(cancel.clone()) {
+                prev.store(true, Ordering::SeqCst);
+            }
+        }
+        (gen, cancel)
+    }
+
+    pub fn cancel_active_init(&self) {
+        if let Ok(mut guard) = self.active_init_cancel.lock() {
+            if let Some(prev) = guard.take() {
+                prev.store(true, Ordering::SeqCst);
+            }
         }
     }
 
     pub fn insert_cancelled(&self, key: String) {
+        if key == "null" || key.is_empty() {
+            return;
+        }
         let mut guard = self.cancelled_ids.lock().unwrap_or_else(|e| e.into_inner());
         if guard.0.insert(key.clone()) {
             guard.1.push_back(key);
@@ -70,6 +114,9 @@ impl DaemonState {
     }
 
     pub fn take_cancelled(&self, id: &Value) -> bool {
+        if id.is_null() {
+            return false;
+        }
         let key = id.to_string();
         let mut guard = self.cancelled_ids.lock().unwrap_or_else(|e| e.into_inner());
         guard.0.remove(&key)
@@ -178,7 +225,7 @@ pub fn handle_request(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
 
-            let gen = state.init_generation.fetch_add(1, Ordering::SeqCst) + 1;
+            let (gen, cancel_token) = state.begin_new_init_generation();
             if sync_mode {
                 let (model, cache_dir, summary) = WorkspaceEngine::prepare_model_with_extras(
                     Path::new(ws_root),
@@ -231,125 +278,223 @@ pub fn handle_request(
                             "summary": summary,
                         }),
                     );
-                    if st_bg.init_generation.load(Ordering::SeqCst) != gen {
+                    if cancel_token.load(Ordering::SeqCst)
+                        || st_bg.init_generation.load(Ordering::SeqCst) != gen
+                    {
                         return;
                     }
                     let tr_prog = tr_bg.clone();
                     let st_prog = st_bg.clone();
-                    let (engine, ready) =
-                        WorkspaceEngine::build_from_model(model, cache_dir, |prog| {
-                            if st_prog.init_generation.load(Ordering::SeqCst) == gen {
+                    let built = WorkspaceEngine::build_from_model_cancellable(
+                        model,
+                        cache_dir,
+                        &cancel_token,
+                        |prog| {
+                            if !cancel_token.load(Ordering::Relaxed)
+                                && st_prog.init_generation.load(Ordering::SeqCst) == gen
+                            {
                                 tr_prog.send_notification(
                                     "flowsight/indexProgress",
                                     serde_json::to_value(prog).unwrap_or(Value::Null),
                                 );
                             }
-                        });
-                    // Only commit if no newer `workspace/initialize` superseded this generation
-                    if st_bg.init_generation.load(Ordering::SeqCst) == gen {
-                        let mut guard = st_bg.engine.write().unwrap_or_else(|e| e.into_inner());
-                        *guard = Some(engine);
-                        st_bg.indexing.store(false, Ordering::SeqCst);
-                        tr_bg.send_notification(
-                            "flowsight/indexReady",
-                            serde_json::to_value(ready).unwrap_or(Value::Null),
-                        );
+                        },
+                    );
+                    // Only commit if not cancelled and no newer `workspace/initialize` / `switchTarget` superseded us
+                    if let Some((engine, ready)) = built {
+                        if !cancel_token.load(Ordering::SeqCst)
+                            && st_bg.init_generation.load(Ordering::SeqCst) == gen
+                        {
+                            let mut guard = st_bg.engine.write().unwrap_or_else(|e| e.into_inner());
+                            *guard = Some(engine);
+                            st_bg.indexing.store(false, Ordering::SeqCst);
+                            tr_bg.send_notification(
+                                "flowsight/indexReady",
+                                serde_json::to_value(ready).unwrap_or(Value::Null),
+                            );
+                        }
                     }
                 });
             }
         }
         "workspace/didChangeFile" => {
-            let Some(file_path) = params.get("filePath").and_then(|v| v.as_str()) else {
+            let Some(file_path) = params
+                .get("filePath")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+            else {
                 transport.send_error(id, -32602, "Missing filePath");
                 return;
             };
-            let content = params.get("content").and_then(|v| v.as_str());
-            let mut guard = state.engine.write().unwrap_or_else(|e| e.into_inner());
-            let Some(engine) = guard.as_mut() else {
-                transport.send_error(id, -32000, "Workspace not initialized");
-                return;
-            };
-            match engine.did_change_file(file_path, content) {
-                Ok((updated, ms)) => {
-                    transport.send_response(
-                        id,
-                        json!({
-                            "updatedSymbols": updated,
-                            "elapsedMs": ms,
-                        }),
-                    );
+            let content = params
+                .get("content")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let st = state.clone();
+            let tr = transport.clone();
+            state.enqueue_mutation(move || {
+                if st.take_cancelled(&id) {
+                    tr.send_error(id, -32800, "Request cancelled");
+                    return;
                 }
-                Err(e) => transport.send_error(id, -32001, &e),
-            }
+                let mut guard = st.engine.write().unwrap_or_else(|e| e.into_inner());
+                let Some(engine) = guard.as_mut() else {
+                    tr.send_error(id, -32000, "Workspace not initialized");
+                    return;
+                };
+                match engine.did_change_file(&file_path, content.as_deref()) {
+                    Ok((updated, ms)) => {
+                        tr.send_response(
+                            id,
+                            json!({
+                                "updatedSymbols": updated,
+                                "elapsedMs": ms,
+                            }),
+                        );
+                    }
+                    Err(e) => tr.send_error(id, -32001, &e),
+                }
+            });
         }
         "workspace/didCreateFile" => {
-            let Some(file_path) = params.get("filePath").and_then(|v| v.as_str()) else {
+            let Some(file_path) = params
+                .get("filePath")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+            else {
                 transport.send_error(id, -32602, "Missing filePath");
                 return;
             };
-            let mut guard = state.engine.write().unwrap_or_else(|e| e.into_inner());
-            let Some(engine) = guard.as_mut() else {
-                transport.send_error(id, -32000, "Workspace not initialized");
-                return;
-            };
-            match engine.did_create_file(file_path) {
-                Ok((updated, ms)) => {
-                    transport.send_response(
-                        id,
-                        json!({
-                            "updatedSymbols": updated,
-                            "elapsedMs": ms,
-                        }),
-                    );
+            let st = state.clone();
+            let tr = transport.clone();
+            state.enqueue_mutation(move || {
+                if st.take_cancelled(&id) {
+                    tr.send_error(id, -32800, "Request cancelled");
+                    return;
                 }
-                Err(e) => transport.send_error(id, -32001, &e),
-            }
+                let mut guard = st.engine.write().unwrap_or_else(|e| e.into_inner());
+                let Some(engine) = guard.as_mut() else {
+                    tr.send_error(id, -32000, "Workspace not initialized");
+                    return;
+                };
+                match engine.did_create_file(&file_path) {
+                    Ok((updated, ms)) => {
+                        tr.send_response(
+                            id,
+                            json!({
+                                "updatedSymbols": updated,
+                                "elapsedMs": ms,
+                            }),
+                        );
+                    }
+                    Err(e) => tr.send_error(id, -32001, &e),
+                }
+            });
         }
         "workspace/didDeleteFile" => {
-            let Some(file_path) = params.get("filePath").and_then(|v| v.as_str()) else {
+            let Some(file_path) = params
+                .get("filePath")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+            else {
                 transport.send_error(id, -32602, "Missing filePath");
                 return;
             };
-            let mut guard = state.engine.write().unwrap_or_else(|e| e.into_inner());
-            let Some(engine) = guard.as_mut() else {
-                transport.send_error(id, -32000, "Workspace not initialized");
-                return;
-            };
-            match engine.did_delete_file(file_path) {
-                Ok((updated, ms)) => {
-                    transport.send_response(
-                        id,
-                        json!({
-                            "updatedSymbols": updated,
-                            "elapsedMs": ms,
-                        }),
-                    );
+            let st = state.clone();
+            let tr = transport.clone();
+            state.enqueue_mutation(move || {
+                if st.take_cancelled(&id) {
+                    tr.send_error(id, -32800, "Request cancelled");
+                    return;
                 }
-                Err(e) => transport.send_error(id, -32001, &e),
-            }
+                let mut guard = st.engine.write().unwrap_or_else(|e| e.into_inner());
+                let Some(engine) = guard.as_mut() else {
+                    tr.send_error(id, -32000, "Workspace not initialized");
+                    return;
+                };
+                match engine.did_delete_file(&file_path) {
+                    Ok((updated, ms)) => {
+                        tr.send_response(
+                            id,
+                            json!({
+                                "updatedSymbols": updated,
+                                "elapsedMs": ms,
+                            }),
+                        );
+                    }
+                    Err(e) => tr.send_error(id, -32001, &e),
+                }
+            });
         }
         "workspace/switchTarget" => {
             let Some(target_name) = params.get("targetName").and_then(|v| v.as_str()).map(|s| s.to_string()) else {
                 transport.send_error(id, -32602, "Missing targetName");
                 return;
             };
+            let (gen, cancel_token) = state.begin_new_init_generation();
+            state.indexing.store(true, Ordering::SeqCst);
             let st_bg = state.clone();
             let tr_bg = transport.clone();
             thread::spawn(move || {
-                let mut guard = st_bg.engine.write().unwrap_or_else(|e| e.into_inner());
-                let Some(engine) = guard.as_mut() else {
-                    tr_bg.send_error(id, -32000, "Workspace not initialized");
-                    return;
+                // Clone model/cache_dir under brief read lock so readers are not blocked during rebuild
+                let prep: Result<(flowsight_core::types::WorkspaceProjectModel, PathBuf), String> = {
+                    let guard = st_bg.engine.read().unwrap_or_else(|e| e.into_inner());
+                    let Some(engine) = guard.as_ref() else {
+                        tr_bg.send_error(id, -32000, "Workspace not initialized");
+                        return;
+                    };
+                    engine.flush_cache();
+                    let mut m = engine.model.clone();
+                    match m.targets.iter().position(|t| t.name == target_name) {
+                        Some(idx) => {
+                            m.active_target_index = idx;
+                            Ok((m, engine.cache_dir.clone()))
+                        }
+                        None => Err(format!("Target not found: {}", target_name)),
+                    }
                 };
-                match engine.switch_target(&target_name) {
-                    Ok(ready) => {
+                let (model, cache_dir) = match prep {
+                    Ok(v) => v,
+                    Err(e) => {
+                        st_bg.indexing.store(false, Ordering::SeqCst);
+                        tr_bg.send_error(id, -32001, &e);
+                        return;
+                    }
+                };
+                let tr_prog = tr_bg.clone();
+                let st_prog = st_bg.clone();
+                let built = WorkspaceEngine::build_from_model_cancellable(
+                    model,
+                    cache_dir,
+                    &cancel_token,
+                    |prog| {
+                        if !cancel_token.load(Ordering::Relaxed)
+                            && st_prog.init_generation.load(Ordering::SeqCst) == gen
+                        {
+                            tr_prog.send_notification(
+                                "flowsight/indexProgress",
+                                serde_json::to_value(prog).unwrap_or(Value::Null),
+                            );
+                        }
+                    },
+                );
+                if let Some((new_engine, ready)) = built {
+                    if !cancel_token.load(Ordering::SeqCst)
+                        && st_bg.init_generation.load(Ordering::SeqCst) == gen
+                    {
+                        let mut guard = st_bg.engine.write().unwrap_or_else(|e| e.into_inner());
+                        *guard = Some(new_engine);
+                        st_bg.indexing.store(false, Ordering::SeqCst);
                         tr_bg.send_notification(
                             "flowsight/indexReady",
                             serde_json::to_value(&ready).unwrap_or(Value::Null),
                         );
                         tr_bg.send_response(id, serde_json::to_value(ready).unwrap_or(Value::Null));
+                    } else {
+                        tr_bg.send_error(id, -32800, "Target switch superseded");
                     }
-                    Err(e) => tr_bg.send_error(id, -32001, &e),
+                } else {
+                    tr_bg.send_error(id, -32800, "Target switch cancelled");
                 }
             });
         }
@@ -359,30 +504,39 @@ pub fn handle_request(
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from);
-            let guard = state.engine.read().unwrap_or_else(|e| e.into_inner());
-            let Some(engine) = guard.as_ref() else {
-                transport.send_error(id, -32000, "Workspace not initialized");
-                return;
-            };
-            match engine.synthesize_cdb_with_driver(out_dir.as_deref()) {
-                Ok((p, entry_count, compiler_driver, query_driver)) => {
-                    let cdb_dir = p
-                        .parent()
-                        .map(|d| d.to_string_lossy().replace('\\', "/"))
-                        .unwrap_or_default();
-                    transport.send_response(
-                        id,
-                        json!({
-                            "compileCommandsPath": p.to_string_lossy().replace('\\', "/"),
-                            "compileCommandsDir": cdb_dir,
-                            "entryCount": entry_count,
-                            "compilerDriver": compiler_driver,
-                            "queryDriver": query_driver,
-                        }),
-                    );
+            let st = state.clone();
+            let tr = transport.clone();
+            thread::spawn(move || {
+                let _slot_guard = ReadSlotGuard::acquire(st.read_slots.clone());
+                if st.take_cancelled(&id) {
+                    tr.send_error(id, -32800, "Request cancelled");
+                    return;
                 }
-                Err(e) => transport.send_error(id, -32001, &e),
-            }
+                let guard = st.engine.read().unwrap_or_else(|e| e.into_inner());
+                let Some(engine) = guard.as_ref() else {
+                    tr.send_error(id, -32000, "Workspace not initialized");
+                    return;
+                };
+                match engine.synthesize_cdb_with_driver(out_dir.as_deref()) {
+                    Ok((p, entry_count, compiler_driver, query_driver)) => {
+                        let cdb_dir = p
+                            .parent()
+                            .map(|d| d.to_string_lossy().replace('\\', "/"))
+                            .unwrap_or_default();
+                        tr.send_response(
+                            id,
+                            json!({
+                                "compileCommandsPath": p.to_string_lossy().replace('\\', "/"),
+                                "compileCommandsDir": cdb_dir,
+                                "entryCount": entry_count,
+                                "compilerDriver": compiler_driver,
+                                "queryDriver": query_driver,
+                            }),
+                        );
+                    }
+                    Err(e) => tr.send_error(id, -32001, &e),
+                }
+            });
         }
         "graph/resolveAtCursor" => {
             let Some(file_path) = params.get("filePath").and_then(|v| v.as_str()).map(|s| s.to_string()) else {
@@ -397,37 +551,54 @@ pub fn handle_request(
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string());
 
-            // Fast read-lock path first; only upgrade to write-lock if file needs lazy indexing
-            let needs_lazy_index = {
-                let guard = state.engine.read().unwrap_or_else(|e| e.into_inner());
-                let Some(engine) = guard.as_ref() else {
-                    transport.send_response(
-                        id,
-                        json!({ "focusSymbol": null, "matchedBy": "INDEXING", "entityKind": "NONE" }),
-                    );
-                    return;
-                };
-                let res = engine.resolve_at_cursor_with_word(&file_path, line, col, word.as_deref());
-                if res.matched_by != "NO_FILE_INDEX" {
-                    transport.send_response(id, serde_json::to_value(res).unwrap_or(Value::Null));
+            let st = state.clone();
+            let tr = transport.clone();
+            thread::spawn(move || {
+                let _slot_guard = ReadSlotGuard::acquire(st.read_slots.clone());
+                if st.take_cancelled(&id) {
+                    tr.send_error(id, -32800, "Request cancelled");
                     return;
                 }
-                true
-            };
-
-            if needs_lazy_index {
-                let mut guard = state.engine.write().unwrap_or_else(|e| e.into_inner());
-                let Some(engine) = guard.as_mut() else {
-                    transport.send_response(
-                        id,
-                        json!({ "focusSymbol": null, "matchedBy": "INDEXING", "entityKind": "NONE" }),
-                    );
-                    return;
+                // Fast read-lock path first; only escalate to mutation worker if file needs lazy indexing
+                let needs_lazy_index = {
+                    let guard = st.engine.read().unwrap_or_else(|e| e.into_inner());
+                    let Some(engine) = guard.as_ref() else {
+                        tr.send_response(
+                            id,
+                            json!({ "focusSymbol": null, "matchedBy": "INDEXING", "entityKind": "NONE" }),
+                        );
+                        return;
+                    };
+                    let res = engine.resolve_at_cursor_with_word(&file_path, line, col, word.as_deref());
+                    if res.matched_by != "NO_FILE_INDEX" {
+                        tr.send_response(id, serde_json::to_value(res).unwrap_or(Value::Null));
+                        return;
+                    }
+                    true
                 };
-                let _ = engine.ensure_file_indexed(&file_path);
-                let res = engine.resolve_at_cursor_with_word(&file_path, line, col, word.as_deref());
-                transport.send_response(id, serde_json::to_value(res).unwrap_or(Value::Null));
-            }
+
+                if needs_lazy_index {
+                    let st_mut = st.clone();
+                    let tr_mut = tr.clone();
+                    st.enqueue_mutation(move || {
+                        if st_mut.take_cancelled(&id) {
+                            tr_mut.send_error(id, -32800, "Request cancelled");
+                            return;
+                        }
+                        let mut guard = st_mut.engine.write().unwrap_or_else(|e| e.into_inner());
+                        let Some(engine) = guard.as_mut() else {
+                            tr_mut.send_response(
+                                id,
+                                json!({ "focusSymbol": null, "matchedBy": "INDEXING", "entityKind": "NONE" }),
+                            );
+                            return;
+                        };
+                        let _ = engine.ensure_file_indexed(&file_path);
+                        let res = engine.resolve_at_cursor_with_word(&file_path, line, col, word.as_deref());
+                        tr_mut.send_response(id, serde_json::to_value(res).unwrap_or(Value::Null));
+                    });
+                }
+            });
         }
         // Concurrent read-only RPCs dispatched on lightweight threads with RwLock read guards
         "graph/getButterflySlice"
@@ -454,7 +625,16 @@ pub fn handle_request(
             });
         }
         "shutdown" => {
-            let engine_to_drop = state.engine.write().ok().and_then(|mut guard| guard.take());
+            state.cancel_active_init();
+            let deadline = Instant::now() + Duration::from_millis(300);
+            let mut engine_to_drop = None;
+            while Instant::now() < deadline {
+                if let Ok(mut guard) = state.engine.try_write() {
+                    engine_to_drop = guard.take();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
             if let Some(engine) = engine_to_drop {
                 engine.flush_cache();
                 drop(engine);

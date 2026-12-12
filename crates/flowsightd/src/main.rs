@@ -57,14 +57,17 @@ fn main() {
     loop {
         match read_framed_message(&mut reader) {
             Ok(Some(msg)) => {
+                let id = msg.get("id").cloned().unwrap_or(Value::Null);
                 let Some(method) = msg
                     .get("method")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string())
                 else {
+                    if !id.is_null() {
+                        transport.send_error(id, -32600, "Invalid Request: missing method");
+                    }
                     continue;
                 };
-                let id = msg.get("id").cloned().unwrap_or(Value::Null);
                 let params = msg.get("params").cloned().unwrap_or(Value::Null);
                 handle_request(state.clone(), transport.clone(), id, &method, params);
             }
