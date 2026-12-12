@@ -208,6 +208,7 @@ export interface HoverInfoDto {
   kind: string;
   title: string;
   markdown: string;
+  symbolId?: string;
 }
 
 export interface CursorResolveResponse {

@@ -154,7 +154,14 @@ export class EditorSyncManager
     const enabled = vscode.workspace
       .getConfiguration("flowsight")
       .get<boolean>("enableHoverInfo", true);
-    if (!enabled || token?.isCancellationRequested || !["c", "cpp"].includes(document.languageId)) {
+    if (
+      !enabled ||
+      token?.isCancellationRequested ||
+      !(
+        ["c", "cpp", "objective-c", "objective-cpp"].includes(document.languageId) ||
+        /\.(c|cc|cpp|cxx|h|hh|hpp|hxx|inl)$/i.test(document.fileName)
+      )
+    ) {
       return null;
     }
     const wordRange = document.getWordRangeAtPosition(position, /[A-Za-z_][A-Za-z0-9_]*/);
@@ -181,11 +188,21 @@ export class EditorSyncManager
       }
       let content = info.markdown;
       if (info.kind === "FUNCTION") {
-        content += `\n\n[⚡ 打开关系图](command:flowsight.toggleLiveRelation) · [🧭 打开全景台 Studio](command:flowsight.openStudio)`;
+        if (info.symbolId) {
+          const openGraphArgs = encodeURIComponent(JSON.stringify([info.symbolId]));
+          const openStudioArgs = encodeURIComponent(JSON.stringify([info.symbolId, true]));
+          content += `\n\n[⚡ 打开关系图](command:flowsight.openSymbolInGraph?${openGraphArgs}) · [🧭 打开全景台 Studio](command:flowsight.openSymbolInGraph?${openStudioArgs})`;
+        } else {
+          content += `\n\n[⚡ 打开关系图](command:flowsight.showRelationAtCursor) · [🧭 打开全景台 Studio](command:flowsight.openStudio)`;
+        }
       }
       const md = new vscode.MarkdownString(content);
       md.isTrusted = {
-        enabledCommands: ["flowsight.toggleLiveRelation", "flowsight.openStudio"],
+        enabledCommands: [
+          "flowsight.openSymbolInGraph",
+          "flowsight.showRelationAtCursor",
+          "flowsight.openStudio",
+        ],
       };
       return new vscode.Hover(md, wordRange);
     } catch {

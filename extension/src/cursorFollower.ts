@@ -33,6 +33,31 @@ const STUDIO_POSITIONS_STORAGE_KEY = "flowsight.studioManualPositions.v1";
 const STUDIO_BUDGET_STORAGE_KEY = "flowsight.studioBudgetOverride.v1";
 const EXCLUDED_DIRS_STORAGE_KEY = "flowsight.excludedDirs.v1";
 
+import { isCppFileOrLanguage, pickIdentifierFromSelection } from "./cursorHelpers";
+
+export function isCppDocument(doc: vscode.TextDocument): boolean {
+  return isCppFileOrLanguage(doc.languageId, doc.fileName);
+}
+
+export function extractCursorTarget(editor: vscode.TextEditor): {
+  pos: vscode.Position;
+  wordAtCursor: string | undefined;
+} {
+  const sel = editor.selection;
+  if (!sel.isEmpty && sel.start.line === sel.end.line) {
+    const selectedIdent = pickIdentifierFromSelection(editor.document.getText(sel));
+    if (selectedIdent) {
+      return { pos: sel.start, wordAtCursor: selectedIdent };
+    }
+  }
+  const pos = sel.active;
+  const wordRange = editor.document.getWordRangeAtPosition(pos, /[A-Za-z_][A-Za-z0-9_]*/);
+  return {
+    pos,
+    wordAtCursor: wordRange ? editor.document.getText(wordRange) : undefined,
+  };
+}
+
 export class RelationViewController
   implements vscode.WebviewViewProvider, vscode.WebviewPanelSerializer, vscode.Disposable
 {
@@ -118,6 +143,9 @@ export class RelationViewController
     this.disposables.push(
       vscode.window.onDidChangeTextEditorSelection((ev) => {
         this.onSelectionChanged(ev);
+      }),
+      vscode.window.onDidChangeActiveTextEditor((editor) => {
+        this.onActiveEditorChanged(editor);
       })
     );
   }
@@ -231,6 +259,7 @@ export class RelationViewController
   }
 
   public async openSideSplit(): Promise<void> {
+    const active = vscode.window.activeTextEditor;
     if (this.sidePanel) {
       this.sidePanel.reveal(vscode.ViewColumn.Beside, true);
     } else {
@@ -247,8 +276,7 @@ export class RelationViewController
       this.bindSidePanel(panel);
     }
 
-    const active = vscode.window.activeTextEditor;
-    if (active && this.isCppDoc(active.document) && !this.currentFocusId) {
+    if (active && this.isCppDoc(active.document) && (!this.locked || !this.currentSlice)) {
       await this.resolveEditorCursor(active);
     } else {
       this.postState();
@@ -256,13 +284,30 @@ export class RelationViewController
   }
 
   public async dockBottom(): Promise<void> {
+    const active = vscode.window.activeTextEditor;
     if (this.sidePanel) {
       this.sidePanel.dispose();
       this.sidePanel = null;
       this.sidePanelReady = false;
     }
     await vscode.commands.executeCommand("flowsight.bottomRelationView.focus");
-    this.postState();
+    if (active && this.isCppDoc(active.document) && (!this.locked || !this.currentSlice)) {
+      await this.resolveEditorCursor(active);
+    } else {
+      this.postState();
+    }
+  }
+
+  public async showRelationAtCursor(): Promise<void> {
+    const active = vscode.window.activeTextEditor;
+    await this.ensureViewVisible();
+    this.uiMode = "LIVE_BUTTERFLY";
+    this.suppressFollowUntil = 0;
+    if (active && this.isCppDoc(active.document)) {
+      await this.resolveEditorCursor(active, { force: true });
+    } else {
+      this.postState();
+    }
   }
 
   public resolveWebviewView(webviewView: vscode.WebviewView): void {
@@ -351,10 +396,32 @@ export class RelationViewController
   }
 
   public async openStudioFromCurrent(): Promise<void> {
+    const active = vscode.window.activeTextEditor;
     await this.ensureViewVisible();
     this.uiMode = "STUDIO";
     this.activeEntityKind = "FUNCTION";
-    const targetId = this.currentFocusId;
+    let targetId = this.currentFocusId;
+    if (active && this.isCppDoc(active.document)) {
+      try {
+        const { pos, wordAtCursor } = extractCursorTarget(active);
+        const res = await this.daemon.request<CursorResolveResponse>(
+          "graph/resolveAtCursor",
+          {
+            filePath: active.document.uri.fsPath,
+            line1Based: pos.line + 1,
+            column0Based: pos.character,
+            wordAtCursor,
+          },
+          5000
+        );
+        if (res?.focusSymbol?.id) {
+          targetId = res.focusSymbol.id;
+          this.currentFocusId = targetId;
+        }
+      } catch {
+        // fall back to existing currentFocusId
+      }
+    }
     if (targetId) {
       await this.loadStudioChain(targetId);
     } else {
@@ -391,7 +458,31 @@ export class RelationViewController
   }
 
   private isCppDoc(doc: vscode.TextDocument): boolean {
-    return doc.languageId === "c" || doc.languageId === "cpp";
+    return isCppDocument(doc);
+  }
+
+  private onActiveEditorChanged(editor: vscode.TextEditor | undefined): void {
+    if (!editor || this.locked || this.uiMode !== "LIVE_BUTTERFLY") {
+      return;
+    }
+    if (Date.now() < this.suppressFollowUntil) {
+      return;
+    }
+    if (!this.isViewVisible()) {
+      return;
+    }
+    if (!this.isCppDoc(editor.document)) {
+      return;
+    }
+    const debounceMs = vscode.workspace
+      .getConfiguration("flowsight")
+      .get<number>("followCursorDebounceMs", 120);
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+    }
+    this.debounceTimer = setTimeout(() => {
+      void this.resolveEditorCursor(editor);
+    }, debounceMs);
   }
 
   private onSelectionChanged(ev: vscode.TextEditorSelectionChangeEvent): void {
@@ -420,11 +511,12 @@ export class RelationViewController
     }, debounceMs);
   }
 
-  private async resolveEditorCursor(editor: vscode.TextEditor): Promise<void> {
+  private async resolveEditorCursor(
+    editor: vscode.TextEditor,
+    opts?: { force?: boolean }
+  ): Promise<void> {
     const seq = ++this.cursorReqSeq;
-    const pos = editor.selection.active;
-    const wordRange = editor.document.getWordRangeAtPosition(pos, /[A-Za-z_][A-Za-z0-9_]*/);
-    const wordAtCursor = wordRange ? editor.document.getText(wordRange) : undefined;
+    const { pos, wordAtCursor } = extractCursorTarget(editor);
     try {
       const res = await this.daemon.request<CursorResolveResponse>(
         "graph/resolveAtCursor",
@@ -434,7 +526,7 @@ export class RelationViewController
           column0Based: pos.character,
           wordAtCursor,
         },
-        1500
+        5000
       );
       if (seq !== this.cursorReqSeq) return;
       if (res?.entityKind === "GLOBAL_VAR" && res.globalVarInfo) {
@@ -481,7 +573,7 @@ export class RelationViewController
         this.typeLayoutInfo = null;
         let targetId = res.focusSymbol.id;
         if (
-          res.matchedBy === "CALL_SITE" &&
+          (res.matchedBy === "CALL_SITE" || res.matchedBy === "SYMBOL_REF") &&
           res.focusSymbol.candidates &&
           res.focusSymbol.candidates.length > 1
         ) {
@@ -500,13 +592,21 @@ export class RelationViewController
         }
         this.currentEnclosingId = res.enclosingSymbol?.id ?? null;
         this.currentMatchedBy = res.matchedBy;
-        if (targetId !== this.currentFocusId) {
+        if (opts?.force || targetId !== this.currentFocusId || !this.currentSlice) {
           this.upstreamDepth = 1;
           this.downstreamDepth = 2;
-          await this.focusSymbol(targetId, true);
+          await this.focusSymbol(targetId, targetId !== this.currentFocusId);
         } else {
           this.postState();
         }
+      } else if (opts?.force) {
+        this.postState();
+        vscode.window.setStatusBarMessage(
+          wordAtCursor
+            ? `FlowSight: 未在索引中找到符号 "${wordAtCursor}" 的调用关系`
+            : "FlowSight: 请将光标放到函数名、调用语句或变量上",
+          3000
+        );
       }
     } catch {
       // ignore transient resolution errors while indexing
@@ -524,11 +624,7 @@ export class RelationViewController
     try {
       const cfg = vscode.workspace.getConfiguration("flowsight");
       const rawNoise = cfg.get<string[]>("noiseFilterPatterns", []);
-      const preSliceNoise = this.hideNoiseEnabled
-        ? rawNoise
-            .map((p) => p.replace(/^\^/, "").replace(/\$$/, "").replace(/\.\*$/, ""))
-            .filter((p) => p.length >= 2 && !/[\\()[\]|?+*]/.test(p))
-        : [];
+      const preSliceNoise = this.hideNoiseEnabled ? rawNoise.filter((p) => p.trim().length > 0) : [];
       const slice = await this.daemon.request<ButterflySliceResponse>(
         "graph/getButterflySlice",
         {
@@ -739,6 +835,12 @@ export class RelationViewController
         const preset = this.pendingPresetPath;
         this.pendingPresetPath = null;
         this.postMessage({ type: "PRESET_PATH_ENDPOINT", role: preset.role, symbol: preset.symbol });
+      }
+      if (!this.currentSlice && !this.locked && this.uiMode === "LIVE_BUTTERFLY") {
+        const active = vscode.window.activeTextEditor;
+        if (active && this.isCppDoc(active.document)) {
+          void this.resolveEditorCursor(active);
+        }
       }
       return;
     }

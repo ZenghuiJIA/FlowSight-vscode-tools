@@ -668,6 +668,8 @@ pub struct HoverInfoDto {
     pub kind: String,
     pub title: String,
     pub markdown: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

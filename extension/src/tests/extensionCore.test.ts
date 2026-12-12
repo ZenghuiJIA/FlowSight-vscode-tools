@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { encodeRpcFrame, extractFramesFromChunks } from "../rpcFraming";
+import { isCppFileOrLanguage, pickIdentifierFromSelection } from "../cursorHelpers";
 
 test("extractFramesFromChunks handles split chunks, coalesced frames, and multibyte UTF-8", () => {
   const f1 = encodeRpcFrame({ jsonrpc: "2.0", id: 1, result: { label: "中文函数名" } });
@@ -46,4 +47,17 @@ test("extractFramesFromChunks survives malformed JSON and invalid headers", () =
   assert.equal(res.errors.length, 1);
   assert.equal(res.messages.length, 1);
   assert.deepEqual(res.messages[0], { jsonrpc: "2.0", id: 9, result: { ok: true } });
+});
+
+test("cursorHelpers recognizes headers and extracts selected identifiers", () => {
+  assert.equal(isCppFileOrLanguage("c", "main.c"), true);
+  assert.equal(isCppFileOrLanguage("cpp", "driver.hpp"), true);
+  assert.equal(isCppFileOrLanguage("objective-c", "uart.h"), true);
+  assert.equal(isCppFileOrLanguage("plaintext", "include/board.h"), true);
+  assert.equal(isCppFileOrLanguage("plaintext", "README.md"), false);
+
+  assert.equal(pickIdentifierFromSelection(" uart_init "), "uart_init");
+  assert.equal(pickIdentifierFromSelection("_HAL_GPIO_Init2"), "_HAL_GPIO_Init2");
+  assert.equal(pickIdentifierFromSelection("uart_init(void)"), undefined);
+  assert.equal(pickIdentifierFromSelection("   "), undefined);
 });

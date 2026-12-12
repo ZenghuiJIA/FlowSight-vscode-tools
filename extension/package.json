@@ -76,6 +76,11 @@
     },
     "commands": [
       {
+        "command": "flowsight.showRelationAtCursor",
+        "title": "FlowSight: View Call Relation at Cursor (Source Insight)",
+        "icon": "$(type-hierarchy-sub)"
+      },
+      {
         "command": "flowsight.toggleLiveRelation",
         "title": "FlowSight: Toggle Live Relation Graph (Side Split)",
         "icon": "$(type-hierarchy-sub)"
@@ -161,8 +166,8 @@
     "menus": {
       "editor/title": [
         {
-          "command": "flowsight.toggleLiveRelation",
-          "when": "editorLangId == c || editorLangId == cpp",
+          "command": "flowsight.showRelationAtCursor",
+          "when": "editorLangId == c || editorLangId == cpp || editorLangId == objective-c || editorLangId == objective-cpp || resourceExtname == .h || resourceExtname == .hpp || resourceExtname == .hh || resourceExtname == .hxx || resourceExtname == .inl",
           "group": "navigation"
         }
       ],
@@ -212,32 +217,37 @@
       ],
       "editor/context": [
         {
-          "command": "flowsight.toggleLiveRelation",
-          "when": "editorLangId == c || editorLangId == cpp",
-          "group": "navigation"
+          "command": "flowsight.showRelationAtCursor",
+          "when": "editorLangId == c || editorLangId == cpp || editorLangId == objective-c || editorLangId == objective-cpp || resourceExtname == .h || resourceExtname == .hpp || resourceExtname == .hh || resourceExtname == .hxx || resourceExtname == .inl",
+          "group": "navigation@1"
         },
         {
           "command": "flowsight.openStudio",
-          "when": "editorLangId == c || editorLangId == cpp",
-          "group": "navigation"
+          "when": "editorLangId == c || editorLangId == cpp || editorLangId == objective-c || editorLangId == objective-cpp || resourceExtname == .h || resourceExtname == .hpp || resourceExtname == .hh || resourceExtname == .hxx || resourceExtname == .inl",
+          "group": "navigation@2"
         },
         {
           "command": "flowsight.setPathStart",
-          "when": "editorLangId == c || editorLangId == cpp",
+          "when": "editorLangId == c || editorLangId == cpp || editorLangId == objective-c || editorLangId == objective-cpp || resourceExtname == .h || resourceExtname == .hpp || resourceExtname == .hh || resourceExtname == .hxx || resourceExtname == .inl",
           "group": "flowsight_path@1"
         },
         {
           "command": "flowsight.setPathEnd",
-          "when": "editorLangId == c || editorLangId == cpp",
+          "when": "editorLangId == c || editorLangId == cpp || editorLangId == objective-c || editorLangId == objective-cpp || resourceExtname == .h || resourceExtname == .hpp || resourceExtname == .hh || resourceExtname == .hxx || resourceExtname == .inl",
           "group": "flowsight_path@2"
         }
       ]
     },
     "keybindings": [
       {
+        "command": "flowsight.showRelationAtCursor",
+        "key": "alt+shift+r",
+        "when": "(editorLangId == c || editorLangId == cpp || editorLangId == objective-c || editorLangId == objective-cpp || resourceExtname == .h || resourceExtname == .hpp || resourceExtname == .hh || resourceExtname == .hxx || resourceExtname == .inl) && !findInputFocussed"
+      },
+      {
         "command": "flowsight.toggleLiveRelation",
         "key": "alt+r",
-        "when": "(editorLangId == c || editorLangId == cpp || activeWebviewPanelId == 'flowsight.liveRelation' || focusedView == 'flowsight.bottomRelationView') && !findInputFocussed"
+        "when": "(editorLangId == c || editorLangId == cpp || editorLangId == objective-c || editorLangId == objective-cpp || resourceExtname == .h || resourceExtname == .hpp || activeWebviewPanelId == 'flowsight.liveRelation' || focusedView == 'flowsight.bottomRelationView') && !findInputFocussed"
       },
       {
         "command": "flowsight.toggleLock",

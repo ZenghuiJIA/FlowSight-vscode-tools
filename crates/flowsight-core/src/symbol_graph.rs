@@ -28,6 +28,7 @@ pub struct SymbolGraph {
     pub incoming: HashMap<String, Vec<String>>,
     pub file_to_symbols: HashMap<String, Vec<String>>,
     pub file_includes_resolved: HashMap<String, Vec<String>>,
+    indexed_files: HashSet<String>,
     pub type_map: HashMap<String, TypeDefSummary>,
     pub const_map: HashMap<String, i64>,
     pub globals_by_name: HashMap<String, GlobalVarSummary>,
@@ -113,6 +114,7 @@ impl SymbolGraph {
         }
 
         // 2. Build resolved #include graph for Header-Contract disambiguation & porting closure
+        let indexed_files: HashSet<String> = summaries.keys().cloned().collect();
         let file_includes_resolved = resolve_include_graph(model, summaries);
 
         // Build header declarations index: header_rel -> set of declared function names
@@ -1124,6 +1126,7 @@ impl SymbolGraph {
             incoming,
             file_to_symbols,
             file_includes_resolved,
+            indexed_files,
             type_map,
             const_map,
             globals_by_name,
@@ -1271,6 +1274,7 @@ impl SymbolGraph {
         let mut new_direct_targets: HashSet<(String, String)> = HashSet::new();
 
         // Precompute transitive headers once for `rel_file`
+        self.indexed_files.insert(rel_file.to_string());
         let included_headers = collect_transitive_headers(rel_file, &self.file_includes_resolved);
         let abs_path_str = normalize_slash(&new_sum.abs_path);
 
@@ -2077,12 +2081,16 @@ impl SymbolGraph {
                 kind: "FUNCTION".to_string(),
                 title: target_node.name,
                 markdown: md,
+                symbol_id: Some(target_node.id),
             }
         };
 
         if let Some(focus_fn) = resolved.focus_symbol.clone() {
             if focus_fn.name == word
-                && matches!(resolved.matched_by.as_str(), "CALL_SITE" | "FUNCTION_HEADER")
+                && matches!(
+                    resolved.matched_by.as_str(),
+                    "CALL_SITE" | "FUNCTION_HEADER" | "SYMBOL_REF"
+                )
             {
                 return Some(build_func_hover(focus_fn));
             }
@@ -2131,6 +2139,7 @@ impl SymbolGraph {
                     kind: "TYPE_DEF".to_string(),
                     title: tl.name,
                     markdown: md,
+                    symbol_id: None,
                 });
             }
         }
@@ -2145,6 +2154,7 @@ impl SymbolGraph {
                         "**FlowSight 常量宏 `#define {}`**\n\n- 数值: `{}` (`0x{:X}`)\n",
                         word, val, val
                     ),
+                    symbol_id: None,
                 });
             }
         }
@@ -2179,6 +2189,7 @@ impl SymbolGraph {
                     kind: "GLOBAL_VAR".to_string(),
                     title: gv.name,
                     markdown: md,
+                    symbol_id: None,
                 });
             }
         }
@@ -2214,6 +2225,157 @@ impl SymbolGraph {
         self.resolve_at_cursor_with_word(abs_or_rel_file, line_1based, col_0based, None)
     }
 
+    fn resolve_function_symbol_by_word(
+        &self,
+        rel_file: &str,
+        word: &str,
+    ) -> Option<SymbolNodeDto> {
+        let w = word.trim();
+        if w.is_empty() || is_c_cpp_keyword(w) {
+            return None;
+        }
+        // 1. Same translation unit (including static functions in this file)
+        if let Some(tu_ids) = self.tu_name_lookup.get(&(rel_file.to_string(), w.to_string())) {
+            if let Some(best_id) = tu_ids
+                .iter()
+                .find(|id| !self.weak_ids.contains(*id) && self.nodes.contains_key(*id))
+                .or_else(|| tu_ids.iter().find(|id| self.nodes.contains_key(*id)))
+            {
+                if let Some(mut dto) = self.nodes.get(best_id).cloned() {
+                    if dto.candidates.is_empty() && tu_ids.len() > 1 {
+                        dto.candidates = tu_ids.clone();
+                    }
+                    return Some(dto);
+                }
+            }
+        }
+
+        // 2. Workspace-wide function lookup with header/include/stem locality ranking
+        let ids = self.name_to_ids.get(w)?;
+        if ids.is_empty() {
+            return None;
+        }
+        let included_headers = collect_transitive_headers(rel_file, &self.file_includes_resolved);
+        let rel_stem = Path::new(rel_file)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let rel_dir = Path::new(rel_file)
+            .parent()
+            .map(|p| normalize_slash(p))
+            .unwrap_or_default();
+
+        let mut best_id: Option<&String> = None;
+        let mut best_score: i32 = i32::MIN;
+        for id in ids {
+            let Some(node) = self.nodes.get(id) else {
+                continue;
+            };
+            let mut score: i32 = 0;
+            if node.file == rel_file {
+                score += 1000;
+            }
+            // Clicking a declaration in `foo.h`: boost `.c/.cpp` files that `#include "foo.h"`
+            if self
+                .file_includes_resolved
+                .get(&node.file)
+                .map(|incs| incs.iter().any(|h| h == rel_file))
+                .unwrap_or(false)
+            {
+                score += 400;
+            }
+            // Matching stem (e.g. `uart.h` <-> `uart.c`)
+            if !rel_stem.is_empty() {
+                let node_stem = Path::new(&node.file)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if node_stem == rel_stem {
+                    score += 300;
+                }
+            }
+            if included_headers.contains(&node.file) {
+                score += 250;
+            }
+            if !rel_dir.is_empty() {
+                let node_dir = Path::new(&node.file)
+                    .parent()
+                    .map(|p| normalize_slash(p))
+                    .unwrap_or_default();
+                if node_dir == rel_dir {
+                    score += 120;
+                }
+            }
+            if self.active_sources.contains(&node.file) {
+                score += 100;
+            }
+            if !self.weak_ids.contains(id) {
+                score += 50;
+            }
+            if !node.is_external {
+                score += 40;
+            }
+            if score > best_score {
+                best_score = score;
+                best_id = Some(id);
+            }
+        }
+
+        let chosen_id = best_id?;
+        let mut dto = self.nodes.get(chosen_id)?.clone();
+        if dto.candidates.is_empty() && ids.len() > 1 {
+            dto.candidates = ids.clone();
+        }
+        Some(dto)
+    }
+
+    /// Fallback symbol resolution by identifier when a file is outside the indexed workspace
+    /// (e.g. external SDK header opened via Go-to-Definition).
+    pub fn resolve_word_fallback(
+        &self,
+        abs_or_rel_file: &str,
+        word_at_cursor: &str,
+    ) -> Option<CursorResolveResponse> {
+        let rel = self.to_rel_path(abs_or_rel_file);
+        let w = word_at_cursor.trim();
+        if w.is_empty() || is_c_cpp_keyword(w) {
+            return None;
+        }
+        if let Some(fn_dto) = self.resolve_function_symbol_by_word(&rel, w) {
+            return Some(CursorResolveResponse {
+                focus_symbol: Some(fn_dto),
+                enclosing_symbol: None,
+                matched_by: "SYMBOL_REF".to_string(),
+                entity_kind: "FUNCTION".to_string(),
+                global_var_info: None,
+                type_layout_info: None,
+            });
+        }
+        if let Some(gv) = self.inspect_global_var(w) {
+            return Some(CursorResolveResponse {
+                focus_symbol: None,
+                enclosing_symbol: None,
+                matched_by: "GLOBAL_VAR".to_string(),
+                entity_kind: "GLOBAL_VAR".to_string(),
+                global_var_info: Some(gv),
+                type_layout_info: None,
+            });
+        }
+        if let Some(tl) = self.inspect_type_layout(w) {
+            return Some(CursorResolveResponse {
+                focus_symbol: None,
+                enclosing_symbol: None,
+                matched_by: "TYPE_DEF".to_string(),
+                entity_kind: "TYPE_DEF".to_string(),
+                global_var_info: None,
+                type_layout_info: Some(tl),
+            });
+        }
+        None
+    }
+
     pub fn resolve_at_cursor_with_word(
         &self,
         abs_or_rel_file: &str,
@@ -2222,7 +2384,9 @@ impl SymbolGraph {
         word_at_cursor: Option<&str>,
     ) -> CursorResolveResponse {
         let rel = self.to_rel_path(abs_or_rel_file);
-        let sym_ids_opt = self.file_to_symbols.get(&rel);
+        let is_indexed = self.indexed_files.contains(&rel)
+            || self.file_to_symbols.contains_key(&rel)
+            || self.header_decls.contains_key(&rel);
 
         let inspect_word = |word: &str, enc_dto: Option<SymbolNodeDto>| -> Option<CursorResolveResponse> {
             if let Some(gv) = self.inspect_global_var(word) {
@@ -2248,7 +2412,7 @@ impl SymbolGraph {
             None
         };
 
-        let Some(sym_ids) = sym_ids_opt else {
+        if !is_indexed {
             // Return NO_FILE_INDEX so flowsightd can trigger lazy `ensure_file_indexed` for unindexed files
             return CursorResolveResponse {
                 focus_symbol: None,
@@ -2258,7 +2422,16 @@ impl SymbolGraph {
                 global_var_info: None,
                 type_layout_info: None,
             };
-        };
+        }
+
+        let sym_ids: &[String] = self
+            .file_to_symbols
+            .get(&rel)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        let word_opt = word_at_cursor
+            .map(str::trim)
+            .filter(|w| !w.is_empty());
 
         // Find enclosing function
         let mut enclosing_id: Option<&String> = None;
@@ -2271,8 +2444,19 @@ impl SymbolGraph {
             }
         }
 
+        // Case 1: Outside any function body (e.g. `.h` function declaration, struct ops table, top-level macro)
         let Some(enc_sid) = enclosing_id else {
-            if let Some(w) = word_at_cursor {
+            if let Some(w) = word_opt {
+                if let Some(fn_dto) = self.resolve_function_symbol_by_word(&rel, w) {
+                    return CursorResolveResponse {
+                        focus_symbol: Some(fn_dto),
+                        enclosing_symbol: None,
+                        matched_by: "SYMBOL_REF".to_string(),
+                        entity_kind: "FUNCTION".to_string(),
+                        global_var_info: None,
+                        type_layout_info: None,
+                    };
+                }
                 if let Some(hit) = inspect_word(w, None) {
                     return hit;
                 }
@@ -2288,115 +2472,216 @@ impl SymbolGraph {
         };
 
         let enclosing_dto = self.nodes.get(enc_sid).cloned();
-
-        // If cursor is specifically on a global var or type name inside the function
-        // (and NOT on the function's own name, a call on this line, or a shadowing local/param)
-        if let Some(w) = word_at_cursor {
-            let is_own_name = enclosing_dto.as_ref().map(|n| n.name == w).unwrap_or(false);
-            let (is_call_on_line, is_local_or_param) = self
-                .func_meta
-                .get(enc_sid)
-                .map(|fm| {
-                    let on_call = fm
-                        .direct_calls
-                        .iter()
-                        .any(|dc| dc.line == line_1based && dc.callee == w)
-                        || fm.indirect_calls.iter().any(|ic| {
-                            ic.line == line_1based
-                                && (ic.receiver == w || ic.field.as_deref() == Some(w))
-                        });
-                    let local_shadow = fm.local_decls.iter().any(|l| l.name == w)
-                        || fm.params.iter().any(|p| p.name == w);
-                    (on_call, local_shadow)
+        let fm_opt = self.func_meta.get(enc_sid);
+        let is_own_name = word_opt
+            .and_then(|w| enclosing_dto.as_ref().map(|n| n.name == w))
+            .unwrap_or(false);
+        let is_local_or_param = word_opt
+            .and_then(|w| {
+                fm_opt.map(|fm| {
+                    fm.local_decls.iter().any(|l| l.name == w)
+                        || fm.params.iter().any(|p| p.name == w)
                 })
-                .unwrap_or((false, false));
-            if !is_own_name && !is_call_on_line && !is_local_or_param {
+            })
+            .unwrap_or(false);
+        let is_on_header_line = fm_opt
+            .map(|fm| line_1based == fm.line_start || line_1based == fm.name_line)
+            .unwrap_or(false);
+
+        // 2a. Function signature header / own name
+        if is_own_name
+            || (is_on_header_line
+                && word_opt
+                    .map(|w| is_c_cpp_keyword(w) || is_local_or_param)
+                    .unwrap_or(true))
+        {
+            return CursorResolveResponse {
+                focus_symbol: enclosing_dto,
+                enclosing_symbol: None,
+                matched_by: "FUNCTION_HEADER".to_string(),
+                entity_kind: "FUNCTION".to_string(),
+                global_var_info: None,
+                type_layout_info: None,
+            };
+        }
+
+        // 2b. Check outgoing edges from enclosing function whose call_site_line == line_1based
+        if !is_on_header_line {
+            if let Some(out_eids) = self.outgoing.get(enc_sid) {
+                let line_edges: Vec<&ResolvedEdge> = out_eids
+                    .iter()
+                    .filter_map(|eid| self.edges.get(eid))
+                    .filter(|e| e.call_site_line == Some(line_1based))
+                    .collect();
+
+                if !line_edges.is_empty() {
+                    if let Some(w) = word_opt {
+                        // When word_at_cursor is known, only pick a CALL_SITE edge if `w` actually
+                        // matches the call target (direct callee name or indirect receiver/field),
+                        // so clicking a callback argument (`register_cb(my_cb)`) or local var (`if (foo(x))`)
+                        // never gets hijacked by an unrelated call on the same line.
+                        let mut matched_edge: Option<&ResolvedEdge> = None;
+                        let mut best_dist = usize::MAX;
+                        for e in &line_edges {
+                            let target_name = self
+                                .nodes
+                                .get(&e.target)
+                                .map(|n| n.name.as_str())
+                                .unwrap_or("");
+                            if target_name == w {
+                                let mut dist = 1000usize;
+                                if let Some(fm) = fm_opt {
+                                    for dc in &fm.direct_calls {
+                                        if dc.line == line_1based && dc.callee == w {
+                                            let end_col = dc.col + dc.callee.len();
+                                            let d = if col_0based >= dc.col && col_0based <= end_col {
+                                                0
+                                            } else {
+                                                col_0based.abs_diff(dc.col)
+                                            };
+                                            if d < dist {
+                                                dist = d;
+                                            }
+                                        }
+                                    }
+                                }
+                                if dist < best_dist {
+                                    best_dist = dist;
+                                    matched_edge = Some(e);
+                                }
+                                continue;
+                            }
+                            if let Some(fm) = fm_opt {
+                                for ic in &fm.indirect_calls {
+                                    if ic.line == line_1based
+                                        && (ic.field.as_deref() == Some(w) || ic.receiver == w)
+                                    {
+                                        let span_len = ic.field.as_deref().unwrap_or(&ic.receiver).len();
+                                        let end_col = ic.col + span_len;
+                                        let d = if col_0based >= ic.col && col_0based <= end_col {
+                                            0
+                                        } else {
+                                            col_0based.abs_diff(ic.col)
+                                        };
+                                        if d < best_dist {
+                                            best_dist = d;
+                                            matched_edge = Some(e);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if let Some(edge) = matched_edge {
+                            if let Some(target_dto) = self.nodes.get(&edge.target).cloned() {
+                                return CursorResolveResponse {
+                                    focus_symbol: Some(target_dto),
+                                    enclosing_symbol: enclosing_dto,
+                                    matched_by: "CALL_SITE".to_string(),
+                                    entity_kind: "FUNCTION".to_string(),
+                                    global_var_info: None,
+                                    type_layout_info: None,
+                                };
+                            }
+                        }
+                    } else {
+                        // Legacy coordinate-only lookup (no wordAtCursor provided)
+                        let mut best_edge = line_edges[0];
+                        if let Some(fm) = fm_opt {
+                            let mut best_dist = usize::MAX;
+                            for e in &line_edges {
+                                let target_name = self
+                                    .nodes
+                                    .get(&e.target)
+                                    .map(|n| n.name.as_str())
+                                    .unwrap_or("");
+                                for dc in &fm.direct_calls {
+                                    if dc.line == line_1based && dc.callee == target_name {
+                                        let end_col = dc.col + dc.callee.len();
+                                        let dist = if col_0based >= dc.col && col_0based <= end_col {
+                                            0
+                                        } else {
+                                            col_0based.abs_diff(dc.col)
+                                        };
+                                        if dist < best_dist {
+                                            best_dist = dist;
+                                            best_edge = e;
+                                        }
+                                    }
+                                }
+                                for ic in &fm.indirect_calls {
+                                    if ic.line == line_1based {
+                                        let span_len =
+                                            ic.field.as_deref().unwrap_or(&ic.receiver).len();
+                                        let end_col = ic.col + span_len;
+                                        let dist = if col_0based >= ic.col && col_0based <= end_col {
+                                            0
+                                        } else {
+                                            col_0based.abs_diff(ic.col)
+                                        };
+                                        if dist < best_dist {
+                                            best_dist = dist;
+                                            best_edge = e;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if let Some(target_dto) = self.nodes.get(&best_edge.target).cloned() {
+                            return CursorResolveResponse {
+                                focus_symbol: Some(target_dto),
+                                enclosing_symbol: enclosing_dto,
+                                matched_by: "CALL_SITE".to_string(),
+                                entity_kind: "FUNCTION".to_string(),
+                                global_var_info: None,
+                                type_layout_info: None,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2c & 2d. Identifier inside function body: function reference (callback/fn-ptr/macro-call),
+        // then global variable or type layout (unless shadowed by local/param)
+        if let Some(w) = word_opt {
+            if !is_local_or_param {
+                if let Some(fn_dto) = self.resolve_function_symbol_by_word(&rel, w) {
+                    if fn_dto.id == *enc_sid {
+                        return CursorResolveResponse {
+                            focus_symbol: enclosing_dto,
+                            enclosing_symbol: None,
+                            matched_by: "ENCLOSING_FUNCTION".to_string(),
+                            entity_kind: "FUNCTION".to_string(),
+                            global_var_info: None,
+                            type_layout_info: None,
+                        };
+                    }
+                    return CursorResolveResponse {
+                        focus_symbol: Some(fn_dto),
+                        enclosing_symbol: enclosing_dto,
+                        matched_by: "SYMBOL_REF".to_string(),
+                        entity_kind: "FUNCTION".to_string(),
+                        global_var_info: None,
+                        type_layout_info: None,
+                    };
+                }
                 if let Some(hit) = inspect_word(w, enclosing_dto.clone()) {
                     return hit;
                 }
             }
         }
 
-        // Check outgoing edges from enclosing function whose call_site_line == line_1based
-        if let Some(out_eids) = self.outgoing.get(enc_sid) {
-            let line_edges: Vec<&ResolvedEdge> = out_eids
-                .iter()
-                .filter_map(|eid| self.edges.get(eid))
-                .filter(|e| e.call_site_line == Some(line_1based))
-                .collect();
-
-            if !line_edges.is_empty() {
-                if let Some(fm) = self.func_meta.get(enc_sid) {
-                    if line_1based == fm.line_start || line_1based == fm.name_line {
-                        return CursorResolveResponse {
-                            focus_symbol: enclosing_dto,
-                            enclosing_symbol: None,
-                            matched_by: "FUNCTION_HEADER".to_string(),
-                            entity_kind: "FUNCTION".to_string(),
-                            global_var_info: None,
-                            type_layout_info: None,
-                        };
-                    }
-                }
-
-                let mut best_edge = line_edges[0];
-                if let Some(fm) = self.func_meta.get(enc_sid) {
-                    let mut best_dist = usize::MAX;
-                    for e in &line_edges {
-                        let target_name = self
-                            .nodes
-                            .get(&e.target)
-                            .map(|n| n.name.as_str())
-                            .unwrap_or("");
-                        for dc in &fm.direct_calls {
-                            if dc.line == line_1based && dc.callee == target_name {
-                                let end_col = dc.col + dc.callee.len();
-                                let dist = if col_0based >= dc.col && col_0based <= end_col {
-                                    0
-                                } else {
-                                    col_0based.abs_diff(dc.col)
-                                };
-                                if dist < best_dist {
-                                    best_dist = dist;
-                                    best_edge = e;
-                                }
-                            }
-                        }
-                        for ic in &fm.indirect_calls {
-                            if ic.line == line_1based {
-                                let span_len = ic.field.as_deref().unwrap_or(&ic.receiver).len();
-                                let end_col = ic.col + span_len;
-                                let dist = if col_0based >= ic.col && col_0based <= end_col {
-                                    0
-                                } else {
-                                    col_0based.abs_diff(ic.col)
-                                };
-                                if dist < best_dist {
-                                    best_dist = dist;
-                                    best_edge = e;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if let Some(target_dto) = self.nodes.get(&best_edge.target).cloned() {
-                    return CursorResolveResponse {
-                        focus_symbol: Some(target_dto),
-                        enclosing_symbol: enclosing_dto,
-                        matched_by: "CALL_SITE".to_string(),
-                        entity_kind: "FUNCTION".to_string(),
-                        global_var_info: None,
-                        type_layout_info: None,
-                    };
-                }
-            }
-        }
-
+        // 2e. Fallback to enclosing function
         CursorResolveResponse {
             focus_symbol: enclosing_dto,
             enclosing_symbol: None,
-            matched_by: "ENCLOSING_FUNCTION".to_string(),
+            matched_by: if is_on_header_line {
+                "FUNCTION_HEADER".to_string()
+            } else {
+                "ENCLOSING_FUNCTION".to_string()
+            },
             entity_kind: "FUNCTION".to_string(),
             global_var_info: None,
             type_layout_info: None,
@@ -3736,4 +4021,99 @@ fn external_boundary_file(domain: DomainProfile, callee: &str) -> String {
         DomainProfile::EmbeddedMcu => "Drivers/HAL_or_OSAL_Boundary".to_string(),
         DomainProfile::GeneralCcpp => "<platform/system_api.h>".to_string(),
     }
+}
+
+fn is_c_cpp_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "if" | "else"
+            | "for"
+            | "while"
+            | "do"
+            | "switch"
+            | "case"
+            | "default"
+            | "break"
+            | "continue"
+            | "return"
+            | "goto"
+            | "sizeof"
+            | "typeof"
+            | "alignof"
+            | "offsetof"
+            | "struct"
+            | "union"
+            | "enum"
+            | "typedef"
+            | "static"
+            | "extern"
+            | "const"
+            | "volatile"
+            | "inline"
+            | "__inline"
+            | "__inline__"
+            | "register"
+            | "auto"
+            | "void"
+            | "char"
+            | "short"
+            | "int"
+            | "long"
+            | "float"
+            | "double"
+            | "signed"
+            | "unsigned"
+            | "bool"
+            | "_Bool"
+            | "true"
+            | "false"
+            | "nullptr"
+            | "NULL"
+            | "class"
+            | "public"
+            | "private"
+            | "protected"
+            | "virtual"
+            | "override"
+            | "final"
+            | "namespace"
+            | "using"
+            | "template"
+            | "typename"
+            | "new"
+            | "delete"
+            | "this"
+            | "try"
+            | "catch"
+            | "throw"
+            | "constexpr"
+            | "noexcept"
+            | "explicit"
+            | "friend"
+            | "mutable"
+            | "operator"
+            | "size_t"
+            | "ssize_t"
+            | "ptrdiff_t"
+            | "intptr_t"
+            | "uintptr_t"
+            | "uint8_t"
+            | "uint16_t"
+            | "uint32_t"
+            | "uint64_t"
+            | "int8_t"
+            | "int16_t"
+            | "int32_t"
+            | "int64_t"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "s8"
+            | "s16"
+            | "s32"
+            | "s64"
+            | "__attribute__"
+            | "defined"
+    )
 }

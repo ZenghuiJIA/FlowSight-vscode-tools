@@ -4,7 +4,7 @@ import * as vscode from "vscode";
 import { DaemonClient } from "./daemonClient";
 import { EditorSyncManager } from "./editorDecorations";
 import { EntryTreeProvider, TreeNode } from "./entryTreeView";
-import { RelationViewController } from "./cursorFollower";
+import { RelationViewController, extractCursorTarget, isCppDocument } from "./cursorFollower";
 import {
   CursorResolveResponse,
   FeatureEntryDto,
@@ -411,6 +411,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
   // Register Commands
   context.subscriptions.push(
+    vscode.commands.registerCommand("flowsight.showRelationAtCursor", () =>
+      relationController.showRelationAtCursor()
+    ),
     vscode.commands.registerCommand("flowsight.toggleLiveRelation", () =>
       relationController.toggleLiveRelation()
     ),
@@ -525,19 +528,18 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         return;
       }
       const ed = vscode.window.activeTextEditor;
-      if (ed && ["c", "cpp"].includes(ed.document.languageId)) {
+      if (ed && isCppDocument(ed.document)) {
         try {
-          const pos = ed.selection.active;
-          const wr = ed.document.getWordRangeAtPosition(pos, /[A-Za-z_][A-Za-z0-9_]*/);
+          const { pos, wordAtCursor } = extractCursorTarget(ed);
           const res = await daemon.request<CursorResolveResponse>(
             "graph/resolveAtCursor",
             {
               filePath: ed.document.uri.fsPath,
               line1Based: pos.line + 1,
               column0Based: pos.character,
-              wordAtCursor: wr ? ed.document.getText(wr) : undefined,
+              wordAtCursor,
             },
-            1500
+            5000
           );
           if (res?.focusSymbol) {
             relationController.openPathFinderWithSymbol("start", {
@@ -559,19 +561,18 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         return;
       }
       const ed = vscode.window.activeTextEditor;
-      if (ed && ["c", "cpp"].includes(ed.document.languageId)) {
+      if (ed && isCppDocument(ed.document)) {
         try {
-          const pos = ed.selection.active;
-          const wr = ed.document.getWordRangeAtPosition(pos, /[A-Za-z_][A-Za-z0-9_]*/);
+          const { pos, wordAtCursor } = extractCursorTarget(ed);
           const res = await daemon.request<CursorResolveResponse>(
             "graph/resolveAtCursor",
             {
               filePath: ed.document.uri.fsPath,
               line1Based: pos.line + 1,
               column0Based: pos.character,
-              wordAtCursor: wr ? ed.document.getText(wr) : undefined,
+              wordAtCursor,
             },
-            1500
+            5000
           );
           if (res?.focusSymbol) {
             relationController.openPathFinderWithSymbol("end", {

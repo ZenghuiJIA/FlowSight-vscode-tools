@@ -1114,6 +1114,14 @@ impl WorkspaceEngine {
             .resolve_at_cursor_with_word(file_path, line_1based, col_0based, word_at_cursor)
     }
 
+    pub fn resolve_word_fallback(
+        &self,
+        file_path: &str,
+        word_at_cursor: &str,
+    ) -> Option<CursorResolveResponse> {
+        self.graph.resolve_word_fallback(file_path, word_at_cursor)
+    }
+
     pub fn inspect_global_var(&self, name: &str) -> Option<crate::types::GlobalVarInspectionDto> {
         self.graph.inspect_global_var(name)
     }
@@ -3835,5 +3843,119 @@ void Runner::step() {
             "Cold start must invalidate cached usb.c when usb_conf.h changed offline"
         );
         assert!(!eng2.graph.nodes.values().any(|n| n.name == "fs_path"));
+    }
+
+    #[test]
+    fn test_source_insight_cursor_resolve_header_decls_callbacks_and_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // Header with ONLY declarations (0 function definitions!)
+        fs::write(
+            root.join("uart.h"),
+            r#"
+#ifndef UART_H
+#define UART_H
+void uart_init(void);
+void uart_rx_cb(int ch);
+void drv_read(int fd);
+#endif
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("uart.c"),
+            r#"
+#include "uart.h"
+
+struct ops {
+    void (*read)(int fd);
+};
+
+void drv_read(int fd) {
+    (void)fd;
+}
+
+static const struct ops g_uart_ops = {
+    .read = drv_read,
+};
+
+void register_cb(void (*fn)(int)) {
+    if (fn) fn(1);
+}
+
+void uart_rx_cb(int ch) {
+    (void)ch;
+}
+
+int helper_a(int v) { return v + 1; }
+int helper_b(int v) { return v + 2; }
+
+void uart_init(void) {
+    int x = 0;
+    void (*local_fp)(int) = drv_read;
+    (void)local_fp;
+    register_cb(uart_rx_cb);
+    if (helper_a(x) && helper_b(x)) {
+        (void)g_uart_ops.read;
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        let (model, cache, _) = WorkspaceEngine::prepare_model(root, None, None, Some(32));
+        let (engine, _) = WorkspaceEngine::build_from_model(model, cache, |_| {});
+
+        // 1. Clicking a function declaration in a header with 0 definitions MUST resolve (not NO_FILE_INDEX!)
+        let hdr_abs = root.join("uart.h").to_string_lossy().to_string();
+        let hdr_res = engine.resolve_at_cursor_with_word(&hdr_abs, 4, 6, Some("uart_init"));
+        assert_eq!(hdr_res.matched_by, "SYMBOL_REF");
+        assert_eq!(hdr_res.entity_kind, "FUNCTION");
+        assert_eq!(hdr_res.focus_symbol.as_ref().unwrap().name, "uart_init");
+
+        // 2. Clicking callback function name inside top-level struct initializer (`.read = drv_read`)
+        let c_abs = root.join("uart.c").to_string_lossy().to_string();
+        let ops_res = engine.resolve_at_cursor_with_word(&c_abs, 13, 14, Some("drv_read"));
+        assert_eq!(ops_res.matched_by, "SYMBOL_REF");
+        assert_eq!(ops_res.focus_symbol.as_ref().unwrap().name, "drv_read");
+
+        // 2b. Clicking function pointer RHS inside function body (`local_fp = drv_read`) resolves via SYMBOL_REF
+        let fp_res = engine.resolve_at_cursor_with_word(&c_abs, 29, 30, Some("drv_read"));
+        assert_eq!(fp_res.matched_by, "SYMBOL_REF");
+        assert_eq!(fp_res.focus_symbol.as_ref().unwrap().name, "drv_read");
+        assert_eq!(fp_res.enclosing_symbol.as_ref().unwrap().name, "uart_init");
+
+        // 3. Clicking callback argument `uart_rx_cb` inside `register_cb(uart_rx_cb);` must focus `uart_rx_cb`, NOT `register_cb`!
+        let cb_res = engine.resolve_at_cursor_with_word(&c_abs, 31, 18, Some("uart_rx_cb"));
+        assert!(cb_res.matched_by == "CALL_SITE" || cb_res.matched_by == "SYMBOL_REF");
+        assert_eq!(cb_res.focus_symbol.as_ref().unwrap().name, "uart_rx_cb");
+        assert_eq!(cb_res.enclosing_symbol.as_ref().unwrap().name, "uart_init");
+
+        // 4. Clicking `register_cb` on the same line focuses `register_cb` via CALL_SITE
+        let reg_res = engine.resolve_at_cursor_with_word(&c_abs, 31, 6, Some("register_cb"));
+        assert_eq!(reg_res.matched_by, "CALL_SITE");
+        assert_eq!(reg_res.focus_symbol.as_ref().unwrap().name, "register_cb");
+
+        // 5. On `if (helper_a(x) && helper_b(x))`: clicking `helper_a`, `helper_b`, and local `x`
+        let a_res = engine.resolve_at_cursor_with_word(&c_abs, 32, 10, Some("helper_a"));
+        assert_eq!(a_res.matched_by, "CALL_SITE");
+        assert_eq!(a_res.focus_symbol.as_ref().unwrap().name, "helper_a");
+
+        let b_res = engine.resolve_at_cursor_with_word(&c_abs, 32, 26, Some("helper_b"));
+        assert_eq!(b_res.matched_by, "CALL_SITE");
+        assert_eq!(b_res.focus_symbol.as_ref().unwrap().name, "helper_b");
+
+        let x_res = engine.resolve_at_cursor_with_word(&c_abs, 32, 17, Some("x"));
+        assert_eq!(x_res.matched_by, "ENCLOSING_FUNCTION");
+        assert_eq!(x_res.focus_symbol.as_ref().unwrap().name, "uart_init");
+
+        // 6. External/unindexed header fallback via resolve_word_fallback
+        let ext_res = engine
+            .resolve_word_fallback("external/sdk/uart_ext.h", "uart_init")
+            .expect("external header word fallback should resolve workspace function");
+        assert_eq!(ext_res.matched_by, "SYMBOL_REF");
+        assert_eq!(ext_res.focus_symbol.as_ref().unwrap().name, "uart_init");
     }
 }

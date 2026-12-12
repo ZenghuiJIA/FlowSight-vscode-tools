@@ -594,7 +594,14 @@ pub fn handle_request(
                             return;
                         };
                         let _ = engine.ensure_file_indexed(&file_path);
-                        let res = engine.resolve_at_cursor_with_word(&file_path, line, col, word.as_deref());
+                        let mut res = engine.resolve_at_cursor_with_word(&file_path, line, col, word.as_deref());
+                        if res.matched_by == "NO_FILE_INDEX" {
+                            if let Some(w) = word.as_deref() {
+                                if let Some(fallback) = engine.resolve_word_fallback(&file_path, w) {
+                                    res = fallback;
+                                }
+                            }
+                        }
                         tr_mut.send_response(id, serde_json::to_value(res).unwrap_or(Value::Null));
                     });
                 }
