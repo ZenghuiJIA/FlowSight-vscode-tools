@@ -118,6 +118,8 @@ pub struct BuildTarget {
     pub include_dirs: Vec<PathBuf>,
     pub defines: Vec<(String, Option<String>)>,
     pub excluded_files: Vec<PathBuf>,
+    #[serde(default)]
+    pub per_file_flags: HashMap<PathBuf, Vec<String>>,
     pub msp_stack_bytes: Option<u32>,
     pub msp_stack_source: Option<String>,
 }
@@ -191,10 +193,20 @@ pub struct AstCallArg {
 pub struct AstDirectCall {
     pub callee: String,
     pub qualifier: Option<String>,
+    #[serde(default)]
+    pub receiver_var: Option<String>,
+    #[serde(default)]
+    pub receiver_call: Option<String>,
     pub line: usize,
     pub col: usize,
     pub expr: String,
     pub args: Vec<AstCallArg>,
+    #[serde(default)]
+    pub arg_types: Vec<Option<String>>,
+    #[serde(default)]
+    pub is_explicit_qualified: bool,
+    #[serde(default)]
+    pub is_value_receiver: bool,
     pub conditions: Vec<String>,
 }
 
@@ -258,10 +270,30 @@ pub enum TypeKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MethodDeclSummary {
+    pub name: String,
+    pub qualified_name: String,
+    pub class_name: String,
+    pub param_type_sig: Vec<String>,
+    pub min_arity: usize,
+    pub max_arity: usize,
+    pub is_const: bool,
+    pub is_virtual: bool,
+    pub is_pure_virtual: bool,
+    pub is_override: bool,
+    pub is_final: bool,
+    pub is_static: bool,
+    pub line_start: usize,
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TypeDefSummary {
     pub name: String,
     pub kind: TypeKind,
     pub fields: Vec<TypeFieldSummary>,
+    #[serde(default)]
+    pub methods: Vec<MethodDeclSummary>,
     pub base_classes: Vec<String>,
     pub is_ptr_alias: bool,
 }
@@ -292,6 +324,8 @@ pub struct FuncSummary {
     pub qualified_name: String,
     pub class_name: Option<String>,
     pub namespace: Option<String>,
+    #[serde(default)]
+    pub return_type: Option<String>,
     pub signature: String,
     pub rel_file: String,
     pub line_start: usize,
@@ -303,6 +337,10 @@ pub struct FuncSummary {
     pub is_inline: bool,
     pub is_virtual: bool,
     pub is_override: bool,
+    #[serde(default)]
+    pub is_final: bool,
+    #[serde(default)]
+    pub is_const_method: bool,
     pub is_isr: bool,
     pub initcall_kind: Option<String>,
     pub doc_brief: Option<String>,
@@ -311,6 +349,10 @@ pub struct FuncSummary {
     pub switch_expr: Option<String>,
     pub switch_cases: Vec<String>,
     pub params: Vec<AstParam>,
+    #[serde(default)]
+    pub param_type_sig: Vec<String>,
+    #[serde(default)]
+    pub min_arity: usize,
     pub local_decls: Vec<AstLocalDecl>,
     pub has_vla_or_alloca: bool,
     pub direct_calls: Vec<AstDirectCall>,
@@ -348,8 +390,12 @@ pub struct FileSymbolSummary {
     pub is_cpp: bool,
     pub is_header: bool,
     pub includes: Vec<String>,
+    #[serde(default)]
+    pub using_namespaces: Vec<String>,
     pub const_macros: HashMap<String, i64>,
     pub all_defines: HashMap<String, Option<String>>,
+    #[serde(default)]
+    pub macro_call_bodies: HashMap<String, Vec<String>>,
     pub type_defs: Vec<TypeDefSummary>,
     pub globals: Vec<GlobalVarSummary>,
     pub functions: Vec<FuncSummary>,
@@ -433,10 +479,84 @@ pub struct ButterflySliceResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SymbolRefDto {
+    pub id: String,
+    pub name: String,
+    pub qualified_name: String,
+    pub file: String,
+    pub abs_path: String,
+    pub line_start: usize,
+    pub is_isr: bool,
+    pub is_callback: bool,
+    pub layer: ArchLayer,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalVarInspectionDto {
+    pub name: String,
+    pub type_str: String,
+    pub bytes: u32,
+    pub file: String,
+    pub abs_path: String,
+    pub line: usize,
+    pub is_static: bool,
+    pub writers: Vec<SymbolRefDto>,
+    pub readers: Vec<SymbolRefDto>,
+    pub has_cross_context_race: bool,
+    pub race_summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TypeFieldLayoutDto {
+    pub name: String,
+    pub type_str: String,
+    pub offset_bytes: u32,
+    pub size_bytes: u32,
+    pub align_bytes: u32,
+    pub padding_before_bytes: u32,
+    pub is_ptr: bool,
+    pub is_fn_ptr: bool,
+    pub array_dims: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TypeLayoutDto {
+    pub name: String,
+    pub kind: String,
+    pub total_bytes: u32,
+    pub align_bytes: u32,
+    pub tail_padding_bytes: u32,
+    pub arch_bits: u8,
+    pub base_classes: Vec<String>,
+    pub derived_classes: Vec<String>,
+    pub fields: Vec<TypeFieldLayoutDto>,
+    pub methods: Vec<MethodDeclSummary>,
+    pub used_by: Vec<SymbolRefDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HoverInfoDto {
+    pub kind: String,
+    pub title: String,
+    pub markdown: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CursorResolveResponse {
     pub focus_symbol: Option<SymbolNodeDto>,
     pub enclosing_symbol: Option<SymbolNodeDto>,
     pub matched_by: String,
+    #[serde(default)]
+    pub entity_kind: String,
+    #[serde(default)]
+    pub global_var_info: Option<GlobalVarInspectionDto>,
+    #[serde(default)]
+    pub type_layout_info: Option<TypeLayoutDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -573,6 +693,26 @@ pub struct FeatureChainResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CallPathDto {
+    pub node_ids: Vec<String>,
+    pub edge_ids: Vec<String>,
+    pub hop_count: usize,
+    pub has_async_hop: bool,
+    pub total_stack_bytes: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PathFinderResponse {
+    pub from_symbol_id: String,
+    pub to_symbol_id: String,
+    pub paths: Vec<CallPathDto>,
+    pub nodes: Vec<SymbolNodeDto>,
+    pub edges: Vec<RelationEdgeDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PortingBundleResponse {
     pub ok: bool,
     pub adapter_file_name: String,
@@ -657,13 +797,23 @@ pub fn make_symbol_id(
     qualified_name: &str,
     is_static: bool,
     class_name: Option<&str>,
-    param_count: usize,
+    param_type_sig: &[String],
+    is_const_method: bool,
+    is_cpp: bool,
 ) -> String {
     let norm_file = rel_file.replace('\\', "/");
+    let sig = param_type_sig.join(",");
     if class_name.is_some() {
-        format!("cxx:{}({})#{}", qualified_name, param_count, norm_file)
+        let const_suf = if is_const_method { " const" } else { "" };
+        format!("cxx:{}({}){}#{}", qualified_name, sig, const_suf, norm_file)
     } else if is_static {
-        format!("tu:{}#{}", norm_file, name)
+        if is_cpp && !param_type_sig.is_empty() {
+            format!("tu:{}#{}({})", norm_file, name, sig)
+        } else {
+            format!("tu:{}#{}", norm_file, name)
+        }
+    } else if is_cpp {
+        format!("ext:{}({})#{}", qualified_name, sig, norm_file)
     } else {
         format!("ext:{}#{}", name, norm_file)
     }

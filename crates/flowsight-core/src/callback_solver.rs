@@ -495,43 +495,136 @@ where
     }
 
     // ------------------------------------------------------------------------
-    // 5. C++ Virtual -> Override Polymorphic Dispatch
+    // 5. C++ Virtual -> Override Polymorphic Dispatch (Transitive CHA + Pure Virtual)
     // ------------------------------------------------------------------------
-    let mut virtual_bases: Vec<(&String, &FuncSummary)> = Vec::new();
+    let mut virtual_bases: Vec<(String, String, String, Vec<String>, bool, String, usize)> = Vec::new();
     let mut by_class_method: HashMap<(String, String), Vec<(&String, &FuncSummary)>> = HashMap::new();
+    let mut defined_methods: HashSet<(String, String, Vec<String>, bool)> = HashSet::new();
     for (sid, func) in func_map {
         if let Some(ref cls) = func.class_name {
+            let short_cls = cls.rsplit("::").next().unwrap_or(cls).to_string();
             by_class_method
-                .entry((cls.clone(), func.name.clone()))
+                .entry((short_cls.clone(), func.name.clone()))
                 .or_default()
                 .push((sid, func));
+            if short_cls != *cls {
+                by_class_method
+                    .entry((cls.clone(), func.name.clone()))
+                    .or_default()
+                    .push((sid, func));
+            }
+            defined_methods.insert((
+                short_cls,
+                func.name.clone(),
+                func.param_type_sig.clone(),
+                func.is_const_method,
+            ));
             if func.is_virtual {
-                virtual_bases.push((sid, func));
+                virtual_bases.push((
+                    sid.clone(),
+                    cls.clone(),
+                    func.name.clone(),
+                    func.param_type_sig.clone(),
+                    func.is_const_method,
+                    func.rel_file.clone(),
+                    func.line_start,
+                ));
             }
         }
     }
 
-    // Build derived map from TypeDefSummary::base_classes
+    // Build derived map from TypeDefSummary::base_classes & synthesize pure virtual anchor nodes
     let mut derived_map: HashMap<String, Vec<String>> = HashMap::new();
     for (cls_name, td) in type_map {
         if matches!(td.kind, TypeKind::Class | TypeKind::Struct) {
             for base in &td.base_classes {
+                let short_base = base.rsplit("::").next().unwrap_or(base).to_string();
                 derived_map
-                    .entry(base.clone())
+                    .entry(short_base)
                     .or_default()
                     .push(cls_name.clone());
+            }
+            for m in &td.methods {
+                if (m.is_virtual || m.is_pure_virtual)
+                    && !defined_methods.contains(&(
+                        cls_name.clone(),
+                        m.name.clone(),
+                        m.param_type_sig.clone(),
+                        m.is_const,
+                    ))
+                {
+                    let virt_id = format!(
+                        "virt:iface:{}({}){}",
+                        m.qualified_name,
+                        m.param_type_sig.join(","),
+                        if m.is_const { " const" } else { "" }
+                    );
+                    add_virt(
+                        &virt_id,
+                        &m.qualified_name,
+                        &m.signature,
+                        "",
+                        &format!(
+                            "C++ {}虚接口 {}::{}()",
+                            if m.is_pure_virtual { "纯" } else { "" },
+                            cls_name,
+                            m.name
+                        ),
+                        false,
+                    );
+                    virtual_bases.push((
+                        virt_id,
+                        cls_name.clone(),
+                        m.name.clone(),
+                        m.param_type_sig.clone(),
+                        m.is_const,
+                        String::new(),
+                        m.line_start,
+                    ));
+                }
             }
         }
     }
 
-    for (base_sid, base_fn) in virtual_bases {
-        let Some(ref base_cls) = base_fn.class_name else {
-            continue;
-        };
-        if let Some(derived_classes) = derived_map.get(base_cls) {
+    // Compute transitive derived classes (CHA)
+    let mut all_derived: HashMap<String, Vec<String>> = HashMap::new();
+    for base in derived_map.keys() {
+        let mut seen = HashSet::from([base.clone()]);
+        let mut q = std::collections::VecDeque::from([base.clone()]);
+        let mut list = Vec::new();
+        while let Some(curr) = q.pop_front() {
+            if let Some(children) = derived_map.get(&curr) {
+                for ch in children {
+                    if seen.insert(ch.clone()) {
+                        list.push(ch.clone());
+                        q.push_back(ch.clone());
+                    }
+                }
+            }
+        }
+        all_derived.insert(base.clone(), list);
+    }
+
+    for (base_sid, base_cls, fn_name, base_sig, base_const, base_file, base_line) in virtual_bases {
+        let short_base = base_cls.rsplit("::").next().unwrap_or(&base_cls);
+        if let Some(derived_classes) = all_derived.get(short_base).or_else(|| all_derived.get(&base_cls)) {
             for d_cls in derived_classes {
-                if let Some(impls) = by_class_method.get(&(d_cls.clone(), base_fn.name.clone())) {
-                    for (impl_sid, impl_fn) in impls {
+                if let Some(impls) = by_class_method.get(&(d_cls.clone(), fn_name.clone())) {
+                    let exact_matches: Vec<_> = impls
+                        .iter()
+                        .copied()
+                        .filter(|(_, f)| f.param_type_sig == base_sig && f.is_const_method == base_const)
+                        .collect();
+                    let chosen = if !exact_matches.is_empty() {
+                        exact_matches
+                    } else {
+                        impls
+                            .iter()
+                            .copied()
+                            .filter(|(_, f)| f.params.len() == base_sig.len())
+                            .collect()
+                    };
+                    for (impl_sid, impl_fn) in chosen {
                         push_edge(SolvedCallbackEdge {
                             source_id: base_sid.clone(),
                             target_id: (*impl_sid).clone(),
@@ -539,9 +632,9 @@ where
                             relation_type: EdgeRelationType::VirtualCall,
                             label: format!("virtual -> {}::{}", d_cls, impl_fn.name),
                             registered_at: Some(format!("{}:{}", impl_fn.rel_file, impl_fn.line_start)),
-                            call_site_line: Some(base_fn.line_start),
-                            call_site_file: Some(base_fn.rel_file.clone()),
-                            call_site_expr: Some(format!("{}::{}", base_cls, base_fn.name)),
+                            call_site_line: Some(base_line),
+                            call_site_file: Some(base_file.clone()),
+                            call_site_expr: Some(format!("{}::{}", base_cls, fn_name)),
                             conditions: Vec::new(),
                         });
                     }
@@ -695,6 +788,53 @@ fn handle_async_registration_primitive<F, V, E>(
                         call_site_expr: Some(call.expr.clone()),
                         conditions: call.conditions.clone(),
                     });
+                }
+            }
+        }
+        return;
+    }
+
+    // C++ std::bind / std::thread(&Cls::method, ...) & Qt connect(sender, &S::sig, recv, &R::slot)
+    if matches!(cname, "bind" | "thread" | "connect") {
+        for arg in &call.args {
+            let raw = arg.raw_text.trim();
+            if let Some(stripped) = raw.strip_prefix('&') {
+                if let Some((q_part, m_name)) = stripped.rsplit_once("::") {
+                    let cls = q_part.trim();
+                    let m = m_name.trim();
+                    if !cls.is_empty() && !m.is_empty() {
+                        if let Some(tid) = resolve_callee(&func.rel_file, m, Some(cls)) {
+                            push_edge(SolvedCallbackEdge {
+                                source_id: caller_id.to_string(),
+                                target_id: tid,
+                                kind: EdgeKind::AsyncCallback,
+                                relation_type: EdgeRelationType::InvokeCb,
+                                label: format!("C++ {} ({}::{})", cname, cls, m),
+                                registered_at: Some(format!("{}:{} ({})", func.rel_file, call.line, func.name)),
+                                call_site_line: Some(call.line),
+                                call_site_file: Some(func.rel_file.clone()),
+                                call_site_expr: Some(call.expr.clone()),
+                                conditions: call.conditions.clone(),
+                            });
+                        }
+                    }
+                }
+            } else if let Some(ref fn_name) = arg.ident {
+                if matches!(cname, "bind" | "thread") {
+                    if let Some(tid) = resolve_callee(&func.rel_file, fn_name, None) {
+                        push_edge(SolvedCallbackEdge {
+                            source_id: caller_id.to_string(),
+                            target_id: tid,
+                            kind: EdgeKind::AsyncCallback,
+                            relation_type: EdgeRelationType::InvokeCb,
+                            label: format!("C++ {} ({})", cname, fn_name),
+                            registered_at: Some(format!("{}:{} ({})", func.rel_file, call.line, func.name)),
+                            call_site_line: Some(call.line),
+                            call_site_file: Some(func.rel_file.clone()),
+                            call_site_expr: Some(call.expr.clone()),
+                            conditions: call.conditions.clone(),
+                        });
+                    }
                 }
             }
         }

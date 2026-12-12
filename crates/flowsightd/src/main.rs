@@ -3,7 +3,7 @@ mod rpc_handlers;
 use rpc_handlers::{handle_request, DaemonState, RpcTransport};
 use serde_json::Value;
 use std::io::{self, BufRead, BufReader, Read};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 fn read_framed_message<R: BufRead + Read>(reader: &mut R) -> io::Result<Option<Value>> {
     let mut content_length: Option<usize> = None;
@@ -50,13 +50,14 @@ fn main() {
     let stdin = io::stdin();
     let mut reader = BufReader::new(stdin.lock());
     let transport = RpcTransport::new();
-    let state = Arc::new(Mutex::new(DaemonState {
-        engine: None,
-        indexing: false,
-    }));
+    let state = Arc::new(DaemonState::new());
 
     while let Ok(Some(msg)) = read_framed_message(&mut reader) {
-        let Some(method) = msg.get("method").and_then(|v| v.as_str()).map(|s| s.to_string()) else {
+        let Some(method) = msg
+            .get("method")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+        else {
             continue;
         };
         let id = msg.get("id").cloned().unwrap_or(Value::Null);
@@ -79,10 +80,7 @@ mod tests {
         )
         .unwrap();
 
-        let state = Arc::new(Mutex::new(DaemonState {
-            engine: None,
-            indexing: false,
-        }));
+        let state = Arc::new(DaemonState::new());
         let transport = RpcTransport::new();
 
         // Dispatch synchronous init
@@ -99,13 +97,14 @@ mod tests {
             req,
         );
 
-        let guard = state.lock().unwrap();
-        let engine = guard.engine.as_ref().unwrap();
+        let guard = state.engine.read().unwrap();
+        let engine = guard.as_ref().unwrap();
         let entries = engine.list_entries();
         assert!(!entries.is_empty());
 
         // Test framed reader
-        let payload = serde_json::json!({"jsonrpc": "2.0", "id": 9, "method": "entries/list"}).to_string();
+        let payload =
+            serde_json::json!({"jsonrpc": "2.0", "id": 9, "method": "entries/list"}).to_string();
         let framed = format!("Content-Length: {}\r\n\r\n{}", payload.len(), payload);
         let mut cursor = Cursor::new(framed.into_bytes());
         let decoded = read_framed_message(&mut cursor).unwrap().unwrap();

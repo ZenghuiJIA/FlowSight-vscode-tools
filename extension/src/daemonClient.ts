@@ -16,6 +16,10 @@ export class DaemonClient implements vscode.Disposable {
   private nextId = 1;
   private pending = new Map<number, PendingRequest>();
   private disposed = false;
+  private restartCount = 0;
+  private restartTimer: NodeJS.Timeout | null = null;
+
+  public readonly output: vscode.OutputChannel;
 
   private readonly _onProgress = new vscode.EventEmitter<IndexProgressPayload>();
   public readonly onProgress = this._onProgress.event;
@@ -23,7 +27,17 @@ export class DaemonClient implements vscode.Disposable {
   private readonly _onReady = new vscode.EventEmitter<IndexReadyPayload>();
   public readonly onReady = this._onReady.event;
 
-  constructor(private readonly extensionPath: string) {}
+  private readonly _onDidRestart = new vscode.EventEmitter<void>();
+  public readonly onDidRestart = this._onDidRestart.event;
+
+  constructor(private readonly extensionPath: string) {
+    this.output = vscode.window.createOutputChannel("FlowSight");
+  }
+
+  public log(line: string): void {
+    const ts = new Date().toISOString().slice(11, 19);
+    this.output.appendLine(`[${ts}] ${line}`);
+  }
 
   public resolveBinaryPath(): string {
     const exe = process.platform === "win32" ? "flowsightd.exe" : "flowsightd";
@@ -56,6 +70,7 @@ export class DaemonClient implements vscode.Disposable {
       return;
     }
     const binPath = this.resolveBinaryPath();
+    this.log(`Starting flowsightd: ${binPath}`);
     this.proc = spawn(binPath, [], {
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -67,16 +82,35 @@ export class DaemonClient implements vscode.Disposable {
       this.drainMessages();
     });
 
-    this.proc.stderr.on("data", () => {
-      // Keep stderr drained to avoid blocking child process
+    this.proc.stderr.on("data", (chunk: Buffer) => {
+      const msg = chunk.toString("utf8").trim();
+      if (msg) {
+        this.log(`[stderr] ${msg}`);
+      }
     });
 
-    this.proc.on("exit", () => {
+    this.proc.on("exit", (code, signal) => {
       this.proc = null;
+      this.log(`flowsightd exited (code=${code}, signal=${signal})`);
       for (const [id, req] of this.pending.entries()) {
         clearTimeout(req.timer);
         req.reject(new Error("flowsightd exited unexpectedly"));
         this.pending.delete(id);
+      }
+
+      if (!this.disposed && this.restartCount < 3) {
+        this.restartCount++;
+        const delayMs = this.restartCount * 1000;
+        this.log(`Scheduling automatic restart #${this.restartCount} in ${delayMs}ms...`);
+        this.restartTimer = setTimeout(() => {
+          if (this.disposed) return;
+          try {
+            this.ensureStarted();
+            this._onDidRestart.fire();
+          } catch (err) {
+            this.log(`Restart failed: ${String(err)}`);
+          }
+        }, delayMs);
       }
     });
   }
@@ -115,7 +149,12 @@ export class DaemonClient implements vscode.Disposable {
       if (msg.method === "flowsight/indexProgress") {
         this._onProgress.fire(msg.params as IndexProgressPayload);
       } else if (msg.method === "flowsight/indexReady") {
-        this._onReady.fire(msg.params as IndexReadyPayload);
+        const ready = msg.params as IndexReadyPayload;
+        this.restartCount = 0;
+        this.log(
+          `Index ready: [${ready.domainProfile} · ${ready.sourceKind}] ${ready.totalFiles} files, ${ready.totalSymbols} symbols, ${ready.totalEdges} edges, cacheHits=${ready.cacheHitCount}, ${ready.elapsedMs}ms`
+        );
+        this._onReady.fire(ready);
       }
       return;
     }
@@ -136,6 +175,19 @@ export class DaemonClient implements vscode.Disposable {
     }
   }
 
+  public notify(method: string, params: Record<string, unknown>): void {
+    if (this.disposed || !this.proc || this.proc.killed) {
+      return;
+    }
+    const payload = JSON.stringify({ jsonrpc: "2.0", method, params });
+    const frame = `Content-Length: ${Buffer.byteLength(payload, "utf8")}\r\n\r\n${payload}`;
+    try {
+      this.proc.stdin.write(frame);
+    } catch {
+      // ignore
+    }
+  }
+
   public request<T>(method: string, params: Record<string, unknown>, timeoutMs = 10000): Promise<T> {
     if (this.disposed) {
       return Promise.reject(new Error("DaemonClient disposed"));
@@ -153,6 +205,7 @@ export class DaemonClient implements vscode.Disposable {
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
+        this.notify("$/cancelRequest", { id });
         reject(new Error(`RPC timeout (${timeoutMs}ms): ${method}`));
       }, timeoutMs);
 
@@ -174,20 +227,36 @@ export class DaemonClient implements vscode.Disposable {
 
   public dispose(): void {
     this.disposed = true;
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = null;
+    }
     this._onProgress.dispose();
     this._onReady.dispose();
+    this._onDidRestart.dispose();
     for (const req of this.pending.values()) {
       clearTimeout(req.timer);
       req.reject(new Error("Disposed"));
     }
     this.pending.clear();
     if (this.proc) {
+      const procRef = this.proc;
+      this.proc = null;
       try {
-        this.proc.kill();
+        const shutdownPayload = JSON.stringify({ jsonrpc: "2.0", id: 0, method: "shutdown", params: {} });
+        const frame = `Content-Length: ${Buffer.byteLength(shutdownPayload, "utf8")}\r\n\r\n${shutdownPayload}`;
+        procRef.stdin.write(frame);
       } catch {
         // ignore
       }
-      this.proc = null;
+      setTimeout(() => {
+        try {
+          if (!procRef.killed) procRef.kill();
+        } catch {
+          // ignore
+        }
+      }, 300);
     }
+    this.output.dispose();
   }
 }

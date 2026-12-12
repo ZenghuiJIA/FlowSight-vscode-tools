@@ -43,7 +43,55 @@ impl WorkspaceEngine {
         preferred_target: Option<&str>,
         arch_bits_override: Option<u8>,
     ) -> (WorkspaceProjectModel, PathBuf, WorkspaceInitSummary) {
+        Self::prepare_model_with_extras(
+            workspace_root,
+            &[],
+            storage_dir,
+            preferred_target,
+            arch_bits_override,
+        )
+    }
+
+    pub fn prepare_model_with_extras(
+        workspace_root: &Path,
+        extra_roots: &[PathBuf],
+        storage_dir: Option<&Path>,
+        preferred_target: Option<&str>,
+        arch_bits_override: Option<u8>,
+    ) -> (WorkspaceProjectModel, PathBuf, WorkspaceInitSummary) {
         let mut model = discover_project_model(workspace_root);
+        for extra in extra_roots {
+            if !extra.is_dir() {
+                continue;
+            }
+            let extra_model = discover_project_model(extra);
+            if let (Some(main_t), Some(ext_t)) = (
+                model.targets.get_mut(model.active_target_index),
+                extra_model.active_target(),
+            ) {
+                let mut seen_src: HashSet<PathBuf> = main_t.sources.iter().cloned().collect();
+                for s in &ext_t.sources {
+                    if seen_src.insert(s.clone()) {
+                        main_t.sources.push(s.clone());
+                    }
+                }
+                let mut seen_inc: HashSet<PathBuf> = main_t.include_dirs.iter().cloned().collect();
+                for inc in &ext_t.include_dirs {
+                    if seen_inc.insert(inc.clone()) {
+                        main_t.include_dirs.push(inc.clone());
+                    }
+                }
+                let mut seen_def: HashSet<String> =
+                    main_t.defines.iter().map(|(k, _)| k.clone()).collect();
+                for (k, v) in &ext_t.defines {
+                    if seen_def.insert(k.clone()) {
+                        main_t.defines.push((k.clone(), v.clone()));
+                    }
+                }
+            }
+            model.all_source_files.extend(extra_model.all_source_files);
+            model.all_header_files.extend(extra_model.all_header_files);
+        }
         if let Some(pref) = preferred_target {
             if let Some(idx) = model.targets.iter().position(|t| t.name == pref) {
                 model.active_target_index = idx;
@@ -698,6 +746,79 @@ impl WorkspaceEngine {
         Ok((updated_symbols, started.elapsed().as_millis() as u64))
     }
 
+    pub fn did_create_file(&mut self, file_path: &str) -> Result<(usize, u64), String> {
+        let abs_raw = {
+            let p = Path::new(file_path);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                self.model.root_dir.join(p)
+            }
+        };
+        let abs = fs::canonicalize(&abs_raw).unwrap_or(abs_raw);
+        let ext = abs
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_hdr = matches!(ext.as_str(), "h" | "hpp" | "hh" | "hxx");
+        if let Some(target) = self.model.targets.get_mut(self.model.active_target_index) {
+            if is_hdr {
+                if !target.headers.contains(&abs) {
+                    target.headers.push(abs.clone());
+                }
+            } else if !target.sources.contains(&abs) {
+                target.sources.push(abs.clone());
+            }
+        }
+        if is_hdr {
+            if !self.model.all_header_files.contains(&abs) {
+                self.model.all_header_files.push(abs);
+            }
+        } else if !self.model.all_source_files.contains(&abs) {
+            self.model.all_source_files.push(abs);
+        }
+        self.did_change_file(file_path, None)
+    }
+
+    pub fn did_delete_file(&mut self, file_path: &str) -> Result<(usize, u64), String> {
+        let started = Instant::now();
+        let abs_raw = {
+            let p = Path::new(file_path);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                self.model.root_dir.join(p)
+            }
+        };
+        let abs = fs::canonicalize(&abs_raw).unwrap_or_else(|_| {
+            if let (Some(parent), Some(fname)) = (abs_raw.parent(), abs_raw.file_name()) {
+                if let Ok(canon_parent) = fs::canonicalize(parent) {
+                    return canon_parent.join(fname);
+                }
+            }
+            abs_raw
+        });
+        let rel = to_workspace_rel(&self.model.root_dir, &abs);
+        self.summaries.remove(&rel);
+        // Also remove any summary whose canonical/normalized abs_path matches
+        let del_key = path_dedup_key(&abs);
+        self.summaries.retain(|_, s| path_dedup_key(&s.abs_path) != del_key);
+        for t in &mut self.model.targets {
+            t.sources.retain(|p| p != &abs && path_dedup_key(p) != del_key && to_workspace_rel(&self.model.root_dir, p) != rel);
+            t.headers.retain(|p| p != &abs && path_dedup_key(p) != del_key && to_workspace_rel(&self.model.root_dir, p) != rel);
+        }
+        self.model
+            .all_source_files
+            .retain(|p| p != &abs && path_dedup_key(p) != del_key && to_workspace_rel(&self.model.root_dir, p) != rel);
+        self.model
+            .all_header_files
+            .retain(|p| p != &abs && path_dedup_key(p) != del_key && to_workspace_rel(&self.model.root_dir, p) != rel);
+        self.graph = SymbolGraph::build(&self.model, &self.summaries, &self.su_stacks);
+        self.last_change_fast_patched = false;
+        Ok((self.graph.nodes.len(), started.elapsed().as_millis() as u64))
+    }
+
     pub fn switch_target(&mut self, target_name: &str) -> Result<IndexReadyPayload, String> {
         let started = Instant::now();
         self.flush_cache();
@@ -724,6 +845,22 @@ impl WorkspaceEngine {
         synthesize_compile_commands(&self.model, None, &target_dir)
     }
 
+    pub fn synthesize_cdb_detailed(&self, out_dir: Option<&Path>) -> Result<(PathBuf, usize, String), String> {
+        let target_dir = out_dir
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| self.cache_dir.join("cdb"));
+        crate::project_db::synthesize_compile_commands_detailed(&self.model, None, &target_dir)
+    }
+
+    pub fn synthesize_cdb_with_driver(
+        &self,
+        out_dir: Option<&Path>,
+    ) -> Result<(PathBuf, usize, String, Option<String>), String> {
+        let (path, count, driver) = self.synthesize_cdb_detailed(out_dir)?;
+        let query_driver = crate::project_db::detect_query_driver(&driver);
+        Ok((path, count, driver, query_driver))
+    }
+
     pub fn resolve_at_cursor(
         &self,
         file_path: &str,
@@ -731,6 +868,35 @@ impl WorkspaceEngine {
         col_0based: usize,
     ) -> CursorResolveResponse {
         self.graph.resolve_at_cursor(file_path, line_1based, col_0based)
+    }
+
+    pub fn resolve_at_cursor_with_word(
+        &self,
+        file_path: &str,
+        line_1based: usize,
+        col_0based: usize,
+        word_at_cursor: Option<&str>,
+    ) -> CursorResolveResponse {
+        self.graph
+            .resolve_at_cursor_with_word(file_path, line_1based, col_0based, word_at_cursor)
+    }
+
+    pub fn inspect_global_var(&self, name: &str) -> Option<crate::types::GlobalVarInspectionDto> {
+        self.graph.inspect_global_var(name)
+    }
+
+    pub fn inspect_type_layout(&self, name: &str) -> Option<crate::types::TypeLayoutDto> {
+        self.graph.inspect_type_layout(name)
+    }
+
+    pub fn get_hover_info(
+        &self,
+        file_path: &str,
+        line_1based: usize,
+        col_0based: usize,
+        word: &str,
+    ) -> Option<crate::types::HoverInfoDto> {
+        self.graph.get_hover_info(file_path, line_1based, col_0based, word)
     }
 
     pub fn get_butterfly_slice(
@@ -746,6 +912,45 @@ impl WorkspaceEngine {
             upstream_depth,
             downstream_depth,
             max_nodes_per_side,
+            include_bind_edges,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_butterfly_slice_with_expansions(
+        &self,
+        center_symbol_id: &str,
+        upstream_depth: usize,
+        downstream_depth: usize,
+        max_nodes_per_side: usize,
+        include_bind_edges: bool,
+        extra_expanded_upstream: &[String],
+        extra_expanded_downstream: &[String],
+    ) -> Option<ButterflySliceResponse> {
+        self.graph.get_butterfly_slice_with_expansions(
+            center_symbol_id,
+            upstream_depth,
+            downstream_depth,
+            max_nodes_per_side,
+            include_bind_edges,
+            extra_expanded_upstream,
+            extra_expanded_downstream,
+        )
+    }
+
+    pub fn find_paths(
+        &self,
+        from_symbol_id: &str,
+        to_symbol_id: &str,
+        max_hops: usize,
+        max_paths: usize,
+        include_bind_edges: bool,
+    ) -> Result<crate::types::PathFinderResponse, String> {
+        self.graph.find_paths(
+            from_symbol_id,
+            to_symbol_id,
+            max_hops,
+            max_paths,
             include_bind_edges,
         )
     }
@@ -1642,5 +1847,413 @@ int main(void) { return configTOTAL_HEAP_SIZE; }
             !cfg_edited.all_defines.iter().any(|(k, _)| k == "TEMP_OPT"),
             "Editing config header must drop removed TEMP_OPT"
         );
+    }
+
+    #[test]
+    fn test_p0_p1_cpp_symbol_table_overloads_cha_smart_ptr_and_cdb() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("inc")).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+
+        fs::write(
+            root.join("inc/sensor.hpp"),
+            r#"
+#pragma once
+#include <memory>
+#include <functional>
+
+namespace hw {
+class IBus {
+public:
+    virtual void write(int reg) = 0;
+    virtual ~IBus() {}
+};
+
+class MidBus : public IBus {
+public:
+    virtual void flush() {}
+};
+
+template<typename T>
+class SpiBus : public MidBus {
+public:
+    void write(int reg) override;
+    void spi_hw_xfer(int reg);
+};
+
+class SensorDriver {
+public:
+    SensorDriver(IBus* bus) : m_bus(bus) {}
+    void sample();
+    int read_val() const;
+    int read_val();
+private:
+    IBus* m_bus;
+    void helper_internal();
+};
+}
+
+void global_init(void);
+void check_weak_signal(int weak_flag);
+int calc_over(int x);
+double calc_over(double x);
+int calc_over(int a, int b);
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("src/sensor.cpp"),
+            r#"
+#include "sensor.hpp"
+using namespace hw;
+
+void global_init(void) {}
+void check_weak_signal(int weak_flag) {}
+
+int calc_over(int x) { return x + 1; }
+double calc_over(double x) { return x + 0.5; }
+int calc_over(int a, int b) { return a + b; }
+
+void SpiBus::write(int reg) {
+    spi_hw_xfer(reg);
+}
+void SpiBus::spi_hw_xfer(int reg) {}
+
+void SensorDriver::helper_internal() {}
+
+int SensorDriver::read_val() const { return 1; }
+int SensorDriver::read_val() { return 2; }
+
+void SensorDriver::sample() {
+    this->helper_internal();
+    m_bus->write(0x10);
+}
+
+class Unrelated {
+public:
+    void global_init() {}
+};
+
+void app_entry() {
+    auto bus = std::make_unique<SpiBus<int>>();
+    bus->write(1);
+    int a = calc_over(3);
+    double b = calc_over(1.5);
+    int c = calc_over(1, 2);
+    check_weak_signal(a + c + (int)b);
+    auto fn = std::bind(&SensorDriver::sample, nullptr);
+}
+"#,
+        )
+        .unwrap();
+
+        let storage = dir.path().join("storage");
+        let (model, cache_dir, _) =
+            WorkspaceEngine::prepare_model(root, Some(&storage), None, None);
+        let (engine, _ready) = WorkspaceEngine::build_from_model(model, cache_dir, |_| {});
+
+        // 1. P0: check_weak_signal must NOT be misclassified as weak
+        let weak_sig = engine
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.name == "check_weak_signal")
+            .expect("check_weak_signal node");
+        assert!(!weak_sig.is_weak, "check_weak_signal must not be weak");
+
+        // 2. P1: Overloaded functions must all exist as distinct SymbolIds
+        let calc_nodes: Vec<_> = engine
+            .graph
+            .nodes
+            .values()
+            .filter(|n| n.name == "calc_over")
+            .collect();
+        assert_eq!(calc_nodes.len(), 3, "All 3 calc_over overloads must be distinct nodes");
+
+        let read_nodes: Vec<_> = engine
+            .graph
+            .nodes
+            .values()
+            .filter(|n| n.name == "read_val")
+            .collect();
+        assert_eq!(read_nodes.len(), 2, "const and non-const read_val must be distinct nodes");
+
+        // 3. P1: Pure virtual interface node + transitive CHA (IBus -> MidBus -> SpiBus)
+        let iface_write = engine
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.id.starts_with("virt:iface:") && n.name.ends_with("IBus::write"))
+            .expect("Pure virtual IBus::write interface node");
+        let iface_slice = engine
+            .get_butterfly_slice(&iface_write.id, 1, 2, 20, true)
+            .unwrap();
+        assert!(
+            iface_slice
+                .downstream_nodes
+                .iter()
+                .any(|n| n.qualified_name.contains("SpiBus::write")),
+            "Transitive CHA must connect IBus::write -> SpiBus::write"
+        );
+
+        // 4. P1: this->helper_internal() and m_bus->write() and std::bind(&SensorDriver::sample)
+        let sample_node = engine
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.qualified_name.contains("SensorDriver::sample"))
+            .expect("SensorDriver::sample");
+        let sample_slice = engine
+            .get_butterfly_slice(&sample_node.id, 1, 2, 20, true)
+            .unwrap();
+        assert!(
+            sample_slice
+                .downstream_nodes
+                .iter()
+                .any(|n| n.name == "helper_internal"),
+            "this->helper_internal() must resolve"
+        );
+        assert!(
+            sample_slice
+                .downstream_nodes
+                .iter()
+                .any(|n| n.name.ends_with("write")),
+            "m_bus->write() must resolve via class field type"
+        );
+        assert!(
+            sample_slice
+                .upstream_nodes
+                .iter()
+                .any(|n| n.name == "app_entry"),
+            "std::bind(&SensorDriver::sample) must connect app_entry -> SensorDriver::sample"
+        );
+
+        // 5. P0: C++ CDB synthesis uses g++ and -std=c++17
+        let cdb_out = dir.path().join("cdb_out");
+        let (cdb_path, count, driver) = engine.synthesize_cdb_detailed(Some(&cdb_out)).unwrap();
+        assert_eq!(count, 1);
+        assert!(driver.ends_with("g++") || driver.ends_with("clang++"));
+        let cdb_txt = fs::read_to_string(cdb_path).unwrap();
+        assert!(cdb_txt.contains("-std=c++17"));
+
+        // 6. Phase A: find_paths from app_entry -> SpiBus::spi_hw_xfer across std::bind + m_bus->write + virtual CHA
+        let entry_id = engine
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.name == "app_entry")
+            .unwrap()
+            .id
+            .clone();
+        let xfer_id = engine
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.name == "spi_hw_xfer")
+            .unwrap()
+            .id
+            .clone();
+        let path_res = engine
+            .find_paths(&entry_id, &xfer_id, 10, 5, true)
+            .expect("find_paths should succeed");
+        assert!(
+            !path_res.paths.is_empty(),
+            "Must find path from app_entry -> spi_hw_xfer across async/virtual hops"
+        );
+        assert!(path_res.paths[0].hop_count >= 2);
+    }
+
+    #[test]
+    fn test_phase_b_global_var_race_struct_layout_and_hover() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+
+        fs::write(
+            root.join("src/telemetry.c"),
+            r#"
+#include <stdint.h>
+
+typedef struct {
+    uint8_t tag;
+    uint32_t timestamp;
+    uint8_t flags;
+} telemetry_pkt_t;
+
+static volatile uint32_t g_rx_counter = 0;
+
+void UART1_IRQHandler(void) {
+    g_rx_counter = g_rx_counter + 1;
+}
+
+uint32_t app_read_counter(void) {
+    telemetry_pkt_t pkt;
+    pkt.tag = 1;
+    return g_rx_counter + pkt.tag;
+}
+"#,
+        )
+        .unwrap();
+
+        let storage = dir.path().join("storage");
+        let (model, cache_dir, _) =
+            WorkspaceEngine::prepare_model(root, Some(&storage), None, Some(32));
+        let (engine, _) = WorkspaceEngine::build_from_model(model, cache_dir, |_| {});
+
+        // 1. Struct layout on 32-bit: tag(+0, 1B), pad(3B), timestamp(+4, 4B), flags(+8, 1B), tail_pad(3B) => total 12B
+        let layout = engine
+            .inspect_type_layout("telemetry_pkt_t")
+            .expect("telemetry_pkt_t layout");
+        assert_eq!(layout.total_bytes, 12);
+        assert_eq!(layout.align_bytes, 4);
+        assert_eq!(layout.fields.len(), 3);
+        assert_eq!(layout.fields[0].offset_bytes, 0);
+        assert_eq!(layout.fields[1].offset_bytes, 4);
+        assert_eq!(layout.fields[1].padding_before_bytes, 3);
+        assert_eq!(layout.fields[2].offset_bytes, 8);
+        assert_eq!(layout.tail_padding_bytes, 3);
+
+        // 2. Global var ISR write + app read cross-context race
+        let gv = engine
+            .inspect_global_var("g_rx_counter")
+            .expect("g_rx_counter inspection");
+        assert!(gv.writers.iter().any(|w| w.name == "UART1_IRQHandler" && w.is_isr));
+        assert!(gv.readers.iter().any(|r| r.name == "app_read_counter"));
+        assert!(gv.has_cross_context_race, "Must detect ISR write + main read race");
+
+        // 3. Cursor resolution with wordAtCursor hits GLOBAL_VAR and TYPE_DEF
+        let res_gv = engine.resolve_at_cursor_with_word(
+            &root.join("src/telemetry.c").to_string_lossy(),
+            19,
+            12,
+            Some("g_rx_counter"),
+        );
+        assert_eq!(res_gv.entity_kind, "GLOBAL_VAR");
+        assert!(res_gv.global_var_info.is_some());
+
+        let res_ty = engine.resolve_at_cursor_with_word(
+            &root.join("src/telemetry.c").to_string_lossy(),
+            17,
+            5,
+            Some("telemetry_pkt_t"),
+        );
+        assert_eq!(res_ty.entity_kind, "TYPE_DEF");
+        assert!(res_ty.type_layout_info.is_some());
+
+        // 4. Hover info returns rich markdown
+        let hover = engine
+            .get_hover_info(
+                &root.join("src/telemetry.c").to_string_lossy(),
+                17,
+                5,
+                "telemetry_pkt_t",
+            )
+            .expect("hover info");
+        assert!(hover.markdown.contains("12 B"));
+    }
+
+    #[test]
+    fn test_phase_c_macro_penetration_chained_return_and_file_lifecycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+
+        fs::write(
+            root.join("src/chain.cpp"),
+            r#"
+#define HAL_TRANSFER(x) \
+    hw_spi_commit(x)
+
+void hw_spi_commit(int x) {}
+
+class Channel {
+public:
+    void transmit(int v) {
+        HAL_TRANSFER(v);
+    }
+};
+
+class BusManager {
+public:
+    Channel* get_channel() { return nullptr; }
+};
+
+BusManager* get_bus() { return nullptr; }
+
+void run_pipeline() {
+    get_bus()->get_channel()->transmit(42);
+}
+"#,
+        )
+        .unwrap();
+
+        let storage = dir.path().join("storage");
+        let (model, cache_dir, _) =
+            WorkspaceEngine::prepare_model(root, Some(&storage), None, None);
+        let (mut engine, _) = WorkspaceEngine::build_from_model(model, cache_dir, |_| {});
+
+        // 1. Macro-body call penetration: Channel::transmit -> hw_spi_commit via macro HAL_TRANSFER
+        let transmit_id = engine
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.qualified_name.contains("Channel::transmit"))
+            .expect("Channel::transmit")
+            .id
+            .clone();
+        let tx_slice = engine
+            .get_butterfly_slice(&transmit_id, 1, 2, 20, true)
+            .unwrap();
+        assert!(
+            tx_slice
+                .downstream_nodes
+                .iter()
+                .any(|n| n.name == "hw_spi_commit"),
+            "Macro body call HAL_TRANSFER -> hw_spi_commit must penetrate"
+        );
+
+        // 2. Chained return_type resolution: run_pipeline -> get_channel()->transmit()
+        let run_id = engine
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.name == "run_pipeline")
+            .expect("run_pipeline")
+            .id
+            .clone();
+        let run_slice = engine
+            .get_butterfly_slice(&run_id, 1, 2, 20, true)
+            .unwrap();
+        assert!(
+            run_slice
+                .downstream_nodes
+                .iter()
+                .any(|n| n.qualified_name.contains("Channel::transmit")),
+            "Chained return-type call get_channel()->transmit() must resolve"
+        );
+
+        // 3. File create & delete lifecycle
+        let extra_file = root.join("src/extra_mod.cpp");
+        fs::write(&extra_file, "void newly_added_fn() {}\n").unwrap();
+        engine
+            .did_create_file(&extra_file.to_string_lossy())
+            .expect("did_create_file");
+        assert!(engine
+            .graph
+            .nodes
+            .values()
+            .any(|n| n.name == "newly_added_fn"));
+
+        fs::remove_file(&extra_file).unwrap();
+        engine
+            .did_delete_file(&extra_file.to_string_lossy())
+            .expect("did_delete_file");
+        assert!(!engine
+            .graph
+            .nodes
+            .values()
+            .any(|n| n.name == "newly_added_fn"));
     }
 }

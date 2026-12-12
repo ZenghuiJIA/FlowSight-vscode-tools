@@ -1,8 +1,10 @@
 import * as vscode from "vscode";
 import { EntryCategory, FeatureEntryDto, IndexReadyPayload } from "./types";
 
-type TreeNode =
-  | { kind: "meta"; label: string; description: string; command?: vscode.Command }
+export type EntrySortMode = "category" | "nodes" | "stack";
+
+export type TreeNode =
+  | { kind: "meta"; label: string; description: string; icon?: string; command?: vscode.Command }
   | { kind: "category"; category: EntryCategory; label: string; entries: FeatureEntryDto[] }
   | { kind: "entry"; entry: FeatureEntryDto };
 
@@ -19,12 +21,19 @@ const CATEGORY_LABELS: Record<EntryCategory, string> = {
   CMD_TABLE: "🎛️ 命令表 / 回调挂载",
 };
 
+const SORT_LABELS: Record<EntrySortMode, string> = {
+  category: "按领域分类",
+  nodes: "按调用规模降序",
+  stack: "按栈预算/节点降序",
+};
+
 export class EntryTreeProvider implements vscode.TreeDataProvider<TreeNode> {
   private readonly _onDidChangeTreeData = new vscode.EventEmitter<TreeNode | void>();
   public readonly onDidChangeTreeData = this._onDidChangeTreeData.event;
 
   private readyInfo: IndexReadyPayload | null = null;
   private entries: FeatureEntryDto[] = [];
+  private sortMode: EntrySortMode = "category";
 
   public updateData(ready: IndexReadyPayload | null, entries: FeatureEntryDto[]): void {
     this.readyInfo = ready;
@@ -32,12 +41,20 @@ export class EntryTreeProvider implements vscode.TreeDataProvider<TreeNode> {
     this._onDidChangeTreeData.fire();
   }
 
+  public cycleSortMode(): EntrySortMode {
+    const order: EntrySortMode[] = ["category", "nodes", "stack"];
+    const nextIdx = (order.indexOf(this.sortMode) + 1) % order.length;
+    this.sortMode = order[nextIdx];
+    this._onDidChangeTreeData.fire();
+    return this.sortMode;
+  }
+
   public getTreeItem(element: TreeNode): vscode.TreeItem {
     if (element.kind === "meta") {
       const item = new vscode.TreeItem(element.label, vscode.TreeItemCollapsibleState.None);
       item.description = element.description;
       item.command = element.command;
-      item.iconPath = new vscode.ThemeIcon("settings-gear");
+      item.iconPath = new vscode.ThemeIcon(element.icon || "settings-gear");
       return item;
     }
     if (element.kind === "category") {
@@ -50,9 +67,11 @@ export class EntryTreeProvider implements vscode.TreeDataProvider<TreeNode> {
     }
     const e = element.entry;
     const item = new vscode.TreeItem(e.displayName, vscode.TreeItemCollapsibleState.None);
-    item.description = `${e.file}:${e.lineStart} · ${e.nodeCount} nodes`;
+    const stkPart = e.rtosAllocatedStackBytes ? ` · 栈 ${e.rtosAllocatedStackBytes}B` : "";
+    item.description = `${e.file}:${e.lineStart} · ${e.nodeCount} nodes${stkPart}`;
     item.tooltip = e.summary;
     item.iconPath = new vscode.ThemeIcon("symbol-function");
+    item.contextValue = "flowsightEntry";
     item.command = {
       command: "flowsight.openSymbolInGraph",
       title: "Open in FlowSight",
@@ -69,15 +88,37 @@ export class EntryTreeProvider implements vscode.TreeDataProvider<TreeNode> {
           kind: "meta",
           label: `模式: ${this.readyInfo.domainProfile}`,
           description: `${this.readyInfo.sourceKind} · ${this.readyInfo.totalSymbols} 符号`,
+          icon: "pulse",
         });
         roots.push({
           kind: "meta",
           label: `Target: ${this.readyInfo.activeTarget || "Default"}`,
           description:
             this.readyInfo.availableTargets.length > 1 ? "点击切换 Target" : `${this.readyInfo.elapsedMs}ms`,
+          icon: "settings-gear",
           command: {
             command: "flowsight.switchTarget",
             title: "Switch Build Target",
+          },
+        });
+        roots.push({
+          kind: "meta",
+          label: "clangd CDB",
+          description: "点击生成/同步 compile_commands.json",
+          icon: "json",
+          command: {
+            command: "flowsight.synthesizeCdb",
+            title: "Generate Virtual compile_commands.json",
+          },
+        });
+        roots.push({
+          kind: "meta",
+          label: `排序: ${SORT_LABELS[this.sortMode]}`,
+          description: "点击切换",
+          icon: "sort-precedence",
+          command: {
+            command: "flowsight.cycleEntrySort",
+            title: "Cycle Entry Sort Mode",
           },
         });
       } else {
@@ -85,7 +126,28 @@ export class EntryTreeProvider implements vscode.TreeDataProvider<TreeNode> {
           kind: "meta",
           label: "正在构建索引...",
           description: "FlowSight Rust Daemon",
+          icon: "sync~spin",
         });
+      }
+
+      if (this.sortMode === "nodes") {
+        const sorted = [...this.entries].sort((a, b) => b.nodeCount - a.nodeCount);
+        for (const entry of sorted) {
+          roots.push({ kind: "entry", entry });
+        }
+        return roots;
+      }
+
+      if (this.sortMode === "stack") {
+        const sorted = [...this.entries].sort(
+          (a, b) =>
+            (b.rtosAllocatedStackBytes ?? 0) - (a.rtosAllocatedStackBytes ?? 0) ||
+            b.nodeCount - a.nodeCount
+        );
+        for (const entry of sorted) {
+          roots.push({ kind: "entry", entry });
+        }
+        return roots;
       }
 
       const grouped = new Map<EntryCategory, FeatureEntryDto[]>();

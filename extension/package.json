@@ -119,6 +119,23 @@
       {
         "command": "flowsight.exportPortingBundle",
         "title": "FlowSight: Export Porting Package"
+      },
+      {
+        "command": "flowsight.cycleEntrySort",
+        "title": "FlowSight: Switch Entry Sort Mode",
+        "icon": "$(sort-precedence)"
+      },
+      {
+        "command": "flowsight.openEntryInButterfly",
+        "title": "在实时大纲/关系图中打开"
+      },
+      {
+        "command": "flowsight.setPathStart",
+        "title": "设为 A➔B 路径起点"
+      },
+      {
+        "command": "flowsight.setPathEnd",
+        "title": "设为 A➔B 路径终点"
       }
     ],
     "menus": {
@@ -139,6 +156,28 @@
           "command": "flowsight.reindex",
           "when": "view == flowsight.entriesView",
           "group": "navigation@2"
+        },
+        {
+          "command": "flowsight.cycleEntrySort",
+          "when": "view == flowsight.entriesView",
+          "group": "navigation@3"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "flowsight.openEntryInButterfly",
+          "when": "view == flowsight.entriesView && viewItem == flowsightEntry",
+          "group": "inline@1"
+        },
+        {
+          "command": "flowsight.setPathStart",
+          "when": "view == flowsight.entriesView && viewItem == flowsightEntry",
+          "group": "flowsight_path@1"
+        },
+        {
+          "command": "flowsight.setPathEnd",
+          "when": "view == flowsight.entriesView && viewItem == flowsightEntry",
+          "group": "flowsight_path@2"
         }
       ],
       "editor/context": [
@@ -174,6 +213,11 @@
           "default": true,
           "description": "Show FlowSight call count, callback provenance, and stack frame CodeLens above C/C++ functions."
         },
+        "flowsight.enableHoverInfo": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show lightweight FlowSight Hover cards (struct sizeof/padding, global var race warnings, function stack & callback triggers) even without clangd."
+        },
         "flowsight.enableLspEnrichment": {
           "type": "boolean",
           "default": true,
@@ -194,6 +238,50 @@
           ],
           "default": "beside",
           "description": "Default location for the live relation graph: right-side split editor or bottom panel."
+        },
+        "flowsight.clangd.autoSync": {
+          "type": "boolean",
+          "default": false,
+          "description": "Automatically regenerate compile_commands.json and update clangd configuration when indexing completes or target switches."
+        },
+        "flowsight.clangd.outputLocation": {
+          "type": "string",
+          "enum": [
+            "storage",
+            "vscode",
+            "root"
+          ],
+          "default": "storage",
+          "description": "Where FlowSight writes synthesized compile_commands.json: extension storage (zero-pollution), .vscode/flowsight/, or workspace root."
+        },
+        "flowsight.noiseFilterPatterns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "printf",
+            "printk",
+            "pr_.*",
+            "dev_dbg",
+            "dev_info",
+            "LOG_.*",
+            "memset",
+            "memcpy",
+            "memmove",
+            "strlen",
+            "snprintf",
+            "vsnprintf",
+            "mutex_.*",
+            "spin_lock.*",
+            "spin_unlock.*"
+          ],
+          "description": "Regex patterns for noisy utility/logging functions hidden when Noise Filter is enabled."
+        },
+        "flowsight.hideNoiseByDefault": {
+          "type": "boolean",
+          "default": true,
+          "description": "Hide noisy utility/logging functions in Live Relation Tree/Graph by default."
         }
       }
     }

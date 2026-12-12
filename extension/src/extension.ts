@@ -1,7 +1,8 @@
+import * as path from "node:path";
 import * as vscode from "vscode";
 import { DaemonClient } from "./daemonClient";
 import { EditorSyncManager } from "./editorDecorations";
-import { EntryTreeProvider } from "./entryTreeView";
+import { EntryTreeProvider, TreeNode } from "./entryTreeView";
 import { RelationViewController } from "./cursorFollower";
 import { FeatureEntryDto, IndexReadyPayload, SymbolNodeDto, WorkspaceInitSummary } from "./types";
 
@@ -29,6 +30,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.languages.registerCodeLensProvider(
       [{ language: "c" }, { language: "cpp" }],
       editorSync
+    ),
+    vscode.languages.registerHoverProvider(
+      [{ language: "c" }, { language: "cpp" }],
+      editorSync
     )
   );
 
@@ -38,6 +43,69 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     statusBar.text = `$(sync~spin) FlowSight ${prog.percent}%`;
     statusBar.tooltip = `${prog.stage} ${prog.detail}`;
   });
+
+  const resolveCdbOutputDir = (): string | undefined => {
+    const folder = vscode.workspace.workspaceFolders?.[0];
+    const loc = vscode.workspace
+      .getConfiguration("flowsight")
+      .get<string>("clangd.outputLocation", "storage");
+    if (folder) {
+      if (loc === "vscode") return path.join(folder.uri.fsPath, ".vscode", "flowsight");
+      if (loc === "root") return folder.uri.fsPath;
+    }
+    return undefined;
+  };
+
+  const applyClangdConfigAndRestart = async (cdbDir: string, queryDriver?: string | null) => {
+    const cfg = vscode.workspace.getConfiguration("clangd");
+    const currentArgs = cfg.get<string[]>("arguments", []);
+    const filtered = currentArgs.filter(
+      (a) =>
+        !a.startsWith("--compile-commands-dir=") &&
+        (!queryDriver || !a.startsWith("--query-driver="))
+    );
+    filtered.push(`--compile-commands-dir=${cdbDir}`);
+    if (queryDriver) {
+      filtered.push(`--query-driver=${queryDriver}`);
+    }
+    await cfg.update("arguments", filtered, vscode.ConfigurationTarget.Workspace);
+    try {
+      await vscode.commands.executeCommand("clangd.restart");
+    } catch {
+      // clangd extension may not be installed
+    }
+  };
+
+  const syncCdb = async (interactive: boolean) => {
+    try {
+      const outDir = resolveCdbOutputDir();
+      const res = await daemon.request<{
+        compileCommandsPath: string;
+        compileCommandsDir: string;
+        entryCount: number;
+        compilerDriver: string;
+        queryDriver?: string | null;
+      }>("workspace/synthesizeCompileCommands", { outputDir: outDir ?? "" }, 5000);
+
+      if (interactive) {
+        const driverNote = res.queryDriver ? ` · query-driver 已探测` : "";
+        const action = await vscode.window.showInformationMessage(
+          `FlowSight: 已生成 compile_commands.json (${res.entryCount} 个翻译单元 · ${res.compilerDriver}${driverNote}): ${res.compileCommandsPath}`,
+          "配置 clangd 并重启"
+        );
+        if (action === "配置 clangd 并重启") {
+          await applyClangdConfigAndRestart(res.compileCommandsDir, res.queryDriver);
+          vscode.window.showInformationMessage("FlowSight: 已更新 clangd 参数并触发重启。");
+        }
+      } else {
+        await applyClangdConfigAndRestart(res.compileCommandsDir, res.queryDriver);
+      }
+    } catch (err) {
+      if (interactive) {
+        vscode.window.showErrorMessage(`生成失败: ${String(err)}`);
+      }
+    }
+  };
 
   daemon.onReady(async (ready) => {
     latestReady = ready;
@@ -52,16 +120,23 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }
     editorSync.refreshCodeLenses();
     relationController.setReadyInfo(ready);
+
+    if (vscode.workspace.getConfiguration("flowsight").get<boolean>("clangd.autoSync", false)) {
+      void syncCdb(false);
+    }
   });
 
   const initWorkspace = async (preferredTarget?: string) => {
-    const folder = vscode.workspace.workspaceFolders?.[0];
-    if (!folder) return;
+    const folders = vscode.workspace.workspaceFolders;
+    if (!folders || folders.length === 0) return;
+    const primary = folders[0];
+    const extraRoots = folders.slice(1).map((f) => f.uri.fsPath);
     try {
       await daemon.request<{ summary: WorkspaceInitSummary }>(
         "workspace/initialize",
         {
-          workspaceRoot: folder.uri.fsPath,
+          workspaceRoot: primary.uri.fsPath,
+          extraRoots,
           storageDir: context.storageUri?.fsPath ?? "",
           preferredTarget,
         },
@@ -73,8 +148,70 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }
   };
 
-  // Incremental reparse on save (< 5ms)
+  daemon.onDidRestart(() => {
+    void initWorkspace(latestReady?.activeTarget);
+  });
+
+  // FileSystemWatcher for created/deleted C/C++ files & build config changes
+  const codeWatcher = vscode.workspace.createFileSystemWatcher("**/*.{c,cc,cpp,cxx,h,hh,hpp}");
+  const cfgWatcher = vscode.workspace.createFileSystemWatcher(
+    "**/{CMakeLists.txt,compile_commands.json,.config,*.uvprojx,*.ewp}"
+  );
+  let cfgDebounce: NodeJS.Timeout | null = null;
+  const triggerConfigReindex = () => {
+    if (cfgDebounce) clearTimeout(cfgDebounce);
+    cfgDebounce = setTimeout(() => {
+      daemon.log("Project configuration changed, triggering workspace reindex...");
+      void initWorkspace(latestReady?.activeTarget);
+    }, 1200);
+  };
   context.subscriptions.push(
+    codeWatcher,
+    cfgWatcher,
+    codeWatcher.onDidCreate(async (uri) => {
+      try {
+        await daemon.request("workspace/didCreateFile", { filePath: uri.fsPath }, 5000);
+        editorSync.refreshCodeLenses();
+      } catch {
+        // ignore
+      }
+    }),
+    codeWatcher.onDidDelete(async (uri) => {
+      try {
+        await daemon.request("workspace/didDeleteFile", { filePath: uri.fsPath }, 5000);
+        editorSync.refreshCodeLenses();
+      } catch {
+        // ignore
+      }
+    }),
+    cfgWatcher.onDidChange(triggerConfigReindex),
+    cfgWatcher.onDidCreate(triggerConfigReindex),
+    vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      void initWorkspace(latestReady?.activeTarget);
+    })
+  );
+
+  // Incremental reparse on save (< 5ms) + debounced unsaved buffer sync (600ms)
+  let editDebounce: NodeJS.Timeout | null = null;
+  context.subscriptions.push(
+    vscode.workspace.onDidChangeTextDocument((ev) => {
+      if (!["c", "cpp"].includes(ev.document.languageId)) return;
+      if (ev.contentChanges.length === 0) return;
+      if (editDebounce) clearTimeout(editDebounce);
+      const doc = ev.document;
+      editDebounce = setTimeout(async () => {
+        try {
+          await daemon.request(
+            "workspace/didChangeFile",
+            { filePath: doc.uri.fsPath, content: doc.getText() },
+            3000
+          );
+          editorSync.refreshCodeLenses();
+        } catch {
+          // ignore
+        }
+      }, 600);
+    }),
     vscode.workspace.onDidSaveTextDocument(async (doc) => {
       if (!["c", "cpp"].includes(doc.languageId)) return;
       try {
@@ -165,24 +302,37 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       }
     }),
     vscode.commands.registerCommand("flowsight.synthesizeCdb", async () => {
-      const folder = vscode.workspace.workspaceFolders?.[0];
-      try {
-        const res = await daemon.request<{ compileCommandsPath: string }>(
-          "workspace/synthesizeCompileCommands",
-          { outputDir: folder ? undefined : "" },
-          5000
-        );
-        vscode.window.showInformationMessage(
-          `FlowSight: 已生成零污染虚拟 compile_commands.json: ${res.compileCommandsPath}`
-        );
-      } catch (err) {
-        vscode.window.showErrorMessage(`生成失败: ${String(err)}`);
-      }
+      await syncCdb(true);
     }),
     vscode.commands.registerCommand("flowsight.reindex", () => initWorkspace()),
     vscode.commands.registerCommand("flowsight.exportPortingBundle", () =>
       relationController.exportCurrentPortingBundle()
-    )
+    ),
+    vscode.commands.registerCommand("flowsight.cycleEntrySort", () => {
+      const mode = entryTree.cycleSortMode();
+      vscode.window.setStatusBarMessage(`FlowSight 入口排序已切换: ${mode}`, 2000);
+    }),
+    vscode.commands.registerCommand("flowsight.openEntryInButterfly", async (node?: TreeNode) => {
+      if (node && node.kind === "entry") {
+        await relationController.openSymbol(node.entry.entryNodeId, false, true);
+      }
+    }),
+    vscode.commands.registerCommand("flowsight.setPathStart", (node?: TreeNode) => {
+      if (node && node.kind === "entry") {
+        relationController.openPathFinderWithSymbol("start", {
+          id: node.entry.entryNodeId,
+          name: node.entry.name,
+        });
+      }
+    }),
+    vscode.commands.registerCommand("flowsight.setPathEnd", (node?: TreeNode) => {
+      if (node && node.kind === "entry") {
+        relationController.openPathFinderWithSymbol("end", {
+          id: node.entry.entryNodeId,
+          name: node.entry.name,
+        });
+      }
+    })
   );
 
   // Start background incremental indexing immediately

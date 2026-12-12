@@ -104,10 +104,71 @@ export interface ButterflySliceResponse {
   totalOutgoing: number;
 }
 
+export interface SymbolRefDto {
+  id: string;
+  name: string;
+  qualifiedName: string;
+  file: string;
+  absPath: string;
+  lineStart: number;
+  isIsr: boolean;
+  isCallback: boolean;
+  layer: ArchLayer;
+}
+
+export interface GlobalVarInspectionDto {
+  name: string;
+  typeStr: string;
+  bytes: number;
+  file: string;
+  absPath: string;
+  line: number;
+  isStatic: boolean;
+  writers: SymbolRefDto[];
+  readers: SymbolRefDto[];
+  hasCrossContextRace: boolean;
+  raceSummary?: string | null;
+}
+
+export interface TypeFieldLayoutDto {
+  name: string;
+  typeStr: string;
+  offsetBytes: number;
+  sizeBytes: number;
+  alignBytes: number;
+  paddingBeforeBytes: number;
+  isPtr: boolean;
+  isFnPtr: boolean;
+  arrayDims: string[];
+}
+
+export interface TypeLayoutDto {
+  name: string;
+  kind: string;
+  totalBytes: number;
+  alignBytes: number;
+  tailPaddingBytes: number;
+  archBits: number;
+  baseClasses: string[];
+  derivedClasses: string[];
+  fields: TypeFieldLayoutDto[];
+  methods: unknown[];
+  usedBy: SymbolRefDto[];
+}
+
+export interface HoverInfoDto {
+  kind: string;
+  title: string;
+  markdown: string;
+}
+
 export interface CursorResolveResponse {
   focusSymbol: SymbolNodeDto | null;
   enclosingSymbol?: SymbolNodeDto | null;
   matchedBy: string;
+  entityKind?: "FUNCTION" | "GLOBAL_VAR" | "TYPE_DEF" | "NONE";
+  globalVarInfo?: GlobalVarInspectionDto | null;
+  typeLayoutInfo?: TypeLayoutDto | null;
 }
 
 export interface FeatureEntryDto {
@@ -218,6 +279,22 @@ export interface FeatureChainResponse {
   staticFlowOutline: FlowStepDto[];
   stateMachines: StateMachineTimelineDto[];
   dataRelays: GlobalVarDto[];
+}
+
+export interface CallPathDto {
+  nodeIds: string[];
+  edgeIds: string[];
+  hopCount: number;
+  hasAsyncHop: boolean;
+  totalStackBytes: number;
+}
+
+export interface PathFinderResponse {
+  fromSymbolId: string;
+  toSymbolId: string;
+  paths: CallPathDto[];
+  nodes: SymbolNodeDto[];
+  edges: RelationEdgeDto[];
 }
 
 export interface PortingBundleResponse {

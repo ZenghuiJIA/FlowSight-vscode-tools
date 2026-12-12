@@ -172,6 +172,80 @@ export interface IndexReadyPayload {
   suCalibratedCount: number;
 }
 
+export interface CallPathDto {
+  nodeIds: string[];
+  edgeIds: string[];
+  hopCount: number;
+  hasAsyncHop: boolean;
+  totalStackBytes: number;
+}
+
+export interface PathFinderResponse {
+  fromSymbolId: string;
+  toSymbolId: string;
+  paths: CallPathDto[];
+  nodes: SymbolNodeDto[];
+  edges: RelationEdgeDto[];
+}
+
+export interface PinnedSymbolItem {
+  id: string;
+  name: string;
+  file: string;
+}
+
+export interface SymbolRefDto {
+  id: string;
+  name: string;
+  qualifiedName: string;
+  file: string;
+  absPath: string;
+  lineStart: number;
+  isIsr: boolean;
+  isCallback: boolean;
+  layer: ArchLayer;
+}
+
+export interface GlobalVarInspectionDto {
+  name: string;
+  typeStr: string;
+  bytes: number;
+  file: string;
+  absPath: string;
+  line: number;
+  isStatic: boolean;
+  writers: SymbolRefDto[];
+  readers: SymbolRefDto[];
+  hasCrossContextRace: boolean;
+  raceSummary?: string | null;
+}
+
+export interface TypeFieldLayoutDto {
+  name: string;
+  typeStr: string;
+  offsetBytes: number;
+  sizeBytes: number;
+  alignBytes: number;
+  paddingBeforeBytes: number;
+  isPtr: boolean;
+  isFnPtr: boolean;
+  arrayDims: string[];
+}
+
+export interface TypeLayoutDto {
+  name: string;
+  kind: string;
+  totalBytes: number;
+  alignBytes: number;
+  tailPaddingBytes: number;
+  archBits: number;
+  baseClasses: string[];
+  derivedClasses: string[];
+  fields: TypeFieldLayoutDto[];
+  methods: unknown[];
+  usedBy: SymbolRefDto[];
+}
+
 export interface HostStatePayload {
   uiMode: "LIVE_BUTTERFLY" | "STUDIO";
   locked: boolean;
@@ -180,14 +254,23 @@ export interface HostStatePayload {
   includeBindEdges: boolean;
   enclosingSymbolId: string | null;
   matchedBy: string;
+  activeEntityKind?: "FUNCTION" | "GLOBAL_VAR" | "TYPE_DEF";
+  globalVarInfo?: GlobalVarInspectionDto | null;
+  typeLayoutInfo?: TypeLayoutDto | null;
   butterfly: ButterflySliceResponse | null;
   studio: FeatureChainResponse | null;
   readyInfo: IndexReadyPayload | null;
   isBottomDocked: boolean;
+  expandedUpstreamIds?: string[];
+  expandedDownstreamIds?: string[];
+  noisePatterns?: string[];
+  hideNoiseByDefault?: boolean;
 }
 
 export interface LspHintItem {
   name: string;
   filePath: string;
   line1Based: number;
+  direction?: "incoming" | "outgoing" | "subtype";
+  detail?: string;
 }

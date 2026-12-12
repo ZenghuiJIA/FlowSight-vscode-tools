@@ -2,8 +2,8 @@ use crate::preprocessor::{eval_const_expr, prune_inactive_branches};
 use crate::types::{
     is_heap_api, AstCallArg, AstDirectCall, AstIndirectCall, AstLocalDecl, AstParam,
     AstParamForward, AstSlotCopy, AstSlotWrite, DeclRef, FileSymbolSummary, FuncSummary,
-    GlobalVarSummary, MacroCallInfo, SlotKey, StructInitFieldBinding, TypeDefSummary,
-    TypeFieldSummary, TypeKind,
+    GlobalVarSummary, MacroCallInfo, MethodDeclSummary, SlotKey, StructInitFieldBinding,
+    TypeDefSummary, TypeFieldSummary, TypeKind,
 };
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
@@ -55,7 +55,7 @@ pub fn parse_file_summary(
     let prune_res = prune_inactive_branches(raw_content, project_defines, strict_macros);
     let source = &prune_res.pruned_source;
     let includes = extract_includes(source);
-    let (all_defines, mut const_macros) = extract_defines(source, external_consts);
+    let (all_defines, mut const_macros, macro_call_bodies) = extract_defines(source, external_consts);
 
     // Update consts with any external macros
     for (k, v) in external_consts {
@@ -88,6 +88,7 @@ pub fn parse_file_summary(
     let mut functions = Vec::new();
     let mut declarations = Vec::new();
     let mut top_level_macros = Vec::new();
+    let mut using_namespaces = Vec::new();
 
     let mut file_var_types = external_var_types.clone();
 
@@ -103,6 +104,7 @@ pub fn parse_file_summary(
         &mut globals,
         &mut declarations,
         &mut top_level_macros,
+        &mut using_namespaces,
         &mut file_var_types,
     );
 
@@ -154,8 +156,10 @@ pub fn parse_file_summary(
         is_cpp,
         is_header,
         includes,
+        using_namespaces,
         const_macros,
         all_defines,
+        macro_call_bodies,
         type_defs,
         globals,
         functions,
@@ -187,8 +191,10 @@ fn empty_summary(
         is_cpp,
         is_header,
         includes,
+        using_namespaces: Vec::new(),
         const_macros,
         all_defines,
+        macro_call_bodies: HashMap::new(),
         type_defs: Vec::new(),
         globals: Vec::new(),
         functions: Vec::new(),
@@ -261,18 +267,54 @@ fn parse_with_thread_local_parser(source: &str, is_cpp: bool) -> Option<tree_sit
     }
 }
 
+fn extract_macro_callees(macro_name: &str, params: &HashSet<String>, body: &str) -> Vec<String> {
+    static CALL_RE: OnceLock<Regex> = OnceLock::new();
+    let call_re = CALL_RE.get_or_init(|| Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(").unwrap());
+    let mut out = Vec::new();
+    for caps in call_re.captures_iter(body) {
+        let ident = &caps[1];
+        if ident != macro_name
+            && !params.contains(ident)
+            && !is_c_keyword(ident)
+            && ident != "sizeof"
+            && ident != "defined"
+            && !out.iter().any(|x| x == ident)
+        {
+            out.push(ident.to_string());
+        }
+    }
+    out
+}
+
 fn extract_defines(
     content: &str,
     external_consts: &HashMap<String, i64>,
-) -> (HashMap<String, Option<String>>, HashMap<String, i64>) {
+) -> (
+    HashMap<String, Option<String>>,
+    HashMap<String, i64>,
+    HashMap<String, Vec<String>>,
+) {
     let mut all_defines: HashMap<String, Option<String>> = HashMap::new();
     let mut consts = external_consts.clone();
-    for raw_line in content.lines() {
+    let mut macro_call_bodies: HashMap<String, Vec<String>> = HashMap::new();
+    let raw_lines: Vec<&str> = content.lines().collect();
+    let mut idx = 0usize;
+    while idx < raw_lines.len() {
+        let raw_line = raw_lines[idx];
+        idx += 1;
         let trimmed = raw_line.trim();
         if !trimmed.starts_with('#') {
             continue;
         }
-        let after_hash = trimmed[1..].trim_start();
+        // Join backslash-continued multi-line macro definitions
+        let mut joined = trimmed.to_string();
+        while joined.ends_with('\\') && idx < raw_lines.len() {
+            joined.pop();
+            joined.push(' ');
+            joined.push_str(raw_lines[idx].trim());
+            idx += 1;
+        }
+        let after_hash = joined[1..].trim_start();
         if let Some(rest) = after_hash
             .strip_prefix("define")
             .filter(|r| r.starts_with(char::is_whitespace))
@@ -296,12 +338,29 @@ fn extract_defines(
                 continue;
             }
             let after_name = &body[name_end..];
-            let val_opt = if after_name.starts_with('(') {
-                None
+            let (val_opt, macro_rhs, param_set) = if let Some(after_paren) = after_name.strip_prefix('(') {
+                if let Some(close_idx) = after_paren.find(')') {
+                    let pset: HashSet<String> = after_paren[..close_idx]
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let rhs = after_paren[close_idx + 1..].trim();
+                    (None, Some(rhs), pset)
+                } else {
+                    (None, None, HashSet::new())
+                }
             } else {
                 let v = after_name.trim();
-                if v.is_empty() { None } else { Some(v.to_string()) }
+                let vo = if v.is_empty() { None } else { Some(v.to_string()) };
+                (vo, if v.is_empty() { None } else { Some(v) }, HashSet::new())
             };
+            if let Some(rhs) = macro_rhs {
+                let callees = extract_macro_callees(name, &param_set, rhs);
+                if !callees.is_empty() {
+                    macro_call_bodies.insert(name.to_string(), callees);
+                }
+            }
             if let Some(ref val) = val_opt {
                 if let Some(num) = eval_const_expr(val, &consts) {
                     consts.insert(name.to_string(), num);
@@ -323,10 +382,11 @@ fn extract_defines(
             if is_c_ident(ident) {
                 all_defines.remove(ident);
                 consts.remove(ident);
+                macro_call_bodies.remove(ident);
             }
         }
     }
-    (all_defines, consts)
+    (all_defines, consts, macro_call_bodies)
 }
 
 fn node_text<'a>(node: Node, src: &'a [u8]) -> &'a str {
@@ -359,8 +419,42 @@ fn find_first_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
     None
 }
 
+fn unwrap_smart_ptr_type(cleaned: &str) -> String {
+    let prefixes = [
+        "std::unique_ptr<",
+        "unique_ptr<",
+        "std::shared_ptr<",
+        "shared_ptr<",
+        "std::weak_ptr<",
+        "weak_ptr<",
+        "std::optional<",
+        "optional<",
+        "std::reference_wrapper<",
+        "reference_wrapper<",
+    ];
+    for p in prefixes {
+        if let Some(rest) = cleaned.strip_prefix(p) {
+            if let Some(inner) = rest.strip_suffix('>') {
+                let first_arg = inner.split(',').next().unwrap_or(inner).trim();
+                let unwrapped = first_arg
+                    .trim_start_matches("const ")
+                    .trim_start_matches("struct ")
+                    .trim_start_matches("class ")
+                    .trim_end_matches('*')
+                    .trim_end_matches('&')
+                    .trim();
+                if !unwrapped.is_empty() {
+                    return unwrapped.to_string();
+                }
+            }
+        }
+    }
+    cleaned.to_string()
+}
+
 fn clean_type_name(raw: &str) -> String {
-    raw.trim()
+    let base = raw
+        .trim()
         .trim_start_matches("const ")
         .trim_start_matches("volatile ")
         .trim_start_matches("static ")
@@ -368,8 +462,26 @@ fn clean_type_name(raw: &str) -> String {
         .trim_start_matches("union ")
         .trim_start_matches("enum ")
         .trim_start_matches("class ")
-        .trim()
-        .to_string()
+        .trim();
+    unwrap_smart_ptr_type(base)
+}
+
+fn normalize_param_type(raw_param: &str) -> String {
+    let no_default = raw_param.split('=').next().unwrap_or(raw_param).trim();
+    let tokens: Vec<&str> = no_default.split_whitespace().collect();
+    if tokens.is_empty() {
+        return String::new();
+    }
+    let joined = tokens.join(" ");
+    let s = joined
+        .replace(" *", "*")
+        .replace("* ", "*")
+        .replace(" &", "&")
+        .replace("& ", "&")
+        .replace("struct ", "")
+        .replace("class ", "")
+        .replace("enum ", "");
+    s.trim().to_string()
 }
 
 fn extract_decl_base_type(decl: Node, src: &[u8]) -> Option<String> {
@@ -445,6 +557,7 @@ fn extract_array_dims(node: Node, src: &[u8]) -> Vec<String> {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn collect_top_level(
     node: Node,
     src: &[u8],
@@ -456,6 +569,7 @@ fn collect_top_level(
     globals: &mut Vec<GlobalVarSummary>,
     declarations: &mut Vec<DeclRef>,
     top_level_macros: &mut Vec<MacroCallInfo>,
+    using_namespaces: &mut Vec<String>,
     var_types: &mut HashMap<String, String>,
 ) {
     let mut cursor = node.walk();
@@ -465,7 +579,7 @@ fn collect_top_level(
                 parse_typedef(child, src, type_defs);
             }
             "struct_specifier" | "union_specifier" | "class_specifier" | "enum_specifier" => {
-                parse_aggregate_type(child, src, None, type_defs);
+                parse_aggregate_type(child, src, None, ns, type_defs);
             }
             "declaration" | "field_declaration" => {
                 parse_top_level_decl(
@@ -477,6 +591,18 @@ fn collect_top_level(
                     declarations,
                     var_types,
                 );
+            }
+            "using_declaration" => {
+                let raw = node_text(child, src).trim();
+                if let Some(rest) = raw.strip_prefix("using") {
+                    let rest = rest.trim().trim_end_matches(';').trim();
+                    if let Some(ns_part) = rest.strip_prefix("namespace") {
+                        let ns_name = ns_part.trim().to_string();
+                        if !ns_name.is_empty() && !using_namespaces.contains(&ns_name) {
+                            using_namespaces.push(ns_name);
+                        }
+                    }
+                }
             }
             "expression_statement" | "call_expression" => {
                 // Top-level macros like module_init(foo); EXPORT_SYMBOL(bar);
@@ -522,6 +648,7 @@ fn collect_top_level(
                         globals,
                         declarations,
                         top_level_macros,
+                        using_namespaces,
                         var_types,
                     );
                 }
@@ -531,7 +658,8 @@ fn collect_top_level(
             | "preproc_else"
             | "preproc_elif"
             | "linkage_specification"
-            | "declaration_list" => {
+            | "declaration_list"
+            | "template_declaration" => {
                 collect_top_level(
                     child,
                     src,
@@ -543,6 +671,7 @@ fn collect_top_level(
                     globals,
                     declarations,
                     top_level_macros,
+                    using_namespaces,
                     var_types,
                 );
             }
@@ -572,13 +701,14 @@ fn parse_typedef(node: Node, src: &[u8], out: &mut Vec<TypeDefSummary>) {
     if let Some(ty) = node.child_by_field_name("type") {
         match ty.kind() {
             "struct_specifier" | "union_specifier" | "class_specifier" | "enum_specifier" => {
-                parse_aggregate_type(ty, src, alias_names.first().map(|s| s.as_str()), out);
+                parse_aggregate_type(ty, src, alias_names.first().map(|s| s.as_str()), None, out);
                 for extra in alias_names.iter().skip(1) {
                     if let Some(base_n) = alias_names.first() {
                         out.push(TypeDefSummary {
                             name: extra.clone(),
                             kind: TypeKind::TypedefAlias(base_n.clone()),
                             fields: Vec::new(),
+                            methods: Vec::new(),
                             base_classes: Vec::new(),
                             is_ptr_alias,
                         });
@@ -592,6 +722,7 @@ fn parse_typedef(node: Node, src: &[u8], out: &mut Vec<TypeDefSummary>) {
                         name: alias,
                         kind: TypeKind::TypedefAlias(target_t.clone()),
                         fields: Vec::new(),
+                        methods: Vec::new(),
                         base_classes: Vec::new(),
                         is_ptr_alias,
                     });
@@ -605,6 +736,7 @@ fn parse_aggregate_type(
     node: Node,
     src: &[u8],
     typedef_alias: Option<&str>,
+    ns: Option<&str>,
     out: &mut Vec<TypeDefSummary>,
 ) {
     let kind = match node.kind() {
@@ -625,17 +757,52 @@ fn parse_aggregate_type(
         if ch.kind() == "base_class_clause" {
             let mut bc = ch.walk();
             for sub in ch.children(&mut bc) {
-                if sub.kind() == "type_identifier" {
-                    base_classes.push(node_text(sub, src).trim().to_string());
+                match sub.kind() {
+                    "type_identifier" | "qualified_identifier" | "scoped_identifier" => {
+                        let b = node_text(sub, src).trim().to_string();
+                        if !b.is_empty() {
+                            base_classes.push(b);
+                        }
+                    }
+                    "template_type" => {
+                        if let Some(nm) = sub.child_by_field_name("name") {
+                            let b = node_text(nm, src).trim().to_string();
+                            if !b.is_empty() {
+                                base_classes.push(b);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
     }
 
+    let cls_owner = tag_name
+        .as_deref()
+        .or(typedef_alias)
+        .unwrap_or("")
+        .to_string();
+    let qual_cls = match (ns, cls_owner.as_str()) {
+        (Some(n), c) if !c.is_empty() && !c.contains("::") => format!("{}::{}", n, c),
+        (_, c) => c.to_string(),
+    };
+
     let mut fields = Vec::new();
+    let mut methods = Vec::new();
     if let Some(body) = node.child_by_field_name("body") {
         let mut bc = body.walk();
         for ch in body.children(&mut bc) {
+            if matches!(ch.kind(), "field_declaration" | "declaration") {
+                if let Some(fn_decl) = find_first_kind(ch, "function_declarator") {
+                    if !cls_owner.is_empty() {
+                        if let Some(m) = parse_member_method_decl(ch, fn_decl, src, &cls_owner, &qual_cls) {
+                            methods.push(m);
+                        }
+                    }
+                    continue;
+                }
+            }
             if ch.kind() == "field_declaration" {
                 let base_t = extract_decl_base_type(ch, src).unwrap_or_else(|| "int".to_string());
                 let mut fc = ch.walk();
@@ -667,11 +834,16 @@ fn parse_aggregate_type(
     }
 
     if let Some(tn) = tag_name {
-        if !fields.is_empty() || matches!(kind, TypeKind::Enum | TypeKind::Class) || !base_classes.is_empty() {
+        if !fields.is_empty()
+            || !methods.is_empty()
+            || matches!(kind, TypeKind::Enum | TypeKind::Class)
+            || !base_classes.is_empty()
+        {
             out.push(TypeDefSummary {
                 name: tn.clone(),
                 kind: kind.clone(),
                 fields: fields.clone(),
+                methods: methods.clone(),
                 base_classes: base_classes.clone(),
                 is_ptr_alias: false,
             });
@@ -680,12 +852,13 @@ fn parse_aggregate_type(
             if alias != tn {
                 out.push(TypeDefSummary {
                     name: alias.to_string(),
-                    kind: if fields.is_empty() {
+                    kind: if fields.is_empty() && methods.is_empty() {
                         TypeKind::TypedefAlias(tn)
                     } else {
                         kind
                     },
                     fields,
+                    methods,
                     base_classes,
                     is_ptr_alias: false,
                 });
@@ -696,10 +869,105 @@ fn parse_aggregate_type(
             name: alias.to_string(),
             kind,
             fields,
+            methods,
             base_classes,
             is_ptr_alias: false,
         });
     }
+}
+
+fn extract_fn_params_sig(fn_decl: Node, src: &[u8]) -> (Vec<String>, usize) {
+    let mut sig = Vec::new();
+    let mut min_arity = 0usize;
+    if let Some(plist) = fn_decl.child_by_field_name("parameters") {
+        let mut pc = plist.walk();
+        for ch in plist.children(&mut pc) {
+            if matches!(
+                ch.kind(),
+                "parameter_declaration" | "optional_parameter_declaration"
+            ) {
+                let raw_p = node_text(ch, src).trim();
+                if raw_p == "void" {
+                    continue;
+                }
+                let has_default = ch.kind() == "optional_parameter_declaration"
+                    || ch.child_by_field_name("default_value").is_some()
+                    || raw_p.contains('=');
+                if !has_default {
+                    min_arity += 1;
+                }
+                let p_name = ch
+                    .child_by_field_name("declarator")
+                    .and_then(|d| extract_declarator_ident(d, src))
+                    .unwrap_or_default();
+                let type_only = if !p_name.is_empty() {
+                    raw_p
+                        .split('=')
+                        .next()
+                        .unwrap_or(raw_p)
+                        .replacen(&p_name, "", 1)
+                } else {
+                    raw_p.split('=').next().unwrap_or(raw_p).to_string()
+                };
+                sig.push(normalize_param_type(&type_only));
+            }
+        }
+    }
+    (sig, min_arity)
+}
+
+fn parse_member_method_decl(
+    decl_node: Node,
+    fn_decl: Node,
+    src: &[u8],
+    cls_owner: &str,
+    qual_cls: &str,
+) -> Option<MethodDeclSummary> {
+    let name_node = fn_decl.child_by_field_name("declarator")?;
+    let name = extract_declarator_ident(name_node, src)?;
+    if name.is_empty() {
+        return None;
+    }
+    let raw = node_text(decl_node, src).trim();
+    let tokens: Vec<&str> = raw
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .collect();
+    let is_virtual = tokens.contains(&"virtual");
+    let is_override = tokens.contains(&"override");
+    let is_final = tokens.contains(&"final");
+    let is_static = tokens.contains(&"static");
+    let is_pure_virtual = raw.trim_end_matches(';').trim().ends_with("= 0")
+        || raw.trim_end_matches(';').trim().ends_with("=0");
+    let is_const = {
+        let mut found = false;
+        let mut c = fn_decl.walk();
+        for ch in fn_decl.children(&mut c) {
+            if ch.kind() == "type_qualifier" && node_text(ch, src).trim() == "const" {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+    let (param_type_sig, min_arity) = extract_fn_params_sig(fn_decl, src);
+    let max_arity = param_type_sig.len();
+    let qualified_name = format!("{}::{}", qual_cls, name);
+    Some(MethodDeclSummary {
+        name,
+        qualified_name,
+        class_name: cls_owner.to_string(),
+        param_type_sig,
+        min_arity,
+        max_arity,
+        is_const,
+        is_virtual,
+        is_pure_virtual,
+        is_override,
+        is_final,
+        is_static,
+        line_start: decl_node.start_position().row + 1,
+        signature: raw.split_whitespace().collect::<Vec<_>>().join(" "),
+    })
 }
 
 fn parse_top_level_decl(
@@ -718,7 +986,7 @@ fn parse_top_level_decl(
             "struct_specifier" | "union_specifier" | "class_specifier" | "enum_specifier"
         ) && ty.child_by_field_name("body").is_some()
         {
-            parse_aggregate_type(ty, src, None, type_defs);
+            parse_aggregate_type(ty, src, None, None, type_defs);
         }
     }
 
@@ -902,7 +1170,8 @@ fn collect_functions(
             | "preproc_elif"
             | "linkage_specification"
             | "declaration_list"
-            | "field_declaration_list" => {
+            | "field_declaration_list"
+            | "template_declaration" => {
                 collect_functions(
                     child,
                     src,
@@ -972,6 +1241,10 @@ fn extract_function(
     let header_slice = &src[fn_node.start_byte()..body_node.start_byte().min(src.len())];
     let header_raw = std::str::from_utf8(header_slice).unwrap_or("");
     let signature = header_raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let return_type = fn_node
+        .child_by_field_name("type")
+        .map(|t| clean_type_name(node_text(t, src)))
+        .filter(|s| !s.is_empty() && s != "void");
 
     let tokens: Vec<&str> = header_raw
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
@@ -979,10 +1252,25 @@ fn extract_function(
     let is_static = tokens.contains(&"static");
     let is_weak = tokens.contains(&"__WEAK")
         || tokens.contains(&"__weak")
-        || header_raw.contains("weak");
+        || header_raw.contains("attribute__((weak))")
+        || header_raw.contains("attribute__((__weak__))")
+        || header_raw.contains("attribute__ ((weak))");
     let is_inline = tokens.contains(&"inline") || tokens.contains(&"__inline");
     let is_virtual = tokens.contains(&"virtual");
     let is_override = tokens.contains(&"override");
+    let is_final = tokens.contains(&"final");
+    let is_const_method = {
+        let mut found = false;
+        let mut c = fn_decl.walk();
+        for ch in fn_decl.children(&mut c) {
+            if ch.kind() == "type_qualifier" && node_text(ch, src).trim() == "const" {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+    let (param_type_sig, min_arity) = extract_fn_params_sig(fn_decl, src);
     let is_isr = fn_name.ends_with("_IRQHandler")
         || fn_name.ends_with("_Handler")
         || tokens.contains(&"__interrupt");
@@ -996,6 +1284,9 @@ fn extract_function(
     // Parameters
     let mut params = Vec::new();
     let mut local_var_types = HashMap::new();
+    if let Some(ref cls) = scope_cls {
+        local_var_types.insert("this".to_string(), cls.clone());
+    }
     let mut param_name_to_idx = HashMap::new();
 
     if let Some(plist) = fn_decl.child_by_field_name("parameters") {
@@ -1079,6 +1370,7 @@ fn extract_function(
         qualified_name,
         class_name: scope_cls,
         namespace: ns.map(|s| s.to_string()),
+        return_type,
         signature,
         rel_file: rel_file.to_string(),
         line_start,
@@ -1090,6 +1382,8 @@ fn extract_function(
         is_inline,
         is_virtual,
         is_override,
+        is_final,
+        is_const_method,
         is_isr,
         initcall_kind: None,
         doc_brief,
@@ -1098,6 +1392,8 @@ fn extract_function(
         switch_expr: ctx.switch_expr,
         switch_cases: ctx.switch_cases,
         params,
+        param_type_sig,
+        min_arity,
         local_decls: ctx.local_decls,
         has_vla_or_alloca: ctx.has_vla_or_alloca,
         direct_calls: ctx.direct_calls,
@@ -1388,21 +1684,29 @@ impl<'a> BodyWalkCtx<'a> {
                 let is_ptr =
                     ch.kind() == "pointer_declarator" || contains_kind(ch, "pointer_declarator");
                 let dims = extract_array_dims(ch, self.src);
+                let mut resolved_base_type = base_type.clone();
+                if resolved_base_type == "auto" && ch.kind() == "init_declarator" {
+                    if let Some(val_node) = ch.child_by_field_name("value") {
+                        if let Some(inferred) = infer_auto_init_type(val_node, self.src) {
+                            resolved_base_type = inferred;
+                        }
+                    }
+                }
                 self.local_var_types
                     .entry(vname.clone())
-                    .or_insert_with(|| base_type.clone());
+                    .or_insert_with(|| resolved_base_type.clone());
 
                 if !is_static && self.seen_locals.insert(vname.clone()) {
                     self.local_decls.push(AstLocalDecl {
                         name: vname,
                         type_str: if is_ptr {
-                            format!("{} *", base_type)
+                            format!("{} *", resolved_base_type)
                         } else if !dims.is_empty() {
-                            format!("{}[{}]", base_type, dims.join("]["))
+                            format!("{}[{}]", resolved_base_type, dims.join("]["))
                         } else {
-                            base_type.clone()
+                            resolved_base_type.clone()
                         },
-                        base_type: base_type.clone(),
+                        base_type: resolved_base_type.clone(),
                         is_ptr,
                         is_static,
                         array_dims: dims,
@@ -1506,14 +1810,20 @@ impl<'a> BodyWalkCtx<'a> {
         let expr = compact_expr(node_text(call, self.src));
 
         let mut args = Vec::new();
+        let mut arg_types: Vec<Option<String>> = Vec::new();
         if let Some(al) = call.child_by_field_name("arguments") {
             let mut ac = al.walk();
             let mut idx = 0usize;
             for ch in al.children(&mut ac) {
                 if !matches!(ch.kind(), "(" | ")" | ",") {
+                    if ch.kind() == "lambda_expression" || contains_kind(ch, "lambda_expression") {
+                        self.walk(ch);
+                    }
                     let raw_text = compact_expr(node_text(ch, self.src));
                     let ident = extract_fn_ident_from_expr(ch, self.src);
                     let address_of_ident = extract_address_of_ident(ch, self.src);
+                    let arg_ty = self.infer_call_arg_type(ch);
+                    arg_types.push(arg_ty);
                     args.push(AstCallArg {
                         index: idx,
                         raw_text,
@@ -1586,10 +1896,15 @@ impl<'a> BodyWalkCtx<'a> {
                     self.direct_calls.push(AstDirectCall {
                         callee,
                         qualifier: None,
+                        receiver_var: None,
+                        receiver_call: None,
                         line,
                         col,
                         expr,
                         args,
+                        arg_types,
+                        is_explicit_qualified: false,
+                        is_value_receiver: false,
                         conditions: self.conditions.clone(),
                     });
                 }
@@ -1606,10 +1921,15 @@ impl<'a> BodyWalkCtx<'a> {
                 self.direct_calls.push(AstDirectCall {
                     callee,
                     qualifier,
+                    receiver_var: None,
+                    receiver_call: None,
                     line,
                     col,
                     expr,
                     args,
+                    arg_types,
+                    is_explicit_qualified: true,
+                    is_value_receiver: false,
                     conditions: self.conditions.clone(),
                 });
             }
@@ -1618,21 +1938,46 @@ impl<'a> BodyWalkCtx<'a> {
                     .child_by_field_name("field")
                     .map(|f| node_text(f, self.src).trim().to_string());
                 let recv_node = fn_node.child_by_field_name("argument");
+                let receiver_call = recv_node.and_then(|r| {
+                    if r.kind() == "call_expression" {
+                        r.child_by_field_name("function").and_then(|fn_n| match fn_n.kind() {
+                            "identifier" => Some(node_text(fn_n, self.src).trim().to_string()),
+                            "field_expression" => fn_n
+                                .child_by_field_name("field")
+                                .map(|f| node_text(f, self.src).trim().to_string()),
+                            "qualified_identifier" | "scoped_identifier" => node_text(fn_n, self.src)
+                                .trim()
+                                .rsplit("::")
+                                .next()
+                                .map(|s| s.to_string()),
+                            _ => None,
+                        })
+                    } else {
+                        None
+                    }
+                });
                 let receiver = recv_node
                     .and_then(|r| extract_lhs_root_ident(r, self.src))
                     .unwrap_or_else(|| "obj".to_string());
                 let receiver_type = self.resolve_var_type(&receiver);
+                let is_dot_op = node_text(fn_node, self.src).contains('.') && !node_text(fn_node, self.src).contains("->");
+                let is_val_recv = is_dot_op && !self.local_decls.iter().any(|d| d.name == receiver && d.is_ptr);
                 let slot_keys = self.extract_slot_keys_from_expr(fn_node);
 
-                // Also emit direct call candidate for C++ `obj->method()` / `this->method()`
+                // Also emit direct call candidate for C++ `obj->method()` / `this->method()` / `getBus()->method()`
                 if let Some(ref fld) = field_name {
                     self.direct_calls.push(AstDirectCall {
                         callee: fld.clone(),
                         qualifier: receiver_type.clone(),
+                        receiver_var: Some(receiver.clone()),
+                        receiver_call,
                         line,
                         col,
                         expr: expr.clone(),
                         args: args.clone(),
+                        arg_types,
+                        is_explicit_qualified: false,
+                        is_value_receiver: is_val_recv,
                         conditions: self.conditions.clone(),
                     });
                 }
@@ -1706,6 +2051,65 @@ impl<'a> BodyWalkCtx<'a> {
         }
         keys
     }
+
+    fn infer_call_arg_type(&self, arg: Node) -> Option<String> {
+        match arg.kind() {
+            "string_literal" => Some("const char*".to_string()),
+            "char_literal" => Some("char".to_string()),
+            "true" | "false" => Some("bool".to_string()),
+            "number_literal" => {
+                let t = node_text(arg, self.src).trim();
+                if t.contains('.') || t.contains('e') || t.contains('E') {
+                    if t.ends_with('f') || t.ends_with('F') {
+                        Some("float".to_string())
+                    } else {
+                        Some("double".to_string())
+                    }
+                } else {
+                    Some("int".to_string())
+                }
+            }
+            "identifier" => {
+                let id = node_text(arg, self.src).trim();
+                self.resolve_var_type(id)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn infer_auto_init_type(val_node: Node, src: &[u8]) -> Option<String> {
+    let raw = node_text(val_node, src).trim();
+    if let Some(rest) = raw.strip_prefix("new ") {
+        let ty = rest.split(['(', '{', '[', ' ']).next().unwrap_or("").trim();
+        if !ty.is_empty() {
+            return Some(ty.to_string());
+        }
+    }
+    for prefix in [
+        "std::make_shared<",
+        "make_shared<",
+        "std::make_unique<",
+        "make_unique<",
+        "static_cast<",
+        "dynamic_cast<",
+        "reinterpret_cast<",
+    ] {
+        if let Some(idx) = raw.find(prefix) {
+            let after = &raw[idx + prefix.len()..];
+            if let Some(end) = after.find('>') {
+                let ty = after[..end]
+                    .trim()
+                    .trim_end_matches('*')
+                    .trim_end_matches('&')
+                    .trim();
+                if !ty.is_empty() {
+                    return Some(clean_type_name(ty));
+                }
+            }
+        }
+    }
+    None
 }
 
 fn extract_lhs_root_ident(node: Node, src: &[u8]) -> Option<String> {
@@ -1854,6 +2258,171 @@ pub fn sizeof_c_type(
 
     visited.remove(&cleaned);
     sz
+}
+
+/// Compute detailed byte offset, alignment, and padding layout for a struct/class/union/typedef.
+pub fn compute_struct_layout(
+    type_name: &str,
+    arch_bits: u8,
+    types: &HashMap<String, TypeDefSummary>,
+    consts: &HashMap<String, i64>,
+) -> Option<crate::types::TypeLayoutDto> {
+    let cleaned = clean_type_name(type_name);
+    let mut td = types.get(&cleaned).or_else(|| types.get(type_name))?;
+    let mut alias_hops = 0;
+    while let TypeKind::TypedefAlias(ref target) = td.kind {
+        if alias_hops >= 6 {
+            break;
+        }
+        alias_hops += 1;
+        if let Some(next_td) = types.get(target) {
+            td = next_td;
+        } else {
+            break;
+        }
+    }
+
+    let ptr_sz: u32 = if arch_bits <= 16 {
+        2
+    } else if arch_bits == 32 {
+        4
+    } else {
+        8
+    };
+
+    let kind_str = match td.kind {
+        TypeKind::Struct => "struct",
+        TypeKind::Union => "union",
+        TypeKind::Class => "class",
+        TypeKind::Enum => "enum",
+        TypeKind::TypedefAlias(_) => "typedef",
+    }
+    .to_string();
+
+    let mut fields_out = Vec::new();
+    let mut offset = 0u32;
+    let mut max_align = 1u32;
+
+    if matches!(td.kind, TypeKind::Union) {
+        let mut union_sz = 0u32;
+        for f in &td.fields {
+            let mut vis = HashSet::new();
+            let elem_sz = sizeof_c_type(&f.base_type, f.is_ptr || f.is_fn_ptr, arch_bits, types, &mut vis);
+            let align = elem_sz.min(ptr_sz).max(1);
+            max_align = max_align.max(align);
+            let count: u32 = f
+                .array_dims
+                .iter()
+                .map(|d| eval_const_expr(d, consts).unwrap_or(1).max(1) as u32)
+                .product::<u32>()
+                .max(1);
+            let field_sz = elem_sz.saturating_mul(count);
+            union_sz = union_sz.max(field_sz);
+            let type_str = if f.is_ptr {
+                format!("{}*", f.base_type)
+            } else if !f.array_dims.is_empty() {
+                format!("{}[{}]", f.base_type, f.array_dims.join("]["))
+            } else {
+                f.base_type.clone()
+            };
+            fields_out.push(crate::types::TypeFieldLayoutDto {
+                name: f.name.clone(),
+                type_str,
+                offset_bytes: 0,
+                size_bytes: field_sz,
+                align_bytes: align,
+                padding_before_bytes: 0,
+                is_ptr: f.is_ptr,
+                is_fn_ptr: f.is_fn_ptr,
+                array_dims: f.array_dims.clone(),
+            });
+        }
+        let total = if union_sz % max_align != 0 {
+            union_sz + (max_align - (union_sz % max_align))
+        } else {
+            union_sz
+        };
+        let tail_pad = total.saturating_sub(union_sz);
+        return Some(crate::types::TypeLayoutDto {
+            name: td.name.clone(),
+            kind: kind_str,
+            total_bytes: total.max(1),
+            align_bytes: max_align,
+            tail_padding_bytes: tail_pad,
+            arch_bits,
+            base_classes: td.base_classes.clone(),
+            derived_classes: Vec::new(),
+            fields: fields_out,
+            methods: td.methods.clone(),
+            used_by: Vec::new(),
+        });
+    }
+
+    for f in &td.fields {
+        let mut vis = HashSet::new();
+        let elem_sz = sizeof_c_type(&f.base_type, f.is_ptr || f.is_fn_ptr, arch_bits, types, &mut vis);
+        let align = elem_sz.min(ptr_sz).max(1);
+        max_align = max_align.max(align);
+        let pad_before = if offset % align != 0 {
+            align - (offset % align)
+        } else {
+            0
+        };
+        offset = offset.saturating_add(pad_before);
+        let count: u32 = f
+            .array_dims
+            .iter()
+            .map(|d| eval_const_expr(d, consts).unwrap_or(1).max(1) as u32)
+            .product::<u32>()
+            .max(1);
+        let field_sz = elem_sz.saturating_mul(count);
+        let type_str = if f.is_ptr {
+            format!("{}*", f.base_type)
+        } else if !f.array_dims.is_empty() {
+            format!("{}[{}]", f.base_type, f.array_dims.join("]["))
+        } else {
+            f.base_type.clone()
+        };
+        fields_out.push(crate::types::TypeFieldLayoutDto {
+            name: f.name.clone(),
+            type_str,
+            offset_bytes: offset,
+            size_bytes: field_sz,
+            align_bytes: align,
+            padding_before_bytes: pad_before,
+            is_ptr: f.is_ptr,
+            is_fn_ptr: f.is_fn_ptr,
+            array_dims: f.array_dims.clone(),
+        });
+        offset = offset.saturating_add(field_sz);
+    }
+
+    let raw_end = offset;
+    let total_bytes = if matches!(td.kind, TypeKind::Enum) {
+        4
+    } else if raw_end == 0 {
+        let mut vis = HashSet::new();
+        sizeof_c_type(&td.name, false, arch_bits, types, &mut vis)
+    } else if raw_end % max_align != 0 {
+        raw_end + (max_align - (raw_end % max_align))
+    } else {
+        raw_end
+    };
+    let tail_padding_bytes = total_bytes.saturating_sub(raw_end);
+
+    Some(crate::types::TypeLayoutDto {
+        name: td.name.clone(),
+        kind: kind_str,
+        total_bytes,
+        align_bytes: max_align,
+        tail_padding_bytes,
+        arch_bits,
+        base_classes: td.base_classes.clone(),
+        derived_classes: Vec::new(),
+        fields: fields_out,
+        methods: td.methods.clone(),
+        used_by: Vec::new(),
+    })
 }
 
 fn primitive_size(t: &str, ptr_sz: u32) -> Option<u32> {

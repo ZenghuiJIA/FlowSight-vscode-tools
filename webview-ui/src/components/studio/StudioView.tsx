@@ -12,6 +12,7 @@ import {
   Activity,
   BookOpen,
   ClipboardCopy,
+  Download,
   FileCode2,
   Flame,
   FolderOutput,
@@ -25,11 +26,36 @@ import { ArchLayer, DomainProfile, HostStatePayload } from "../../types";
 import { postToHost } from "../../vscodeApi";
 import { ButterflyNode, ButterflyNodeData } from "../shared/ButterflyNode";
 import { RelationEdge, RelationEdgeCustomData } from "../shared/RelationEdge";
+import { buildStandaloneSvg, buildStudioMermaid } from "../../utils/exportGraph";
 
 type StudioTab = "STORY" | "CANVAS" | "SWIMLANE" | "SEQUENCE";
 
-const nodeTypes = { butterflyNode: ButterflyNode };
+const LANE_HEIGHT = 175;
+const LANE_TOP_PAD = 24;
+const LANE_ORDER: ArchLayer[] = ["APP", "CORE", "CALLBACK", "HAL"];
+
+const SwimlaneBandNode: React.FC<{ data: { label: string; width: number } }> = ({ data }) => (
+  <div
+    style={{ width: data.width, height: LANE_HEIGHT - 16 }}
+    className="pointer-events-none flex items-start rounded-xl border border-[var(--fs-border)] bg-[var(--fs-swimlane-bg)] px-3 py-2"
+  >
+    <span className="rounded bg-[var(--fs-chip-bg)] px-2 py-0.5 text-[11px] font-semibold text-[var(--fs-accent-text)]">
+      {data.label}
+    </span>
+  </div>
+);
+
+const nodeTypes = { butterflyNode: ButterflyNode, swimlaneBand: SwimlaneBandNode };
 const edgeTypes = { relationEdge: RelationEdge };
+
+interface SequenceStepItem {
+  key: string;
+  depth: number;
+  source: NonNullable<HostStatePayload["studio"]>["nodes"][number];
+  target: NonNullable<HostStatePayload["studio"]>["nodes"][number];
+  edge: NonNullable<HostStatePayload["studio"]>["edges"][number];
+  cumStackBytes: number;
+}
 
 const LAYER_LABELS: Record<DomainProfile, Record<ArchLayer, string>> = {
   EMBEDDED_MCU: {
@@ -83,7 +109,27 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
     const layerIdx: Record<ArchLayer, number> = { APP: 0, CORE: 1, CALLBACK: 2, HAL: 3 };
     const layerXCounter: Record<ArchLayer, number> = { APP: 0, CORE: 0, CALLBACK: 0, HAL: 0 };
 
-    for (const n of chain.nodes) {
+    // Compute BFS topological depth from rootSymbolId for cleaner swimlane ordering
+    const topoDepth = new Map<string, number>();
+    const bfsQ: Array<[string, number]> = [[chain.rootSymbolId, 0]];
+    topoDepth.set(chain.rootSymbolId, 0);
+    while (bfsQ.length > 0) {
+      const [cid, d] = bfsQ.shift()!;
+      for (const e of chain.edges) {
+        if (e.source === cid && !topoDepth.has(e.target)) {
+          topoDepth.set(e.target, d + 1);
+          bfsQ.push([e.target, d + 1]);
+        }
+      }
+    }
+
+    const orderedNodes = [...chain.nodes].sort((a, b) => {
+      const da = topoDepth.get(a.id) ?? 999;
+      const db = topoDepth.get(b.id) ?? 999;
+      return da - db || a.lineStart - b.lineStart;
+    });
+
+    for (const n of orderedNodes) {
       g.setNode(n.id, { width: 255, height: expandedSnippets[n.id] ? 180 : 80 });
     }
     for (const e of chain.edges) {
@@ -91,14 +137,14 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
     }
     dagre.layout(g);
 
-    const nodes: Node<ButterflyNodeData>[] = chain.nodes.map((n) => {
+    const nodes: Node[] = orderedNodes.map((n) => {
       const pos = g.node(n.id) ?? { x: 0, y: 0 };
       let x = pos.x - 125;
       let y = pos.y - 40;
       if (tab === "SWIMLANE") {
         const col = layerXCounter[n.layer]++;
-        x = 30 + col * 285;
-        y = 30 + layerIdx[n.layer] * 170;
+        x = 40 + col * 285;
+        y = LANE_TOP_PAD + 34 + layerIdx[n.layer] * LANE_HEIGHT;
       }
       return {
         id: n.id,
@@ -115,9 +161,25 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
             setExpandedSnippets((prev) => ({ ...prev, [id]: !prev[id] })),
           onChangeLayer: (id, layer) =>
             postToHost({ type: "SET_LAYER_OVERRIDE", nodeId: id, layer }),
-        },
+        } as ButterflyNodeData,
       };
     });
+
+    if (tab === "SWIMLANE") {
+      const maxCols = Math.max(2, ...Object.values(layerXCounter));
+      const bandWidth = Math.max(920, maxCols * 285 + 80);
+      const bandNodes: Node[] = LANE_ORDER.map((ly, idx) => ({
+        id: `lane_band_${ly}`,
+        type: "swimlaneBand",
+        position: { x: 16, y: LANE_TOP_PAD + idx * LANE_HEIGHT },
+        draggable: false,
+        selectable: false,
+        focusable: false,
+        zIndex: -1,
+        data: { label: LAYER_LABELS[chain.domainProfile][ly], width: bandWidth },
+      }));
+      nodes.unshift(...bandNodes);
+    }
 
     const edges: Edge<RelationEdgeCustomData>[] = chain.edges.map((e) => ({
       id: e.id,
@@ -137,6 +199,54 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
 
     return { flowNodes: nodes, flowEdges: edges };
   }, [chain, tab, heatmap, expandedSnippets]);
+
+  const sequenceSteps = useMemo<SequenceStepItem[]>(() => {
+    if (!chain) return [];
+    const nodeMap = new Map(chain.nodes.map((n) => [n.id, n]));
+    const outEdges = new Map<string, typeof chain.edges>();
+    for (const e of chain.edges) {
+      const list = outEdges.get(e.source) ?? [];
+      list.push(e);
+      outEdges.set(e.source, list);
+    }
+    for (const list of outEdges.values()) {
+      list.sort((a, b) => (a.callSiteLine ?? 999999) - (b.callSiteLine ?? 999999));
+    }
+
+    const steps: SequenceStepItem[] = [];
+    const activeStack = new Set<string>();
+    const rootNode = nodeMap.get(chain.rootSymbolId);
+    const rootStack = rootNode?.stackBytes ?? 0;
+
+    const dfs = (currId: string, depth: number, ancestorBytes: number) => {
+      if (steps.length >= 200 || depth > 12) return;
+      const srcNode = nodeMap.get(currId);
+      if (!srcNode) return;
+      const edgesList = outEdges.get(currId) ?? [];
+      for (const e of edgesList) {
+        const tgtNode = nodeMap.get(e.target);
+        if (!tgtNode) continue;
+        const cum = ancestorBytes + tgtNode.stackBytes;
+        steps.push({
+          key: `${steps.length}_${e.id}`,
+          depth,
+          source: srcNode,
+          target: tgtNode,
+          edge: e,
+          cumStackBytes: cum,
+        });
+        if (!activeStack.has(tgtNode.id)) {
+          activeStack.add(tgtNode.id);
+          dfs(tgtNode.id, depth + 1, cum);
+          activeStack.delete(tgtNode.id);
+        }
+      }
+    };
+
+    activeStack.add(chain.rootSymbolId);
+    dfs(chain.rootSymbolId, 0, rootStack);
+    return steps;
+  }, [chain]);
 
   if (!chain) {
     return (
@@ -253,6 +363,70 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
 
           <button
             type="button"
+            onClick={() =>
+              postToHost({
+                type: "EXPORT_MERMAID",
+                title: chain.entryName,
+                content: buildStudioMermaid(chain),
+              })
+            }
+            className="flex items-center gap-1 rounded border border-[var(--fs-border)] px-2 py-1 text-[11px] hover:border-cyan-400"
+            title="导出四层架构 Mermaid 文档"
+          >
+            <FileCode2 className="h-3 w-3" /> MD
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              const svgNodes = flowNodes
+                .filter((n) => n.type === "butterflyNode")
+                .map((n) => {
+                  const sym = (n.data as ButterflyNodeData).symbol;
+                  return {
+                    id: n.id,
+                    x: n.position.x,
+                    y: n.position.y,
+                    width: 245,
+                    height: 64,
+                    title: `${sym.name}()`,
+                    subtitle: `[${sym.layer}] ${sym.file}:${sym.lineStart} (~${sym.stackBytes}B)`,
+                    isCenter: sym.id === chain.rootSymbolId,
+                    accentColor:
+                      sym.layer === "APP"
+                        ? "#38bdf8"
+                        : sym.layer === "HAL"
+                        ? "#fb7185"
+                        : sym.layer === "CALLBACK"
+                        ? "#fbbf24"
+                        : "#34d399",
+                  };
+                });
+              const svgEdges = flowEdges.map((e) => ({
+                sourceId: e.source,
+                targetId: e.target,
+                color: e.data?.isCriticalPath ? "#ef4444" : "#64748b",
+                dashed: (e.data?.kind ?? "DIRECT") !== "DIRECT",
+                label: e.data?.label,
+              }));
+              postToHost({
+                type: "EXPORT_SVG",
+                fileName: `flowsight-studio-${chain.entryName}.svg`,
+                svgContent: buildStandaloneSvg(
+                  svgNodes,
+                  svgEdges,
+                  `FlowSight Studio — ${chain.entryName}()`
+                ),
+              });
+            }}
+            className="flex items-center gap-1 rounded border border-[var(--fs-border)] px-2 py-1 text-[11px] hover:border-cyan-400"
+            title="导出当前画布为独立 SVG 矢量图"
+          >
+            <Download className="h-3 w-3" /> SVG
+          </button>
+
+          <button
+            type="button"
             onClick={() => setPortDrawerOpen((v) => !v)}
             className="rounded border border-[var(--fs-border)] px-2 py-1 text-[11px] hover:border-cyan-400"
           >
@@ -263,7 +437,7 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
 
       {/* Optional .su Calibration Bar */}
       {suInputOpen && (
-        <div className="flex items-center gap-2 border-b border-[var(--fs-border)] bg-black/30 px-3 py-2 text-xs">
+        <div className="flex items-center gap-2 border-b border-[var(--fs-border)] bg-[var(--fs-code-bg)] px-3 py-2 text-xs">
           <textarea
             value={suText}
             onChange={(e) => setSuText(e.target.value)}
@@ -365,54 +539,57 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
             </div>
           ) : tab === "SEQUENCE" ? (
             <div className="space-y-2 p-4 text-xs">
-              <h3 className="font-bold text-cyan-300">跨层调用时序与单步累计栈深</h3>
-              {chain.edges.map((e, idx) => {
-                const s = chain.nodes.find((n) => n.id === e.source);
-                const t = chain.nodes.find((n) => n.id === e.target);
-                if (!s || !t) return null;
-                const cumStack = s.stackBytes + t.stackBytes;
+              <div className="flex items-center justify-between">
+                <h3 className="font-bold text-[var(--fs-accent-text)]">跨层调用时序与真实累计栈深</h3>
+                <span className="font-mono text-[10px] text-[var(--fs-muted)]">
+                  预算基线: {sm.budgetStackBytes}B ({sm.budgetSourceLabel})
+                </span>
+              </div>
+              {sequenceSteps.map((st, idx) => {
+                const pct = sm.budgetStackBytes > 0
+                  ? Math.min(100, Math.round((st.cumStackBytes / sm.budgetStackBytes) * 100))
+                  : 0;
+                const barCls = pct >= 90 ? "bg-red-500" : pct >= 70 ? "bg-amber-400" : "bg-emerald-400";
                 return (
                   <div
-                    key={e.id}
+                    key={st.key}
+                    style={{ marginLeft: `${Math.min(st.depth, 6) * 16}px` }}
                     onClick={() => {
-                      if (s.absPath && e.callSiteLine) {
+                      if (st.source.absPath && st.edge.callSiteLine) {
                         postToHost({
                           type: "JUMP_TO_SOURCE",
-                          absPath: s.absPath,
-                          line: e.callSiteLine,
+                          absPath: st.source.absPath,
+                          line: st.edge.callSiteLine,
                         });
                       }
                     }}
-                    className="flex cursor-pointer items-center justify-between rounded border border-[var(--fs-border)] bg-[var(--fs-panel)] px-3 py-2 font-mono text-[11px] hover:border-cyan-400"
+                    className="flex cursor-pointer items-center justify-between gap-3 rounded border border-[var(--fs-border)] bg-[var(--fs-panel)] px-3 py-2 font-mono text-[11px] hover:border-cyan-400"
                   >
                     <div className="flex items-center gap-2 min-w-0">
                       <span className="text-[var(--fs-muted)]">#{idx + 1}</span>
-                      <span className="text-sky-300">[{s.layer}] {s.name}()</span>
-                      <span className={e.relationType === "INVOKE_CB" ? "text-amber-300" : "text-slate-400"}>
-                        {e.relationType === "INVOKE_CB" ? "══[回调]══▶" : "────▶"}
+                      <span className="text-sky-400">[{st.source.layer}] {st.source.name}()</span>
+                      <span className={st.edge.relationType === "INVOKE_CB" ? "text-amber-400" : "text-[var(--fs-muted)]"}>
+                        {st.edge.relationType === "INVOKE_CB" ? "══[回调]══▶" : "────▶"}
                       </span>
-                      <span className="text-emerald-300">[{t.layer}] {t.name}()</span>
-                      {e.label && <span className="truncate text-[10px] text-[var(--fs-muted)]">({e.label})</span>}
+                      <span className="text-emerald-400">[{st.target.layer}] {st.target.name}()</span>
+                      {st.edge.label && (
+                        <span className="truncate text-[10px] text-[var(--fs-muted)]">({st.edge.label})</span>
+                      )}
                     </div>
-                    <span className="shrink-0 text-[10px] text-amber-300">累计 ~{cumStack}B</span>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <div className="h-1.5 w-16 overflow-hidden rounded-full bg-[var(--fs-chip-bg)]">
+                        <div className={`h-full ${barCls}`} style={{ width: `${pct}%` }} />
+                      </div>
+                      <span className="text-[10px] text-amber-400">
+                        累计 ~{st.cumStackBytes}B ({pct}%)
+                      </span>
+                    </div>
                   </div>
                 );
               })}
             </div>
           ) : (
             <div className="relative h-full w-full">
-              {tab === "SWIMLANE" && (
-                <div className="pointer-events-none absolute inset-x-0 top-2 z-10 flex flex-wrap gap-2 px-3">
-                  {(["APP", "CORE", "CALLBACK", "HAL"] as ArchLayer[]).map((ly) => (
-                    <span
-                      key={ly}
-                      className="rounded border border-[var(--fs-border)] bg-[var(--fs-panel)]/90 px-2 py-0.5 text-[10px]"
-                    >
-                      {layerNames[ly]}
-                    </span>
-                  ))}
-                </div>
-              )}
               <ReactFlowProvider>
                 <ReactFlow
                   nodes={flowNodes}
@@ -423,13 +600,28 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
                   minZoom={0.2}
                   maxZoom={2}
                   onNodeClick={(_, node) => {
+                    if (node.type === "swimlaneBand") return;
                     const sym = (node.data as ButterflyNodeData).symbol;
-                    if (sym.absPath) {
+                    if (sym?.absPath) {
                       postToHost({
                         type: "JUMP_TO_SOURCE",
                         absPath: sym.absPath,
                         line: sym.lineStart,
                       });
+                    }
+                  }}
+                  onNodeDragStop={(_, node) => {
+                    if (tab !== "SWIMLANE" || node.type === "swimlaneBand") return;
+                    const sym = (node.data as ButterflyNodeData).symbol;
+                    if (!sym || sym.isExternal) return;
+                    const centerY = node.position.y + 40;
+                    const idx = Math.max(
+                      0,
+                      Math.min(3, Math.floor((centerY - LANE_TOP_PAD) / LANE_HEIGHT))
+                    );
+                    const targetLayer = LANE_ORDER[idx];
+                    if (targetLayer && targetLayer !== sym.layer) {
+                      postToHost({ type: "SET_LAYER_OVERRIDE", nodeId: sym.id, layer: targetLayer });
                     }
                   }}
                 >

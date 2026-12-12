@@ -1,14 +1,27 @@
 import * as vscode from "vscode";
 import { DaemonClient } from "./daemonClient";
-import { CodeLensItemDto } from "./types";
+import { CodeLensItemDto, HoverInfoDto } from "./types";
 
-export class EditorSyncManager implements vscode.CodeLensProvider, vscode.Disposable {
+export class EditorSyncManager
+  implements vscode.CodeLensProvider, vscode.HoverProvider, vscode.Disposable
+{
   private readonly highlightDecoration: vscode.TextEditorDecorationType;
   private clearTimer: NodeJS.Timeout | null = null;
+  private lastSourceColumn: vscode.ViewColumn | undefined;
+  private readonly editorChangeDisp: vscode.Disposable;
   private readonly _onDidChangeCodeLenses = new vscode.EventEmitter<void>();
   public readonly onDidChangeCodeLenses = this._onDidChangeCodeLenses.event;
 
   constructor(private readonly daemon: DaemonClient) {
+    const active = vscode.window.activeTextEditor;
+    if (active && ["c", "cpp"].includes(active.document.languageId) && active.viewColumn) {
+      this.lastSourceColumn = active.viewColumn;
+    }
+    this.editorChangeDisp = vscode.window.onDidChangeActiveTextEditor((ed) => {
+      if (ed && ["c", "cpp"].includes(ed.document.languageId) && ed.viewColumn) {
+        this.lastSourceColumn = ed.viewColumn;
+      }
+    });
     this.highlightDecoration = vscode.window.createTextEditorDecorationType({
       isWholeLine: true,
       backgroundColor: new vscode.ThemeColor("editor.findMatchHighlightBackground"),
@@ -32,7 +45,7 @@ export class EditorSyncManager implements vscode.CodeLensProvider, vscode.Dispos
       const uri = vscode.Uri.file(absPath);
       const doc = await vscode.workspace.openTextDocument(uri);
       const editor = await vscode.window.showTextDocument(doc, {
-        viewColumn: vscode.ViewColumn.One,
+        viewColumn: this.lastSourceColumn ?? vscode.ViewColumn.One,
         preserveFocus: false,
       });
 
@@ -115,8 +128,49 @@ export class EditorSyncManager implements vscode.CodeLensProvider, vscode.Dispos
     }
   }
 
+  public async provideHover(
+    document: vscode.TextDocument,
+    position: vscode.Position
+  ): Promise<vscode.Hover | null> {
+    const enabled = vscode.workspace
+      .getConfiguration("flowsight")
+      .get<boolean>("enableHoverInfo", true);
+    if (!enabled || !["c", "cpp"].includes(document.languageId)) {
+      return null;
+    }
+    const wordRange = document.getWordRangeAtPosition(position, /[A-Za-z_][A-Za-z0-9_]*/);
+    if (!wordRange) {
+      return null;
+    }
+    const word = document.getText(wordRange);
+    if (!word || word.length < 2) {
+      return null;
+    }
+    try {
+      const info = await this.daemon.request<HoverInfoDto | null>(
+        "hover/getSymbolInfo",
+        {
+          filePath: document.uri.fsPath,
+          line1Based: position.line + 1,
+          column0Based: position.character,
+          word,
+        },
+        400
+      );
+      if (!info?.markdown) {
+        return null;
+      }
+      const md = new vscode.MarkdownString(info.markdown);
+      md.isTrusted = false;
+      return new vscode.Hover(md, wordRange);
+    } catch {
+      return null;
+    }
+  }
+
   public dispose(): void {
     if (this.clearTimer) clearTimeout(this.clearTimer);
+    this.editorChangeDisp.dispose();
     this.highlightDecoration.dispose();
     this._onDidChangeCodeLenses.dispose();
   }

@@ -5,6 +5,8 @@ export interface LspCallCandidate {
   name: string;
   filePath: string;
   line1Based: number;
+  direction: "incoming" | "outgoing" | "subtype";
+  detail?: string;
 }
 
 /**
@@ -66,9 +68,99 @@ export async function queryActiveLspCalls(
         name: cleanName,
         filePath: targetItem.uri.fsPath,
         line1Based: targetItem.selectionRange.start.line + 1,
+        direction,
+        detail: targetItem.detail || undefined,
       });
     }
     return out;
+  } catch {
+    return [];
+  }
+}
+
+export async function queryLspDefinitionAtPosition(
+  uri: vscode.Uri,
+  pos: vscode.Position
+): Promise<{ filePath: string; line1Based: number } | null> {
+  const enabled = vscode.workspace
+    .getConfiguration("flowsight")
+    .get<boolean>("enableLspEnrichment", true);
+  if (!enabled) {
+    return null;
+  }
+  try {
+    const res = await withTimeout(
+      vscode.commands.executeCommand<Array<vscode.Location | vscode.LocationLink>>(
+        "vscode.executeDefinitionProvider",
+        uri,
+        pos
+      ),
+      250
+    );
+    if (!res || res.length === 0) {
+      return null;
+    }
+    const first = res[0];
+    if ("targetUri" in first) {
+      return {
+        filePath: first.targetUri.fsPath,
+        line1Based: first.targetRange.start.line + 1,
+      };
+    }
+    return {
+      filePath: first.uri.fsPath,
+      line1Based: first.range.start.line + 1,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function queryLspTypeSubtypes(
+  symbol: SymbolNodeDto
+): Promise<LspCallCandidate[]> {
+  const enabled = vscode.workspace
+    .getConfiguration("flowsight")
+    .get<boolean>("enableLspEnrichment", true);
+  if (!enabled || !symbol.absPath || symbol.isExternal || !symbol.qualifiedName.includes("::")) {
+    return [];
+  }
+
+  const uri = vscode.Uri.file(symbol.absPath);
+  const pos = new vscode.Position(
+    Math.max(0, (symbol.nameLine || symbol.lineStart) - 1),
+    Math.max(0, symbol.nameCol || 0)
+  );
+
+  try {
+    const items = await withTimeout(
+      vscode.commands.executeCommand<vscode.TypeHierarchyItem[]>(
+        "vscode.prepareTypeHierarchy",
+        uri,
+        pos
+      ),
+      350
+    );
+    if (!items || items.length === 0) {
+      return [];
+    }
+    const subs = await withTimeout(
+      vscode.commands.executeCommand<vscode.TypeHierarchyItem[]>(
+        "vscode.provideTypeHierarchySubtypes",
+        items[0]
+      ),
+      350
+    );
+    if (!subs || subs.length === 0) {
+      return [];
+    }
+    return subs.map((s) => ({
+      name: s.name,
+      filePath: s.uri.fsPath,
+      line1Based: s.selectionRange.start.line + 1,
+      direction: "subtype" as const,
+      detail: s.detail || undefined,
+    }));
   } catch {
     return [];
   }

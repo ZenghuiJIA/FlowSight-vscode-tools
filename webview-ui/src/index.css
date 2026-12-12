@@ -10,6 +10,19 @@
   --fs-btn-bg: var(--vscode-button-background, #0284c7);
   --fs-btn-fg: var(--vscode-button-foreground, #ffffff);
   --fs-input-bg: var(--vscode-input-background, #1c2128);
+  --fs-code-bg: rgba(0, 0, 0, 0.38);
+  --fs-code-fg: #e2e8f0;
+  --fs-accent-text: #67e8f9;
+  --fs-chip-bg: rgba(255, 255, 255, 0.08);
+  --fs-swimlane-bg: rgba(148, 163, 184, 0.06);
+}
+
+body.vscode-light {
+  --fs-code-bg: rgba(15, 23, 42, 0.06);
+  --fs-code-fg: #1e293b;
+  --fs-accent-text: #0369a1;
+  --fs-chip-bg: rgba(15, 23, 42, 0.08);
+  --fs-swimlane-bg: rgba(15, 23, 42, 0.03);
 }
 
 html,

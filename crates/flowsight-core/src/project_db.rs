@@ -229,6 +229,7 @@ pub fn discover_project_model(root_path: &Path) -> WorkspaceProjectModel {
             include_dirs: inferred_incs,
             defines: Vec::new(),
             excluded_files: Vec::new(),
+            per_file_flags: HashMap::new(),
             msp_stack_bytes: msp_bytes,
             msp_stack_source: msp_source,
         }],
@@ -257,18 +258,38 @@ pub fn synthesize_compile_commands(
     target_idx: Option<usize>,
     out_dir: &Path,
 ) -> Result<PathBuf, String> {
+    synthesize_compile_commands_detailed(model, target_idx, out_dir).map(|(p, _, _)| p)
+}
+
+fn is_cpp_source_ext(ext: &str) -> bool {
+    matches!(ext, "cpp" | "cc" | "cxx" | "c++" | "mm")
+}
+
+/// Synthesize a standard `compile_commands.json` and return `(cdb_path, entry_count, primary_driver)`.
+pub fn synthesize_compile_commands_detailed(
+    model: &WorkspaceProjectModel,
+    target_idx: Option<usize>,
+    out_dir: &Path,
+) -> Result<(PathBuf, usize, String), String> {
     let target = target_idx
         .and_then(|i| model.targets.get(i))
         .or_else(|| model.active_target())
         .ok_or_else(|| "No active build target".to_string())?;
 
     let dir_str = normalize_slash(&model.root_dir);
-    let compiler = match target.compiler_flavor {
+    let c_compiler = match target.compiler_flavor {
         CompilerFlavor::Clang | CompilerFlavor::Armclang => "clang",
         CompilerFlavor::IarRl78 => "rl78-elf-gcc",
         CompilerFlavor::KernelGcc => "gcc",
         _ if target.arch_bits == 32 => "arm-none-eabi-gcc",
         _ => "gcc",
+    };
+    let cpp_compiler = match target.compiler_flavor {
+        CompilerFlavor::Clang | CompilerFlavor::Armclang => "clang++",
+        CompilerFlavor::IarRl78 => "rl78-elf-g++",
+        CompilerFlavor::KernelGcc => "g++",
+        _ if target.arch_bits == 32 => "arm-none-eabi-g++",
+        _ => "g++",
     };
 
     let mut shims: Vec<String> = Vec::new();
@@ -332,6 +353,7 @@ pub fn synthesize_compile_commands(
     }
 
     let mut entries = Vec::with_capacity(target.sources.len());
+    let mut has_cpp_entries = false;
     for src in &target.sources {
         let ext = src
             .extension()
@@ -341,9 +363,27 @@ pub fn synthesize_compile_commands(
         if !is_source_ext(&ext) {
             continue;
         }
+        let is_cpp_src = is_cpp_source_ext(&ext);
+        if is_cpp_src {
+            has_cpp_entries = true;
+        }
+        let driver = if is_cpp_src { cpp_compiler } else { c_compiler };
         let file_str = normalize_slash(src);
         let mut args = Vec::new();
-        args.push(compiler.to_string());
+        args.push(driver.to_string());
+        if target.arch_bits == 32 && matches!(driver, "clang" | "clang++") {
+            args.push("--target=arm-none-eabi".to_string());
+        }
+        if is_cpp_src {
+            let has_std = target
+                .per_file_flags
+                .get(src)
+                .map(|fs| fs.iter().any(|f| f.starts_with("-std=")))
+                .unwrap_or(false);
+            if !has_std {
+                args.push("-std=c++17".to_string());
+            }
+        }
         args.push("-c".to_string());
         args.push(file_str.clone());
         args.extend(shims.iter().cloned());
@@ -355,6 +395,13 @@ pub fn synthesize_compile_commands(
                 args.push(format!("-D{}={}", k, val));
             } else {
                 args.push(format!("-D{}", k));
+            }
+        }
+        if let Some(extra_flags) = target.per_file_flags.get(src) {
+            for f in extra_flags {
+                if !args.contains(f) {
+                    args.push(f.clone());
+                }
             }
         }
         let cmd = args
@@ -371,12 +418,56 @@ pub fn synthesize_compile_commands(
         }));
     }
 
+    let entry_count = entries.len();
+    let primary_driver = if has_cpp_entries { cpp_compiler } else { c_compiler }.to_string();
     fs::create_dir_all(out_dir).map_err(|e| format!("Failed to create cdb dir: {}", e))?;
     let cdb_path = out_dir.join("compile_commands.json");
     let text = serde_json::to_string_pretty(&Value::Array(entries))
         .map_err(|e| format!("Failed to serialize compile_commands.json: {}", e))?;
     fs::write(&cdb_path, text).map_err(|e| format!("Failed to write compile_commands.json: {}", e))?;
-    Ok(cdb_path)
+    let _ = write_clangd_compat_config(out_dir, target.compiler_flavor);
+    Ok((cdb_path, entry_count, primary_driver))
+}
+
+/// Probe host `PATH` for a matching compiler binary usable as clangd `--query-driver`.
+pub fn detect_query_driver(driver_name: &str) -> Option<String> {
+    let path_var = std::env::var_os("PATH")?;
+    let candidates: Vec<String> = if cfg!(windows) {
+        vec![format!("{}.exe", driver_name), driver_name.to_string()]
+    } else {
+        vec![driver_name.to_string()]
+    };
+    for dir in std::env::split_paths(&path_var) {
+        for name in &candidates {
+            let full = dir.join(name);
+            if full.is_file() {
+                return Some(normalize_slash(&full));
+            }
+        }
+    }
+    None
+}
+
+fn write_clangd_compat_config(out_dir: &Path, flavor: CompilerFlavor) -> Result<(), String> {
+    if !matches!(
+        flavor,
+        CompilerFlavor::Armcc | CompilerFlavor::Armclang | CompilerFlavor::IarArm | CompilerFlavor::IarRl78 | CompilerFlavor::KernelGcc
+    ) {
+        return Ok(());
+    }
+    let clangd_path = out_dir.join(".clangd");
+    let content = "\
+CompileFlags:
+  Remove:
+    - --c99
+    - --apcs*
+    - -mthumb-interwork
+    - -fconserve-stack
+    - -mrecord-mcount
+    - -mno-fp-ret-in-387
+    - -mindirect-branch*
+";
+    fs::write(&clangd_path, content).map_err(|e| format!("Failed to write .clangd: {}", e))
 }
 
 /// Reverse #include solver: inspects `#include "a/b/c.h"` across files and matches path suffixes
@@ -621,6 +712,7 @@ fn parse_compile_commands_json(
     let mut seen_inc = HashSet::new();
     let mut defines = Vec::new();
     let mut seen_def = HashSet::new();
+    let mut per_file_flags: HashMap<PathBuf, Vec<String>> = HashMap::new();
     let mut flavor = CompilerFlavor::Unknown;
     let mut arch_bits = 64u8;
 
@@ -632,6 +724,7 @@ fn parse_compile_commands_json(
             root.to_path_buf()
         };
 
+        let mut src_path_opt: Option<PathBuf> = None;
         if let Some(fstr) = item.get("file").and_then(|v| v.as_str()) {
             if let Some(p) = resolve_existing_path(&base_dir, fstr) {
                 let is_c_cpp = p
@@ -639,8 +732,11 @@ fn parse_compile_commands_json(
                     .and_then(|s| s.to_str())
                     .map(is_source_ext)
                     .unwrap_or(false);
-                if is_c_cpp && seen_src.insert(p.clone()) {
-                    sources.push(p);
+                if is_c_cpp {
+                    if seen_src.insert(p.clone()) {
+                        sources.push(p.clone());
+                    }
+                    src_path_opt = Some(p);
                 }
             }
         }
@@ -701,6 +797,10 @@ fn parse_compile_commands_json(
                         defines.push((k, v));
                     }
                 }
+            } else if tok.starts_with("-std=") || tok.starts_with("--target=") {
+                if let Some(ref sp) = src_path_opt {
+                    per_file_flags.entry(sp.clone()).or_default().push(tok.clone());
+                }
             }
             i += 1;
         }
@@ -737,6 +837,7 @@ fn parse_compile_commands_json(
             include_dirs,
             defines,
             excluded_files: Vec::new(),
+            per_file_flags,
             msp_stack_bytes: None,
             msp_stack_source: None,
         }],
@@ -970,6 +1071,7 @@ fn try_parse_linux_kbuild(
             include_dirs,
             defines,
             excluded_files: Vec::new(),
+            per_file_flags: HashMap::new(),
             msp_stack_bytes: None,
             msp_stack_source: None,
         }],
@@ -1174,6 +1276,7 @@ fn parse_keil_uvproj(
                 include_dirs,
                 defines,
                 excluded_files,
+                per_file_flags: HashMap::new(),
                 msp_stack_bytes: None,
                 msp_stack_source: None,
             });
@@ -1352,6 +1455,7 @@ fn try_parse_iar(root: &Path) -> Option<WorkspaceProjectModel> {
                 include_dirs,
                 defines,
                 excluded_files,
+                per_file_flags: HashMap::new(),
                 msp_stack_bytes: None,
                 msp_stack_source: None,
             });
@@ -1507,6 +1611,7 @@ fn parse_eide_yml(
             include_dirs,
             defines,
             excluded_files,
+            per_file_flags: HashMap::new(),
             msp_stack_bytes: None,
             msp_stack_source: None,
         }],
@@ -1624,6 +1729,7 @@ fn parse_cmake_static(
             include_dirs,
             defines,
             excluded_files: Vec::new(),
+            per_file_flags: HashMap::new(),
             msp_stack_bytes: None,
             msp_stack_source: None,
         }],
@@ -1782,6 +1888,7 @@ fn parse_makefile_static(
             include_dirs,
             defines,
             excluded_files: Vec::new(),
+            per_file_flags: HashMap::new(),
             msp_stack_bytes: None,
             msp_stack_source: None,
         }],
@@ -1847,6 +1954,7 @@ fn parse_cpp_properties(
             include_dirs,
             defines,
             excluded_files: Vec::new(),
+            per_file_flags: HashMap::new(),
             msp_stack_bytes: None,
             msp_stack_source: None,
         });

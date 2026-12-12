@@ -3,7 +3,7 @@ import {
   BaseEdge,
   EdgeLabelRenderer,
   EdgeProps,
-  getBezierPath,
+  getSmoothStepPath,
 } from "@xyflow/react";
 import { EdgeKind, EdgeRelationType } from "../../types";
 
@@ -15,6 +15,8 @@ export interface RelationEdgeCustomData extends Record<string, unknown> {
   conditions?: string[];
   isCriticalPath?: boolean;
   isRecursion?: boolean;
+  isHighlighted?: boolean;
+  isDimmed?: boolean;
 }
 
 export const RelationEdge: React.FC<EdgeProps> = ({
@@ -24,22 +26,26 @@ export const RelationEdge: React.FC<EdgeProps> = ({
   targetY,
   sourcePosition,
   targetPosition,
+  markerEnd,
   data,
   selected,
 }) => {
   const edgeData = data as RelationEdgeCustomData | undefined;
-  const [edgePath, labelX, labelY] = getBezierPath({
+  const [edgePath, labelX, labelY] = getSmoothStepPath({
     sourceX,
     sourceY,
     sourcePosition,
     targetX,
     targetY,
     targetPosition,
+    borderRadius: 6,
   });
 
   const kind = edgeData?.kind ?? "DIRECT";
   const isCritical = Boolean(edgeData?.isCriticalPath);
   const isRec = Boolean(edgeData?.isRecursion);
+  const isHighlighted = Boolean(edgeData?.isHighlighted);
+  const isDimmed = Boolean(edgeData?.isDimmed);
 
   let stroke = "#64748b";
   let dash: string | undefined;
@@ -69,25 +75,32 @@ export const RelationEdge: React.FC<EdgeProps> = ({
   }
 
   const labelText = edgeData?.label;
+  const showLabel =
+    Boolean(labelText) &&
+    (kind !== "DIRECT" || Boolean(selected) || isHighlighted);
 
   return (
     <>
       <BaseEdge
         path={edgePath}
+        markerEnd={markerEnd}
         style={{
           stroke,
-          strokeWidth: isCritical ? 3 : selected ? 2.5 : 1.6,
+          strokeWidth: isCritical ? 3 : isHighlighted || selected ? 2.5 : 1.5,
           strokeDasharray: dash,
+          opacity: isDimmed ? 0.14 : 1,
+          transition: "opacity 120ms ease, stroke-width 120ms ease",
           animation: animated ? "dashdraw 0.8s linear infinite" : undefined,
         }}
       />
-      {labelText && (
+      {showLabel && labelText && (
         <EdgeLabelRenderer>
           <div
             style={{
               position: "absolute",
               transform: `translate(-50%, -50%) translate(${labelX}px,${labelY}px)`,
               pointerEvents: "all",
+              opacity: isDimmed ? 0.16 : 1,
             }}
             title={
               [
@@ -99,7 +112,7 @@ export const RelationEdge: React.FC<EdgeProps> = ({
                 .filter(Boolean)
                 .join("\n") || labelText
             }
-            className="nodrag nopan max-w-[165px] truncate rounded border border-[var(--fs-border)] bg-[var(--fs-panel)]/95 px-1.5 py-0.5 font-mono text-[9px] text-[var(--fs-fg)] shadow"
+            className="nodrag nopan max-w-[140px] truncate rounded border border-[var(--fs-border)] bg-[var(--fs-panel)]/95 px-1.5 py-0.5 font-mono text-[9px] text-[var(--fs-fg)] shadow"
           >
             {labelText}
           </div>

@@ -1,9 +1,11 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import dagre from "@dagrejs/dagre";
 import {
   Background,
   Controls,
   Edge,
+  MarkerType,
+  MiniMap,
   Node,
   ReactFlow,
   ReactFlowProvider,
@@ -11,41 +13,337 @@ import {
 import {
   ArrowLeft,
   ArrowRight,
+  ChevronDown,
+  ChevronRight,
   Compass,
   CornerUpLeft,
+  Download,
+  EyeOff,
+  FileCode,
+  GitBranch,
+  ListTree,
   Lock,
+  Minus,
   PanelBottom,
   PanelRight,
+  Pin,
+  Plus,
+  Route,
+  Search,
+  Sparkles,
   Unlock,
+  X,
+  Zap,
 } from "lucide-react";
-import { HostStatePayload, LspHintItem, SymbolNodeDto } from "../../types";
-import { postToHost } from "../../vscodeApi";
+import {
+  ArchLayer,
+  EdgeKind,
+  HostStatePayload,
+  LspHintItem,
+  PathFinderResponse,
+  PinnedSymbolItem,
+  RelationEdgeDto,
+  SymbolNodeDto,
+} from "../../types";
+import { loadWebviewState, postToHost, saveWebviewState } from "../../vscodeApi";
 import { ButterflyNode, ButterflyNodeData } from "../shared/ButterflyNode";
 import { RelationEdge, RelationEdgeCustomData } from "../shared/RelationEdge";
+import { buildButterflyMermaid, buildStandaloneSvg } from "../../utils/exportGraph";
 
 const nodeTypes = { butterflyNode: ButterflyNode };
 const edgeTypes = { relationEdge: RelationEdge };
 
+type ViewStyle = "TREE" | "GRAPH";
+
+interface PersistedPrefs extends Record<string, unknown> {
+  viewStyle: ViewStyle;
+  showStack: boolean;
+  hideNoise: boolean;
+  fuseLsp: boolean;
+  pinnedSymbols: PinnedSymbolItem[];
+}
+
 interface Props {
   state: HostStatePayload;
-  lspHints: LspHintItem[];
+  lspOutgoingHints: LspHintItem[];
+  lspIncomingHints: LspHintItem[];
+  pathFinderResult: PathFinderResponse | null;
+  pathFinderError: string | null;
+  symbolSearchResults: { slot: string; symbols: SymbolNodeDto[] };
+  presetPathEndpoint: {
+    role: "start" | "end";
+    symbol: { id: string; name: string };
+    seq: number;
+  } | null;
+  onClearPathResult: () => void;
+  extraTopBanner?: React.ReactNode;
+}
+
+interface EdgeDetailPopover {
+  label?: string | null;
+  registeredAt?: string | null;
+  conditions: string[];
+  absPath?: string;
+  line?: number | null;
+}
+
+interface TreeBranchItem {
+  rowKey: string;
+  node: SymbolNodeDto;
+  edge: RelationEdgeDto;
+  dir: "UPSTREAM" | "DOWNSTREAM";
+  depth: number;
+  isLsp: boolean;
+  children: TreeBranchItem[];
+}
+
+function edgeColorForKind(kind: EdgeKind): string {
+  switch (kind) {
+    case "OPS_TABLE":
+      return "#22d3ee";
+    case "ASYNC_CALLBACK":
+      return "#f59e0b";
+    case "WEAK_OVERRIDE":
+      return "#c084fc";
+    case "VIRTUAL_DISPATCH":
+      return "#34d399";
+    default:
+      return "#64748b";
+  }
+}
+
+function layerColorHex(layer: ArchLayer): string {
+  switch (layer) {
+    case "APP":
+      return "#38bdf8";
+    case "HAL":
+      return "#fb7185";
+    case "CALLBACK":
+      return "#fbbf24";
+    default:
+      return "#34d399";
+  }
+}
+
+function edgeBadgeForKind(kind: EdgeKind): { text: string; cls: string } | null {
+  switch (kind) {
+    case "OPS_TABLE":
+      return { text: "OPS", cls: "bg-cyan-500/20 text-cyan-400 border-cyan-400/40" };
+    case "ASYNC_CALLBACK":
+      return { text: "CB", cls: "bg-amber-500/20 text-amber-400 border-amber-400/40" };
+    case "WEAK_OVERRIDE":
+      return { text: "WEAK", cls: "bg-purple-500/20 text-purple-400 border-purple-400/40" };
+    case "VIRTUAL_DISPATCH":
+      return { text: "VIRT", cls: "bg-emerald-500/20 text-emerald-400 border-emerald-400/40" };
+    default:
+      return null;
+  }
+}
+
+function compileNoiseRegexes(patterns: string[] | undefined): RegExp[] {
+  const out: RegExp[] = [];
+  for (const p of patterns ?? []) {
+    try {
+      out.push(new RegExp(`^(?:${p})$`, "i"));
+    } catch {
+      // ignore invalid user regex
+    }
+  }
+  return out;
+}
+
+function makeSyntheticLspSymbol(h: LspHintItem, idx: number, dir: "in" | "out"): SymbolNodeDto {
+  const shortFile = h.filePath.replace(/\\/g, "/").split("/").slice(-2).join("/");
+  return {
+    id: `lsp:${dir}:${idx}:${h.filePath}:${h.line1Based}`,
+    name: h.name,
+    qualifiedName: h.detail || h.name,
+    signature: h.detail || `${h.name}(...)`,
+    file: shortFile,
+    absPath: h.filePath,
+    lineStart: h.line1Based,
+    lineEnd: h.line1Based,
+    nameLine: h.line1Based,
+    nameCol: 0,
+    layer: "CALLBACK",
+    isExternal: false,
+    isStatic: false,
+    isWeak: false,
+    isCallback: h.direction === "subtype",
+    isIsr: false,
+    hasStateMachine: false,
+    stackBytes: 0,
+    frameOverheadBytes: 0,
+    localVars: [],
+    stackWarnings: [],
+    readsGlobals: [],
+    writesGlobals: [],
+    callsHeap: false,
+    heapApis: [],
+    snippet: "",
+    brief: `clangd/LSP ${h.direction === "subtype" ? "多态实现" : dir === "in" ? "上游调用" : "下游调用"}`,
+    candidates: [],
+    unexpandedIncomingCount: 0,
+    unexpandedOutgoingCount: 0,
+  };
+}
+
+function computeConnectedSubgraph(
+  hoveredNodeId: string | null,
+  hoveredEdgeId: string | null,
+  edges: RelationEdgeDto[]
+): { nodeIds: Set<string>; edgeIds: Set<string> } | null {
+  if (!hoveredNodeId && !hoveredEdgeId) return null;
+
+  const nodeIds = new Set<string>();
+  const edgeIds = new Set<string>();
+
+  if (hoveredEdgeId) {
+    const e = edges.find((x) => x.id === hoveredEdgeId);
+    if (e) {
+      edgeIds.add(e.id);
+      nodeIds.add(e.source);
+      nodeIds.add(e.target);
+    }
+    return { nodeIds, edgeIds };
+  }
+
+  if (hoveredNodeId) {
+    nodeIds.add(hoveredNodeId);
+    const upSeen = new Set<string>([hoveredNodeId]);
+    const upQ = [hoveredNodeId];
+    while (upQ.length > 0) {
+      const cur = upQ.shift()!;
+      for (const e of edges) {
+        if (e.target === cur) {
+          edgeIds.add(e.id);
+          nodeIds.add(e.source);
+          if (upSeen.add(e.source)) upQ.push(e.source);
+        }
+      }
+    }
+    const downSeen = new Set<string>([hoveredNodeId]);
+    const downQ = [hoveredNodeId];
+    while (downQ.length > 0) {
+      const cur = downQ.shift()!;
+      for (const e of edges) {
+        if (e.source === cur) {
+          edgeIds.add(e.id);
+          nodeIds.add(e.target);
+          if (downSeen.add(e.target)) downQ.push(e.target);
+        }
+      }
+    }
+  }
+
+  return { nodeIds, edgeIds };
+}
+
+function buildTreeBranches(
+  centerId: string,
+  direction: "UPSTREAM" | "DOWNSTREAM",
+  nodeMap: Map<string, SymbolNodeDto>,
+  edges: RelationEdgeDto[],
+  searchQuery: string,
+  isNoisy: (sym: SymbolNodeDto) => boolean
+): TreeBranchItem[] {
+  const q = searchQuery.trim().toLowerCase();
+
+  const build = (currId: string, depth: number, pathSeen: Set<string>): TreeBranchItem[] => {
+    if (depth > 6) return [];
+    const relEdges = edges
+      .filter((e) => (direction === "DOWNSTREAM" ? e.source === currId : e.target === currId))
+      .sort((a, b) => (a.callSiteLine ?? 999999) - (b.callSiteLine ?? 999999));
+
+    const items: TreeBranchItem[] = [];
+    for (const e of relEdges) {
+      const nextId = direction === "DOWNSTREAM" ? e.target : e.source;
+      const nextNode = nodeMap.get(nextId);
+      if (!nextNode) continue;
+      if (nextId !== centerId && isNoisy(nextNode)) continue;
+      if (pathSeen.has(nextId)) continue;
+
+      const nextPath = new Set(pathSeen);
+      nextPath.add(nextId);
+      const children = build(nextId, depth + 1, nextPath);
+
+      const selfMatch =
+        q.length === 0 ||
+        nextNode.name.toLowerCase().includes(q) ||
+        nextNode.file.toLowerCase().includes(q);
+      if (selfMatch || children.length > 0) {
+        items.push({
+          rowKey: `${direction}:${e.id}:${nextNode.id}`,
+          node: nextNode,
+          edge: e,
+          dir: direction,
+          depth,
+          isLsp: nextId.startsWith("lsp:"),
+          children,
+        });
+      }
+    }
+    return items;
+  };
+
+  return build(centerId, 0, new Set([centerId]));
 }
 
 function layoutButterfly(
   state: HostStatePayload,
-  showStack: boolean
+  showStack: boolean,
+  fuseLsp: boolean,
+  lspIncomingHints: LspHintItem[],
+  lspOutgoingHints: LspHintItem[],
+  searchQuery: string,
+  hoveredNodeId: string | null,
+  hoveredEdgeId: string | null,
+  isNoisy: (sym: SymbolNodeDto) => boolean
 ): { nodes: Node<ButterflyNodeData>[]; edges: Edge<RelationEdgeCustomData>[] } {
   const slice = state.butterfly;
   if (!slice) return { nodes: [], edges: [] };
 
   const g = new dagre.graphlib.Graph();
-  g.setGraph({ rankdir: "LR", nodesep: 28, ranksep: 110, marginx: 24, marginy: 24 });
+  g.setGraph({ rankdir: "LR", nodesep: 14, ranksep: 72, marginx: 20, marginy: 20 });
   g.setDefaultEdgeLabel(() => ({}));
 
+  const minCallLine = new Map<string, number>();
+  for (const e of slice.edges) {
+    if (e.callSiteLine != null) {
+      const prev = minCallLine.get(e.target);
+      if (prev == null || e.callSiteLine < prev) {
+        minCallLine.set(e.target, e.callSiteLine);
+      }
+    }
+  }
+  const sortedDownstream = [...slice.downstreamNodes]
+    .filter((n) => !isNoisy(n))
+    .sort((a, b) => {
+      const la = minCallLine.get(a.id) ?? a.lineStart;
+      const lb = minCallLine.get(b.id) ?? b.lineStart;
+      return la - lb;
+    });
+  const filteredUpstream = slice.upstreamNodes.filter((n) => !isNoisy(n));
+
+  const lspInNodes = fuseLsp
+    ? lspIncomingHints
+        .slice(0, 8)
+        .map((h, i) => makeSyntheticLspSymbol(h, i, "in"))
+        .filter((n) => !isNoisy(n))
+    : [];
+  const lspOutNodes = fuseLsp
+    ? lspOutgoingHints
+        .slice(0, 10)
+        .map((h, i) => makeSyntheticLspSymbol(h, i, "out"))
+        .filter((n) => !isNoisy(n))
+    : [];
+
   const allSymbols: Array<{ sym: SymbolNodeDto; role: "UPSTREAM" | "CENTER" | "DOWNSTREAM" }> = [
-    ...slice.upstreamNodes.map((sym) => ({ sym, role: "UPSTREAM" as const })),
+    ...filteredUpstream.map((sym) => ({ sym, role: "UPSTREAM" as const })),
+    ...lspInNodes.map((sym) => ({ sym, role: "UPSTREAM" as const })),
     { sym: slice.center, role: "CENTER" as const },
-    ...slice.downstreamNodes.map((sym) => ({ sym, role: "DOWNSTREAM" as const })),
+    ...sortedDownstream.map((sym) => ({ sym, role: "DOWNSTREAM" as const })),
+    ...lspOutNodes.map((sym) => ({ sym, role: "DOWNSTREAM" as const })),
   ];
 
   const seenIds = new Set<string>();
@@ -57,71 +355,571 @@ function layoutButterfly(
 
   for (const { sym, role } of uniqueSymbols) {
     g.setNode(sym.id, {
-      width: role === "CENTER" ? 280 : 240,
-      height: 66,
+      width: role === "CENTER" ? 210 : 180,
+      height: 34,
     });
   }
 
-  for (const e of slice.edges) {
-    if (seenIds.has(e.source) && seenIds.has(e.target)) {
-      g.setEdge(e.source, e.target);
-    }
+  const allEdgesRaw: RelationEdgeDto[] = [
+    ...slice.edges,
+    ...lspInNodes.map((sym, i) => ({
+      id: `lsp_edge_in_${i}`,
+      source: sym.id,
+      target: slice.center.id,
+      kind: "ASYNC_CALLBACK" as const,
+      relationType: "INVOKE_CB" as const,
+      label: "LSP",
+      registeredAt: `${sym.file}:${sym.lineStart}`,
+      callSiteLine: sym.lineStart,
+      callSiteFile: sym.file,
+      callSiteExpr: null,
+      conditions: [],
+    })),
+    ...lspOutNodes.map((sym, i) => ({
+      id: `lsp_edge_out_${i}`,
+      source: slice.center.id,
+      target: sym.id,
+      kind: (lspOutgoingHints[i]?.direction === "subtype" ? "VIRTUAL_DISPATCH" : "DIRECT") as
+        | "VIRTUAL_DISPATCH"
+        | "DIRECT",
+      relationType: (lspOutgoingHints[i]?.direction === "subtype" ? "VIRTUAL_CALL" : "CALL") as
+        | "VIRTUAL_CALL"
+        | "CALL",
+      label: lspOutgoingHints[i]?.direction === "subtype" ? "LSP subtype" : "LSP",
+      registeredAt: `${sym.file}:${sym.lineStart}`,
+      callSiteLine: sym.lineStart,
+      callSiteFile: sym.file,
+      callSiteExpr: null,
+      conditions: [],
+    })),
+  ];
+
+  const visibleEdgesRaw = allEdgesRaw.filter(
+    (e) => seenIds.has(e.source) && seenIds.has(e.target)
+  );
+
+  for (const e of visibleEdgesRaw) {
+    g.setEdge(e.source, e.target);
   }
 
   dagre.layout(g);
 
+  const expandedUpSet = new Set(state.expandedUpstreamIds ?? []);
+  const expandedDownSet = new Set(state.expandedDownstreamIds ?? []);
+  const spotlight = computeConnectedSubgraph(hoveredNodeId, hoveredEdgeId, visibleEdgesRaw);
+  const q = searchQuery.trim().toLowerCase();
+
   const nodes: Node<ButterflyNodeData>[] = uniqueSymbols.map(({ sym, role }) => {
     const pos = g.node(sym.id) ?? { x: 0, y: 0 };
-    const w = role === "CENTER" ? 280 : 240;
+    const w = role === "CENTER" ? 210 : 180;
+    const isMatch = q.length > 0 && (sym.name.toLowerCase().includes(q) || sym.file.toLowerCase().includes(q));
+    const dimmedBySearch = q.length > 0 && !isMatch;
+    const isHoveredPath = Boolean(spotlight && spotlight.nodeIds.has(sym.id));
+    const dimmedByHover = Boolean(spotlight && !spotlight.nodeIds.has(sym.id));
+    const isExpanded =
+      role === "UPSTREAM"
+        ? expandedUpSet.has(sym.id)
+        : role === "DOWNSTREAM"
+        ? expandedDownSet.has(sym.id)
+        : false;
     return {
       id: sym.id,
       type: "butterflyNode",
-      position: { x: pos.x - w / 2, y: pos.y - 33 },
+      position: { x: pos.x - w / 2, y: pos.y - 17 },
       data: {
         symbol: sym,
         role,
         showStack,
-        onExpandDirection: (dir) => postToHost({ type: "EXPAND_DIRECTION", direction: dir }),
+        compact: true,
+        isSearchMatch: isMatch,
+        isHoveredPath,
+        isDimmed: dimmedBySearch || dimmedByHover,
+        isExpanded,
+        onExpandNode: (nodeId, dir) => postToHost({ type: "EXPAND_NODE", nodeId, direction: dir }),
+        onCollapseNode: (nodeId, dir) => postToHost({ type: "COLLAPSE_NODE", nodeId, direction: dir }),
         onSwitchCandidate: (id) => postToHost({ type: "FOCUS_SYMBOL", symbolId: id }),
       },
     };
   });
 
-  const edges: Edge<RelationEdgeCustomData>[] = slice.edges
-    .filter((e) => seenIds.has(e.source) && seenIds.has(e.target))
-    .map((e) => ({
+  const edges: Edge<RelationEdgeCustomData>[] = visibleEdgesRaw.map((e) => {
+    const color = edgeColorForKind(e.kind);
+    const isHighlighted = Boolean(spotlight && spotlight.edgeIds.has(e.id));
+    const isDimmed = Boolean(spotlight && !spotlight.edgeIds.has(e.id));
+    return {
       id: e.id,
       source: e.source,
       target: e.target,
       type: "relationEdge",
+      markerEnd: {
+        type: MarkerType.ArrowClosed,
+        width: 14,
+        height: 14,
+        color,
+      },
       data: {
         kind: e.kind,
         relationType: e.relationType,
         label: e.label,
         registeredAt: e.registeredAt,
         conditions: e.conditions,
+        isHighlighted,
+        isDimmed,
       },
-    }));
+    };
+  });
 
   return { nodes, edges };
 }
 
-export const LiveButterflyView: React.FC<Props> = ({ state, lspHints }) => {
-  const [showStack, setShowStack] = useState(true);
-  const [selectedEdgeInfo, setSelectedEdgeInfo] = useState<string | null>(null);
-
-  const { nodes, edges } = useMemo(
-    () => layoutButterfly(state, showStack),
-    [state, showStack]
+export const LiveButterflyView: React.FC<Props> = ({
+  state,
+  lspOutgoingHints,
+  lspIncomingHints,
+  pathFinderResult,
+  pathFinderError,
+  symbolSearchResults,
+  presetPathEndpoint,
+  onClearPathResult,
+  extraTopBanner,
+}) => {
+  const initialPrefs = useMemo(
+    () =>
+      loadWebviewState<PersistedPrefs>({
+        viewStyle: "TREE",
+        showStack: true,
+        hideNoise: state.hideNoiseByDefault ?? true,
+        fuseLsp: true,
+        pinnedSymbols: [],
+      }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
   );
 
+  const [viewStyle, setViewStyle] = useState<ViewStyle>(initialPrefs.viewStyle);
+  const [showStack, setShowStack] = useState<boolean>(initialPrefs.showStack);
+  const [hideNoise, setHideNoise] = useState<boolean>(initialPrefs.hideNoise);
+  const [fuseLsp, setFuseLsp] = useState<boolean>(initialPrefs.fuseLsp);
+  const [pinnedSymbols, setPinnedSymbols] = useState<PinnedSymbolItem[]>(
+    initialPrefs.pinnedSymbols
+  );
+
+  const [searchQuery, setSearchQuery] = useState("");
+  const [selectedEdgeDetail, setSelectedEdgeDetail] = useState<EdgeDetailPopover | null>(null);
+  const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
+  const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null);
+  const [upstreamOpen, setUpstreamOpen] = useState(true);
+  const [downstreamOpen, setDownstreamOpen] = useState(true);
+  const [collapsedTreeIds, setCollapsedTreeIds] = useState<Record<string, boolean>>({});
+  const [selectedTreeRowKey, setSelectedTreeRowKey] = useState<string | null>(null);
+
+  // Path Finder (A -> B) drawer state
+  const [pathFinderOpen, setPathFinderOpen] = useState(false);
+  const [pathStart, setPathStart] = useState<{ id: string; name: string } | null>(null);
+  const [pathEnd, setPathEnd] = useState<{ id: string; name: string } | null>(null);
+  const [pathStartQuery, setPathStartQuery] = useState("");
+  const [pathEndQuery, setPathEndQuery] = useState("");
+  const [activeSearchSlot, setActiveSearchSlot] = useState<"start" | "end" | null>(null);
+
   const slice = state.butterfly;
+  const totalLspCount = lspIncomingHints.length + lspOutgoingHints.length;
+  const expandedUpSet = useMemo(() => new Set(state.expandedUpstreamIds ?? []), [state.expandedUpstreamIds]);
+  const expandedDownSet = useMemo(() => new Set(state.expandedDownstreamIds ?? []), [state.expandedDownstreamIds]);
+
+  const noiseRegexes = useMemo(
+    () => compileNoiseRegexes(state.noisePatterns),
+    [state.noisePatterns]
+  );
+
+  const isNoisy = useMemo(() => {
+    return (sym: SymbolNodeDto): boolean => {
+      if (!hideNoise || noiseRegexes.length === 0) return false;
+      return noiseRegexes.some((re) => re.test(sym.name));
+    };
+  }, [hideNoise, noiseRegexes]);
+
+  useEffect(() => {
+    saveWebviewState<PersistedPrefs>({
+      viewStyle,
+      showStack,
+      hideNoise,
+      fuseLsp,
+      pinnedSymbols,
+    });
+  }, [viewStyle, showStack, hideNoise, fuseLsp, pinnedSymbols]);
+
+  useEffect(() => {
+    if (presetPathEndpoint) {
+      setPathFinderOpen(true);
+      if (presetPathEndpoint.role === "start") {
+        setPathStart(presetPathEndpoint.symbol);
+        setPathStartQuery(presetPathEndpoint.symbol.name);
+      } else {
+        setPathEnd(presetPathEndpoint.symbol);
+        setPathEndQuery(presetPathEndpoint.symbol.name);
+      }
+    }
+  }, [presetPathEndpoint]);
+
+  const { nodes, edges } = useMemo(
+    () =>
+      layoutButterfly(
+        state,
+        showStack,
+        fuseLsp,
+        lspIncomingHints,
+        lspOutgoingHints,
+        searchQuery,
+        hoveredNodeId,
+        hoveredEdgeId,
+        isNoisy
+      ),
+    [
+      state,
+      showStack,
+      fuseLsp,
+      lspIncomingHints,
+      lspOutgoingHints,
+      searchQuery,
+      hoveredNodeId,
+      hoveredEdgeId,
+      isNoisy,
+    ]
+  );
+
+  const { upstreamTree, downstreamTree } = useMemo(() => {
+    if (!slice) return { upstreamTree: [], downstreamTree: [] };
+    const nodeMap = new Map<string, SymbolNodeDto>();
+    nodeMap.set(slice.center.id, slice.center);
+    for (const n of slice.upstreamNodes) nodeMap.set(n.id, n);
+    for (const n of slice.downstreamNodes) nodeMap.set(n.id, n);
+
+    const allEdges = [...slice.edges];
+    if (fuseLsp) {
+      lspIncomingHints.slice(0, 8).forEach((h, i) => {
+        const syn = makeSyntheticLspSymbol(h, i, "in");
+        nodeMap.set(syn.id, syn);
+        allEdges.push({
+          id: `lsp_edge_in_${i}`,
+          source: syn.id,
+          target: slice.center.id,
+          kind: "ASYNC_CALLBACK",
+          relationType: "INVOKE_CB",
+          label: "LSP",
+          registeredAt: `${syn.file}:${syn.lineStart}`,
+          callSiteLine: syn.lineStart,
+          callSiteFile: syn.file,
+          callSiteExpr: null,
+          conditions: [],
+        });
+      });
+      lspOutgoingHints.slice(0, 10).forEach((h, i) => {
+        const syn = makeSyntheticLspSymbol(h, i, "out");
+        nodeMap.set(syn.id, syn);
+        allEdges.push({
+          id: `lsp_edge_out_${i}`,
+          source: slice.center.id,
+          target: syn.id,
+          kind: h.direction === "subtype" ? "VIRTUAL_DISPATCH" : "DIRECT",
+          relationType: h.direction === "subtype" ? "VIRTUAL_CALL" : "CALL",
+          label: h.direction === "subtype" ? "LSP subtype" : "LSP",
+          registeredAt: `${syn.file}:${syn.lineStart}`,
+          callSiteLine: syn.lineStart,
+          callSiteFile: syn.file,
+          callSiteExpr: null,
+          conditions: [],
+        });
+      });
+    }
+
+    return {
+      upstreamTree: buildTreeBranches(slice.center.id, "UPSTREAM", nodeMap, allEdges, searchQuery, isNoisy),
+      downstreamTree: buildTreeBranches(slice.center.id, "DOWNSTREAM", nodeMap, allEdges, searchQuery, isNoisy),
+    };
+  }, [slice, fuseLsp, lspIncomingHints, lspOutgoingHints, searchQuery, isNoisy]);
+
+  const flatVisibleTreeRows = useMemo(() => {
+    const out: TreeBranchItem[] = [];
+    const walk = (items: TreeBranchItem[]) => {
+      for (const it of items) {
+        out.push(it);
+        if (it.children.length > 0 && !collapsedTreeIds[it.rowKey]) {
+          walk(it.children);
+        }
+      }
+    };
+    if (upstreamOpen) walk(upstreamTree);
+    if (downstreamOpen) walk(downstreamTree);
+    return out;
+  }, [upstreamOpen, downstreamOpen, upstreamTree, downstreamTree, collapsedTreeIds]);
+
+  const toggleTreeCollapse = (key: string) => {
+    setCollapsedTreeIds((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  const jumpForTreeItem = (item: TreeBranchItem) => {
+    if (item.dir === "DOWNSTREAM" && slice) {
+      const srcNode =
+        slice.center.id === item.edge.source
+          ? slice.center
+          : slice.downstreamNodes.find((n) => n.id === item.edge.source);
+      if (srcNode?.absPath && item.edge.callSiteLine) {
+        postToHost({
+          type: "JUMP_TO_SOURCE",
+          absPath: srcNode.absPath,
+          line: item.edge.callSiteLine,
+          conditionHint: item.edge.conditions.join(" && ") || undefined,
+        });
+        return;
+      }
+    }
+    if (item.node.absPath) {
+      postToHost({
+        type: "JUMP_TO_SOURCE",
+        absPath: item.node.absPath,
+        line: item.edge.callSiteLine || item.node.lineStart,
+      });
+    }
+  };
+
+  const handleTreeKeyDown = (ev: React.KeyboardEvent<HTMLDivElement>) => {
+    if (viewStyle !== "TREE" || flatVisibleTreeRows.length === 0) return;
+    if (!["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Enter"].includes(ev.key)) return;
+    ev.preventDefault();
+
+    const curIdx = flatVisibleTreeRows.findIndex((r) => r.rowKey === selectedTreeRowKey);
+    if (ev.key === "ArrowDown") {
+      const next = flatVisibleTreeRows[(curIdx + 1) % flatVisibleTreeRows.length];
+      setSelectedTreeRowKey(next.rowKey);
+      jumpForTreeItem(next);
+    } else if (ev.key === "ArrowUp") {
+      const prevIdx = curIdx <= 0 ? flatVisibleTreeRows.length - 1 : curIdx - 1;
+      const prev = flatVisibleTreeRows[prevIdx];
+      setSelectedTreeRowKey(prev.rowKey);
+      jumpForTreeItem(prev);
+    } else if (curIdx >= 0) {
+      const cur = flatVisibleTreeRows[curIdx];
+      if (ev.key === "ArrowLeft" && cur.children.length > 0) {
+        setCollapsedTreeIds((p) => ({ ...p, [cur.rowKey]: true }));
+      } else if (ev.key === "ArrowRight") {
+        if (cur.children.length > 0 && collapsedTreeIds[cur.rowKey]) {
+          setCollapsedTreeIds((p) => ({ ...p, [cur.rowKey]: false }));
+        } else if (!cur.isLsp) {
+          postToHost({ type: "EXPAND_NODE", nodeId: cur.node.id, direction: cur.dir });
+        }
+      } else if (ev.key === "Enter") {
+        if (ev.shiftKey && !cur.isLsp) {
+          postToHost({ type: "FOCUS_SYMBOL", symbolId: cur.node.id });
+        } else {
+          jumpForTreeItem(cur);
+        }
+      }
+    }
+  };
+
+  const isCurrentPinned = Boolean(
+    slice && pinnedSymbols.some((p) => p.id === slice.center.id)
+  );
+
+  const togglePinCurrent = () => {
+    if (!slice) return;
+    setPinnedSymbols((prev) => {
+      if (prev.some((p) => p.id === slice.center.id)) {
+        return prev.filter((p) => p.id !== slice.center.id);
+      }
+      const next = [
+        ...prev,
+        { id: slice.center.id, name: slice.center.name, file: slice.center.file },
+      ];
+      return next.slice(-6);
+    });
+  };
+
+  const handleExportMermaid = () => {
+    if (!slice) return;
+    postToHost({
+      type: "EXPORT_MERMAID",
+      title: slice.center.name,
+      content: buildButterflyMermaid(slice),
+    });
+  };
+
+  const handleExportSvg = () => {
+    if (!slice) return;
+    const svgNodes = nodes.map((n) => {
+      const sym = n.data.symbol;
+      const isCenter = n.data.role === "CENTER";
+      return {
+        id: n.id,
+        x: n.position.x,
+        y: n.position.y,
+        width: isCenter ? 210 : 180,
+        height: 34,
+        title: `${sym.name}()`,
+        subtitle: `${sym.file}:${sym.lineStart}`,
+        isCenter,
+        accentColor: layerColorHex(sym.layer),
+      };
+    });
+    const svgEdges = edges.map((e) => ({
+      sourceId: e.source,
+      targetId: e.target,
+      color: edgeColorForKind(e.data?.kind ?? "DIRECT"),
+      dashed: (e.data?.kind ?? "DIRECT") !== "DIRECT",
+      label: e.data?.kind !== "DIRECT" ? e.data?.label : null,
+    }));
+    const svgContent = buildStandaloneSvg(
+      svgNodes,
+      svgEdges,
+      `FlowSight — ${slice.center.name}()`
+    );
+    postToHost({
+      type: "EXPORT_SVG",
+      fileName: `flowsight-${slice.center.name}.svg`,
+      svgContent,
+    });
+  };
+
+  const renderTreeRows = (items: TreeBranchItem[]) => {
+    return items.map((item) => {
+      const isCollapsed = Boolean(collapsedTreeIds[item.rowKey]);
+      const isSelectedRow = selectedTreeRowKey === item.rowKey;
+      const hasChildren = item.children.length > 0;
+      const expandCount =
+        item.dir === "UPSTREAM"
+          ? item.node.unexpandedIncomingCount
+          : item.node.unexpandedOutgoingCount;
+      const isExpandedNode =
+        item.dir === "UPSTREAM"
+          ? expandedUpSet.has(item.node.id)
+          : expandedDownSet.has(item.node.id);
+      const badge = edgeBadgeForKind(item.edge.kind);
+
+      return (
+        <div key={item.rowKey}>
+          <div
+            onClick={() => {
+              setSelectedTreeRowKey(item.rowKey);
+              jumpForTreeItem(item);
+            }}
+            onDoubleClick={() => {
+              if (!item.isLsp) {
+                postToHost({ type: "FOCUS_SYMBOL", symbolId: item.node.id });
+              }
+            }}
+            style={{ paddingLeft: `${8 + item.depth * 16}px` }}
+            title={`${item.node.qualifiedName || item.node.name}\n${item.node.file}:${item.node.lineStart}${
+              item.edge.registeredAt ? `\n溯源: ${item.edge.registeredAt}` : ""
+            }${item.edge.conditions.length ? `\n条件: ${item.edge.conditions.join(" && ")}` : ""}`}
+            className={`group flex h-[26px] cursor-pointer items-center justify-between gap-2 rounded px-1.5 text-[11px] ${
+              isSelectedRow ? "bg-cyan-500/20 ring-1 ring-cyan-400/50" : "hover:bg-[var(--fs-chip-bg)]"
+            }`}
+          >
+            <div className="flex min-w-0 items-center gap-1">
+              {hasChildren ? (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    toggleTreeCollapse(item.rowKey);
+                  }}
+                  className="flex h-4 w-4 shrink-0 items-center justify-center rounded hover:bg-[var(--fs-border)]"
+                >
+                  {isCollapsed ? (
+                    <ChevronRight className="h-3 w-3 text-[var(--fs-muted)]" />
+                  ) : (
+                    <ChevronDown className="h-3 w-3 text-[var(--fs-muted)]" />
+                  )}
+                </button>
+              ) : (
+                <span className="inline-block w-4 shrink-0 text-center text-[10px] text-[var(--fs-muted)]">
+                  {item.dir === "UPSTREAM" ? "↖" : "↳"}
+                </span>
+              )}
+
+              {item.node.isIsr && <Zap className="h-3 w-3 shrink-0 text-amber-400" />}
+              <span className="truncate font-mono font-medium text-[var(--fs-fg)]">
+                {item.node.name}()
+              </span>
+              {item.isLsp && (
+                <span className="rounded border border-emerald-400/40 bg-emerald-500/15 px-1 text-[9px] text-emerald-400">
+                  LSP
+                </span>
+              )}
+              {badge && (
+                <span className={`rounded border px-1 text-[9px] font-semibold ${badge.cls}`}>
+                  {badge.text}
+                </span>
+              )}
+              {item.edge.conditions.length > 0 && (
+                <span className="truncate rounded bg-[var(--fs-chip-bg)] px-1 font-mono text-[9px] text-[var(--fs-muted)]">
+                  {item.edge.conditions[0]}
+                </span>
+              )}
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1">
+              <span className="hidden font-mono text-[10px] text-[var(--fs-muted)] sm:inline">
+                {item.node.file}:{item.edge.callSiteLine ?? item.node.lineStart}
+              </span>
+              {showStack && !item.node.isExternal && item.node.stackBytes > 0 && (
+                <span className="rounded bg-[var(--fs-chip-bg)] px-1 font-mono text-[9px] text-[var(--fs-muted)]">
+                  {item.node.stackBytes}B
+                </span>
+              )}
+              {!item.isLsp && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    postToHost({ type: "ADD_NOISE_FILTER", name: item.node.name });
+                  }}
+                  className="hidden rounded p-0.5 text-[var(--fs-muted)] hover:bg-[var(--fs-border)] hover:text-amber-400 group-hover:inline-flex"
+                  title={`屏蔽 ${item.node.name}() 为噪点工具函数`}
+                >
+                  <EyeOff className="h-2.5 w-2.5" />
+                </button>
+              )}
+              {!item.isLsp && isExpandedNode && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    postToHost({ type: "COLLAPSE_NODE", nodeId: item.node.id, direction: item.dir });
+                  }}
+                  className="flex items-center rounded bg-slate-500/25 px-1 py-0.2 text-[9px] font-semibold text-slate-300 hover:bg-slate-500/40"
+                  title="收起展开的分支"
+                >
+                  <Minus className="h-2.5 w-2.5" />
+                </button>
+              )}
+              {!item.isLsp && expandCount > 0 && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    postToHost({ type: "EXPAND_NODE", nodeId: item.node.id, direction: item.dir });
+                  }}
+                  className="flex items-center rounded bg-sky-500/20 px-1 py-0.2 text-[9px] font-semibold text-sky-400 hover:bg-sky-500/35"
+                  title="就地展开下一层"
+                >
+                  <Plus className="h-2.5 w-2.5" />
+                  {expandCount}
+                </button>
+              )}
+            </div>
+          </div>
+          {hasChildren && !isCollapsed && renderTreeRows(item.children)}
+        </div>
+      );
+    });
+  };
 
   return (
     <div className="flex h-full w-full flex-col bg-[var(--fs-bg)] text-[var(--fs-fg)]">
       {/* Top SI-Style Live Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--fs-border)] bg-[var(--fs-panel)] px-3 py-1.5 text-xs">
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
             disabled={!state.canGoBack}
@@ -141,56 +939,163 @@ export const LiveButterflyView: React.FC<Props> = ({ state, lspHints }) => {
             <ArrowRight className="h-3.5 w-3.5" />
           </button>
 
+          <div className="flex overflow-hidden rounded border border-[var(--fs-border)]">
+            <button
+              type="button"
+              onClick={() => setViewStyle("TREE")}
+              className={`flex items-center gap-1 px-2 py-1 text-[11px] font-medium ${
+                viewStyle === "TREE"
+                  ? "bg-cyan-500/20 text-[var(--fs-accent-text)]"
+                  : "text-[var(--fs-muted)] hover:text-[var(--fs-fg)]"
+              }`}
+              title="Source Insight 风格紧凑大纲树（↑↓←→ Enter 键盘遍历）"
+            >
+              <ListTree className="h-3 w-3" /> 大纲树
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewStyle("GRAPH")}
+              className={`flex items-center gap-1 border-l border-[var(--fs-border)] px-2 py-1 text-[11px] font-medium ${
+                viewStyle === "GRAPH"
+                  ? "bg-cyan-500/20 text-[var(--fs-accent-text)]"
+                  : "text-[var(--fs-muted)] hover:text-[var(--fs-fg)]"
+              }`}
+              title="正交直角箭头鸟瞰图（锁定防误拖 + 悬停链路聚光灯）"
+            >
+              <GitBranch className="h-3 w-3" /> 鸟瞰图
+            </button>
+          </div>
+
           <button
             type="button"
             onClick={() => postToHost({ type: "TOGGLE_LOCK" })}
             className={`flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-medium transition ${
               state.locked
-                ? "border-amber-400 bg-amber-500/20 text-amber-300"
+                ? "border-amber-400 bg-amber-500/20 text-amber-400"
                 : "border-[var(--fs-border)] hover:border-cyan-400"
             }`}
-            title="锁定后可点击图节点跨文件跳转代码而不改变当前关系图"
+            title="锁定后可点击节点跨文件跳转代码而不改变当前焦点"
           >
             {state.locked ? <Lock className="h-3 w-3" /> : <Unlock className="h-3 w-3" />}
-            {state.locked ? "已锁定焦点" : "光标实时跟随"}
+            {state.locked ? "已锁定" : "跟随"}
+          </button>
+
+          {slice && (
+            <button
+              type="button"
+              onClick={togglePinCurrent}
+              className={`flex items-center gap-1 rounded border px-2 py-1 text-[11px] ${
+                isCurrentPinned
+                  ? "border-cyan-400 bg-cyan-500/20 text-[var(--fs-accent-text)]"
+                  : "border-[var(--fs-border)] text-[var(--fs-muted)] hover:border-cyan-400"
+              }`}
+              title="钉选当前焦点函数，方便在多条主线间快速切换对照"
+            >
+              <Pin className="h-3 w-3" />
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              const nextOpen = !pathFinderOpen;
+              setPathFinderOpen(nextOpen);
+              if (nextOpen && slice && !pathStart) {
+                setPathStart({ id: slice.center.id, name: slice.center.name });
+                setPathStartQuery(slice.center.name);
+              }
+            }}
+            className={`flex items-center gap-1 rounded border px-2 py-1 text-[11px] ${
+              pathFinderOpen
+                ? "border-cyan-400 bg-cyan-500/20 text-[var(--fs-accent-text)]"
+                : "border-[var(--fs-border)] text-[var(--fs-muted)] hover:border-cyan-400"
+            }`}
+            title="两点调用路径查找（A ➔ B）"
+          >
+            <Route className="h-3 w-3" /> A➔B
           </button>
 
           {state.enclosingSymbolId && (
             <button
               type="button"
               onClick={() => postToHost({ type: "SWITCH_TO_ENCLOSING" })}
-              className="flex items-center gap-1 rounded border border-cyan-400/40 bg-cyan-500/15 px-2 py-1 text-[11px] text-cyan-300 hover:bg-cyan-500/25"
-              title="当前聚焦在调用行目标函数，点击切回外层宿主函数"
+              className="flex items-center gap-1 rounded border border-cyan-400/40 bg-cyan-500/15 px-2 py-1 text-[11px] text-[var(--fs-accent-text)] hover:bg-cyan-500/25"
+              title="切回外层宿主函数"
             >
-              <CornerUpLeft className="h-3 w-3" />
-              切回宿主函数
+              <CornerUpLeft className="h-3 w-3" /> 宿主
             </button>
           )}
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setHideNoise((v) => !v)}
+            className={`flex items-center gap-1 rounded border px-2 py-1 text-[11px] ${
+              hideNoise
+                ? "border-purple-400/50 bg-purple-500/15 text-purple-400"
+                : "border-[var(--fs-border)] text-[var(--fs-muted)]"
+            }`}
+            title="隐藏 printf/printk/LOG/memcpy 等噪点工具函数"
+          >
+            <EyeOff className="h-3 w-3" /> 噪点过滤
+          </button>
           <button
             type="button"
             onClick={() => postToHost({ type: "TOGGLE_BIND_EDGES" })}
             className={`rounded border px-2 py-1 text-[11px] ${
               state.includeBindEdges
-                ? "border-amber-400/50 bg-amber-500/15 text-amber-200"
+                ? "border-amber-400/50 bg-amber-500/15 text-amber-400"
                 : "border-[var(--fs-border)] text-[var(--fs-muted)]"
             }`}
           >
-            注册绑定边
+            绑定边
           </button>
           <button
             type="button"
             onClick={() => setShowStack((v) => !v)}
             className={`rounded border px-2 py-1 text-[11px] ${
               showStack
-                ? "border-emerald-400/50 bg-emerald-500/15 text-emerald-200"
+                ? "border-emerald-400/50 bg-emerald-500/15 text-emerald-400"
                 : "border-[var(--fs-border)] text-[var(--fs-muted)]"
             }`}
           >
-            栈帧角标
+            栈帧
           </button>
+          {totalLspCount > 0 && (
+            <button
+              type="button"
+              onClick={() => setFuseLsp((v) => !v)}
+              className={`flex items-center gap-1 rounded border px-2 py-1 text-[11px] ${
+                fuseLsp
+                  ? "border-emerald-400/50 bg-emerald-500/15 text-emerald-400"
+                  : "border-[var(--fs-border)] text-[var(--fs-muted)]"
+              }`}
+              title="融合 clangd/LSP 双向调用与多态子类型"
+            >
+              <Sparkles className="h-3 w-3" /> LSP ({totalLspCount})
+            </button>
+          )}
+          {slice && (
+            <>
+              <button
+                type="button"
+                onClick={handleExportMermaid}
+                className="flex items-center gap-1 rounded border border-[var(--fs-border)] px-1.5 py-1 text-[11px] hover:border-cyan-400"
+                title="导出 Mermaid 架构图（同时复制到剪贴板）"
+              >
+                <FileCode className="h-3 w-3" /> MD
+              </button>
+              <button
+                type="button"
+                onClick={handleExportSvg}
+                className="flex items-center gap-1 rounded border border-[var(--fs-border)] px-1.5 py-1 text-[11px] hover:border-cyan-400"
+                title="导出独立 SVG 矢量图"
+              >
+                <Download className="h-3 w-3" /> SVG
+              </button>
+            </>
+          )}
           <button
             type="button"
             onClick={() =>
@@ -204,11 +1109,11 @@ export const LiveButterflyView: React.FC<Props> = ({ state, lspHints }) => {
           >
             {state.isBottomDocked ? (
               <>
-                <PanelRight className="h-3 w-3" /> 移至右侧
+                <PanelRight className="h-3 w-3" /> 右侧
               </>
             ) : (
               <>
-                <PanelBottom className="h-3 w-3" /> 停靠底部
+                <PanelBottom className="h-3 w-3" /> 底部
               </>
             )}
           </button>
@@ -218,62 +1123,369 @@ export const LiveButterflyView: React.FC<Props> = ({ state, lspHints }) => {
             className="flex items-center gap-1 rounded bg-[var(--fs-btn-bg)] px-2.5 py-1 text-[11px] font-semibold text-[var(--fs-btn-fg)] hover:opacity-90"
           >
             <Compass className="h-3.5 w-3.5" />
-            升维全景/移植台
+            全景台
           </button>
         </div>
       </div>
 
-      {/* Subheader summary */}
-      {slice && (
-        <div className="flex items-center justify-between border-b border-[var(--fs-border)] px-3 py-1 text-[11px] text-[var(--fs-muted)]">
-          <div className="truncate">
-            焦点: <span className="font-mono font-semibold text-cyan-300">{slice.center.name}()</span>
-            <span className="mx-2">·</span>
-            <span>上游 {slice.totalIncoming}</span>
-            <span className="mx-1">/</span>
-            <span>下游 {slice.totalOutgoing}</span>
-            {selectedEdgeInfo && <span className="ml-3 text-amber-300">{selectedEdgeInfo}</span>}
+      {/* Pinned Focus Tabs Bar */}
+      {pinnedSymbols.length > 0 && (
+        <div className="flex items-center gap-1.5 overflow-x-auto border-b border-[var(--fs-border)] bg-[var(--fs-panel)]/70 px-3 py-1 text-[10px]">
+          <span className="shrink-0 text-[var(--fs-muted)]">📌 钉选:</span>
+          {pinnedSymbols.map((p) => {
+            const active = slice?.center.id === p.id;
+            return (
+              <div
+                key={p.id}
+                className={`flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 font-mono ${
+                  active
+                    ? "border-cyan-400 bg-cyan-500/20 text-[var(--fs-accent-text)]"
+                    : "border-[var(--fs-border)] text-[var(--fs-fg)] hover:border-cyan-400"
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => postToHost({ type: "FOCUS_SYMBOL", symbolId: p.id })}
+                >
+                  {p.name}()
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPinnedSymbols((prev) => prev.filter((x) => x.id !== p.id))}
+                  className="text-[var(--fs-muted)] hover:text-rose-400"
+                >
+                  <X className="h-2.5 w-2.5" />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Optional Entity Mode Switch Banner (GlobalVar / TypeLayout) */}
+      {extraTopBanner}
+
+      {/* A -> B Path Finder Drawer */}
+      {pathFinderOpen && (
+        <div className="border-b border-[var(--fs-border)] bg-[var(--fs-panel)] px-3 py-2 text-xs space-y-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative flex-1 min-w-[140px]">
+              <input
+                type="text"
+                value={pathStartQuery}
+                onFocus={() => {
+                  setActiveSearchSlot("start");
+                  postToHost({ type: "SEARCH_SYMBOLS_FOR_WEBVIEW", query: pathStartQuery, slot: "start" });
+                }}
+                onChange={(e) => {
+                  setPathStartQuery(e.target.value);
+                  setActiveSearchSlot("start");
+                  postToHost({ type: "SEARCH_SYMBOLS_FOR_WEBVIEW", query: e.target.value, slot: "start" });
+                }}
+                placeholder="起点函数 A..."
+                className="w-full rounded border border-[var(--fs-border)] bg-[var(--fs-input-bg)] px-2 py-1 font-mono text-[11px]"
+              />
+              {activeSearchSlot === "start" && symbolSearchResults.slot === "start" && symbolSearchResults.symbols.length > 0 && (
+                <div className="absolute left-0 right-0 top-full z-30 mt-0.5 max-h-40 overflow-y-auto rounded border border-[var(--fs-border)] bg-[var(--fs-panel)] shadow-lg">
+                  {symbolSearchResults.symbols.map((s) => (
+                    <button
+                      key={s.id}
+                      type="button"
+                      onClick={() => {
+                        setPathStart({ id: s.id, name: s.name });
+                        setPathStartQuery(`${s.name} (${s.file})`);
+                        setActiveSearchSlot(null);
+                      }}
+                      className="flex w-full items-center justify-between px-2 py-1 text-left font-mono text-[10px] hover:bg-[var(--fs-chip-bg)]"
+                    >
+                      <span className="truncate">{s.name}()</span>
+                      <span className="ml-2 shrink-0 text-[var(--fs-muted)]">{s.file}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <span className="text-[var(--fs-muted)]">➔</span>
+
+            <div className="relative flex-1 min-w-[140px]">
+              <input
+                type="text"
+                value={pathEndQuery}
+                onFocus={() => {
+                  setActiveSearchSlot("end");
+                  postToHost({ type: "SEARCH_SYMBOLS_FOR_WEBVIEW", query: pathEndQuery, slot: "end" });
+                }}
+                onChange={(e) => {
+                  setPathEndQuery(e.target.value);
+                  setActiveSearchSlot("end");
+                  postToHost({ type: "SEARCH_SYMBOLS_FOR_WEBVIEW", query: e.target.value, slot: "end" });
+                }}
+                placeholder="终点函数 B..."
+                className="w-full rounded border border-[var(--fs-border)] bg-[var(--fs-input-bg)] px-2 py-1 font-mono text-[11px]"
+              />
+              {activeSearchSlot === "end" && symbolSearchResults.slot === "end" && symbolSearchResults.symbols.length > 0 && (
+                <div className="absolute left-0 right-0 top-full z-30 mt-0.5 max-h-40 overflow-y-auto rounded border border-[var(--fs-border)] bg-[var(--fs-panel)] shadow-lg">
+                  {symbolSearchResults.symbols.map((s) => (
+                    <button
+                      key={s.id}
+                      type="button"
+                      onClick={() => {
+                        setPathEnd({ id: s.id, name: s.name });
+                        setPathEndQuery(`${s.name} (${s.file})`);
+                        setActiveSearchSlot(null);
+                      }}
+                      className="flex w-full items-center justify-between px-2 py-1 text-left font-mono text-[10px] hover:bg-[var(--fs-chip-bg)]"
+                    >
+                      <span className="truncate">{s.name}()</span>
+                      <span className="ml-2 shrink-0 text-[var(--fs-muted)]">{s.file}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              disabled={!pathStart || !pathEnd}
+              onClick={() => {
+                if (pathStart && pathEnd) {
+                  setActiveSearchSlot(null);
+                  postToHost({
+                    type: "FIND_PATHS",
+                    fromSymbolId: pathStart.id,
+                    toSymbolId: pathEnd.id,
+                    maxHops: 12,
+                  });
+                }
+              }}
+              className="rounded bg-[var(--fs-btn-bg)] px-2.5 py-1 text-[11px] font-semibold text-[var(--fs-btn-fg)] disabled:opacity-40"
+            >
+              查找路径
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setPathFinderOpen(false);
+                setActiveSearchSlot(null);
+                onClearPathResult();
+              }}
+              className="text-[var(--fs-muted)] hover:text-[var(--fs-fg)]"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
           </div>
-          {state.readyInfo && (
-            <span className="shrink-0 font-mono text-[10px]">
-              {state.readyInfo.domainProfile} · {state.readyInfo.sourceKind}
-            </span>
+
+          {pathFinderError && (
+            <div className="text-[11px] text-rose-400">{pathFinderError}</div>
+          )}
+
+          {pathFinderResult && (
+            <div className="max-h-44 space-y-1.5 overflow-y-auto pt-1">
+              {pathFinderResult.paths.length === 0 ? (
+                <div className="text-[11px] text-[var(--fs-muted)]">
+                  在 12 跳以内未发现可达调用路径（可尝试勾选“绑定边”后重试）。
+                </div>
+              ) : (
+                pathFinderResult.paths.map((p, idx) => {
+                  const nMap = new Map(pathFinderResult.nodes.map((n) => [n.id, n]));
+                  return (
+                    <div
+                      key={idx}
+                      className="rounded border border-[var(--fs-border)] bg-[var(--fs-bg)] px-2 py-1.5 text-[10px]"
+                    >
+                      <div className="mb-1 flex items-center justify-between text-[var(--fs-muted)]">
+                        <span>
+                          路径 #{idx + 1} · {p.hopCount} 跳
+                          {p.hasAsyncHop && (
+                            <span className="ml-1.5 rounded bg-amber-500/20 px-1 text-amber-400">
+                              含异步/虚函数跳
+                            </span>
+                          )}
+                        </span>
+                        <span className="font-mono">累计栈 ~{p.totalStackBytes}B</span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1 font-mono">
+                        {p.nodeIds.map((nid, ni) => {
+                          const node = nMap.get(nid);
+                          return (
+                            <React.Fragment key={`${idx}_${ni}_${nid}`}>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (node?.absPath) {
+                                    postToHost({
+                                      type: "JUMP_TO_SOURCE",
+                                      absPath: node.absPath,
+                                      line: node.lineStart,
+                                    });
+                                  }
+                                }}
+                                onDoubleClick={() => postToHost({ type: "FOCUS_SYMBOL", symbolId: nid })}
+                                className="rounded border border-[var(--fs-border)] px-1 py-0.5 hover:border-cyan-400"
+                              >
+                                {node?.name ?? nid}()
+                              </button>
+                              {ni + 1 < p.nodeIds.length && <span className="text-cyan-400">→</span>}
+                            </React.Fragment>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
           )}
         </div>
       )}
 
-      {/* Optional LSP active call hints */}
-      {lspHints.length > 0 && (
-        <div className="flex items-center gap-1.5 overflow-x-auto border-b border-[var(--fs-border)] bg-emerald-500/10 px-3 py-1 text-[10px] text-emerald-200">
-          <span className="shrink-0 font-semibold">LSP 语义补充:</span>
-          {lspHints.slice(0, 6).map((h, i) => (
-            <button
-              key={i}
-              type="button"
-              onClick={() =>
-                postToHost({
-                  type: "JUMP_TO_SOURCE",
-                  absPath: h.filePath,
-                  line: h.line1Based,
-                })
-              }
-              className="shrink-0 rounded border border-emerald-400/40 px-1.5 py-0.5 font-mono hover:bg-emerald-500/20"
-            >
-              {h.name}()
-            </button>
-          ))}
+      {/* Subheader summary + Search */}
+      {slice && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--fs-border)] px-3 py-1 text-[11px] text-[var(--fs-muted)]">
+          <div className="truncate">
+            焦点: <span className="font-mono font-semibold text-[var(--fs-accent-text)]">{slice.center.name}()</span>
+            <span className="mx-2">·</span>
+            <span>上游 {slice.totalIncoming}</span>
+            <span className="mx-1">/</span>
+            <span>下游 {slice.totalOutgoing}</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <div className="relative flex items-center">
+              <Search className="pointer-events-none absolute left-1.5 h-3 w-3 text-[var(--fs-muted)]" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="过滤高亮节点..."
+                className="w-32 rounded border border-[var(--fs-border)] bg-[var(--fs-input-bg)] py-0.5 pl-5 pr-5 text-[10px] text-[var(--fs-fg)] outline-none focus:border-cyan-400"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery("")}
+                  className="absolute right-1 text-[var(--fs-muted)] hover:text-[var(--fs-fg)]"
+                >
+                  <X className="h-2.5 w-2.5" />
+                </button>
+              )}
+            </div>
+            {state.readyInfo && (
+              <span className="shrink-0 font-mono text-[10px]">
+                {state.readyInfo.domainProfile}
+              </span>
+            )}
+          </div>
         </div>
       )}
 
-      {/* Canvas */}
-      <div className="relative flex-1 min-h-0">
+      {/* Main Content */}
+      <div
+        className="relative flex-1 min-h-0 outline-none"
+        tabIndex={0}
+        onKeyDown={handleTreeKeyDown}
+      >
         {!slice ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center text-xs text-[var(--fs-muted)]">
             <p className="text-sm font-semibold text-[var(--fs-fg)]">FlowSight — 光标即焦点实时关系图</p>
-            <p>在左侧 C / C++ 编辑器中点击任意函数定义或调用行，此处将毫秒级实时展示：</p>
-            <p className="font-mono text-[11px] text-cyan-300">
-              上游触发/Ops绑定 ➔ [★ 当前焦点函数] ➔ 下游调用/异步回调
+            <p>在左侧 C / C++ 编辑器中点击任意函数、全局变量或结构体，此处将实时展示关系透视：</p>
+            <p className="font-mono text-[11px] text-[var(--fs-accent-text)]">
+              ▲ Called By 上游触发 ➔ ★ 当前焦点 ➔ ▼ Calls 下游调用/回调
             </p>
+          </div>
+        ) : viewStyle === "TREE" ? (
+          <div className="h-full overflow-y-auto px-2 py-2 space-y-2">
+            {/* Upstream Called By */}
+            <div className="rounded-lg border border-[var(--fs-border)] bg-[var(--fs-panel)]/60">
+              <button
+                type="button"
+                onClick={() => setUpstreamOpen((v) => !v)}
+                className="flex w-full items-center justify-between px-2.5 py-1.5 text-[11px] font-semibold text-sky-400 hover:bg-[var(--fs-chip-bg)]"
+              >
+                <span className="flex items-center gap-1">
+                  {upstreamOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                  ▲ Called By · 上游触发 ({slice.totalIncoming})
+                </span>
+                <span className="text-[10px] font-normal text-[var(--fs-muted)]">↑↓浏览 · Enter跳源码 · 双击设焦点</span>
+              </button>
+              {upstreamOpen && (
+                <div className="border-t border-[var(--fs-border)] py-1">
+                  {upstreamTree.length === 0 ? (
+                    <div className="px-3 py-1.5 text-[10px] text-[var(--fs-muted)]">暂无上游调用（可能是顶层入口或已被过滤）</div>
+                  ) : (
+                    renderTreeRows(upstreamTree)
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Center Focus Card */}
+            <div className="rounded-lg border border-cyan-400/70 bg-cyan-500/10 px-3 py-2">
+              <div className="flex items-center justify-between gap-2">
+                <div
+                  onClick={() => {
+                    if (slice.center.absPath) {
+                      postToHost({
+                        type: "JUMP_TO_SOURCE",
+                        absPath: slice.center.absPath,
+                        line: slice.center.lineStart,
+                      });
+                    }
+                  }}
+                  className="flex min-w-0 cursor-pointer items-center gap-1.5"
+                >
+                  <span className="text-xs text-cyan-400">★</span>
+                  <span className="truncate font-mono text-xs font-bold text-[var(--fs-accent-text)]">
+                    {slice.center.qualifiedName || slice.center.name}()
+                  </span>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5 text-[10px] text-[var(--fs-muted)]">
+                  <span className="font-mono">{slice.center.file}:{slice.center.lineStart}</span>
+                  {showStack && !slice.center.isExternal && (
+                    <span className="rounded bg-[var(--fs-chip-bg)] px-1.5 py-0.5 font-mono">
+                      ~{slice.center.stackBytes}B
+                    </span>
+                  )}
+                </div>
+              </div>
+              {slice.center.candidates && slice.center.candidates.length > 1 && (
+                <select
+                  value={slice.center.id}
+                  onChange={(e) => postToHost({ type: "FOCUS_SYMBOL", symbolId: e.target.value })}
+                  className="mt-1.5 w-full rounded border border-[var(--fs-border)] bg-[var(--fs-input-bg)] px-1.5 py-0.5 text-[10px] text-[var(--fs-fg)]"
+                >
+                  {slice.center.candidates.map((cid) => (
+                    <option key={cid} value={cid}>
+                      实现: {cid.split("#")[1] ?? cid}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+
+            {/* Downstream Calls */}
+            <div className="rounded-lg border border-[var(--fs-border)] bg-[var(--fs-panel)]/60">
+              <button
+                type="button"
+                onClick={() => setDownstreamOpen((v) => !v)}
+                className="flex w-full items-center justify-between px-2.5 py-1.5 text-[11px] font-semibold text-amber-400 hover:bg-[var(--fs-chip-bg)]"
+              >
+                <span className="flex items-center gap-1">
+                  {downstreamOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                  ▼ Calls · 下游调用 ({slice.totalOutgoing})
+                </span>
+                <span className="text-[10px] font-normal text-[var(--fs-muted)]">按源码行号顺序排列</span>
+              </button>
+              {downstreamOpen && (
+                <div className="border-t border-[var(--fs-border)] py-1">
+                  {downstreamTree.length === 0 ? (
+                    <div className="px-3 py-1.5 text-[10px] text-[var(--fs-muted)]">暂无下游调用（叶子函数或已被噪点过滤）</div>
+                  ) : (
+                    renderTreeRows(downstreamTree)
+                  )}
+                </div>
+              )}
+            </div>
           </div>
         ) : (
           <ReactFlowProvider>
@@ -282,10 +1494,17 @@ export const LiveButterflyView: React.FC<Props> = ({ state, lspHints }) => {
               edges={edges}
               nodeTypes={nodeTypes}
               edgeTypes={edgeTypes}
+              nodesDraggable={false}
+              panOnScroll
+              zoomOnScroll={false}
               fitView
-              fitViewOptions={{ padding: 0.2 }}
-              minZoom={0.25}
+              fitViewOptions={{ padding: 0.16 }}
+              minZoom={0.3}
               maxZoom={2}
+              onNodeMouseEnter={(_, node) => setHoveredNodeId(node.id)}
+              onNodeMouseLeave={() => setHoveredNodeId(null)}
+              onEdgeMouseEnter={(_, edge) => setHoveredEdgeId(edge.id)}
+              onEdgeMouseLeave={() => setHoveredEdgeId(null)}
               onNodeClick={(_, node) => {
                 const sym = (node.data as ButterflyNodeData).symbol;
                 if (sym.absPath) {
@@ -297,7 +1516,9 @@ export const LiveButterflyView: React.FC<Props> = ({ state, lspHints }) => {
                 }
               }}
               onNodeDoubleClick={(_, node) => {
-                postToHost({ type: "FOCUS_SYMBOL", symbolId: node.id });
+                if (!node.id.startsWith("lsp:")) {
+                  postToHost({ type: "FOCUS_SYMBOL", symbolId: node.id });
+                }
               }}
               onEdgeClick={(_, edge) => {
                 const ed = edge.data as RelationEdgeCustomData | undefined;
@@ -306,7 +1527,6 @@ export const LiveButterflyView: React.FC<Props> = ({ state, lspHints }) => {
                   ed?.registeredAt ? `溯源: ${ed.registeredAt}` : "",
                   ed?.conditions?.length ? `条件: ${ed.conditions.join(" && ")}` : "",
                 ].filter(Boolean);
-                setSelectedEdgeInfo(msgParts.join(" | ") || null);
 
                 const srcNode =
                   slice.center.id === edge.source
@@ -314,6 +1534,15 @@ export const LiveButterflyView: React.FC<Props> = ({ state, lspHints }) => {
                     : [...slice.upstreamNodes, ...slice.downstreamNodes].find(
                         (n) => n.id === edge.source
                       );
+
+                setSelectedEdgeDetail({
+                  label: ed?.label,
+                  registeredAt: ed?.registeredAt,
+                  conditions: ed?.conditions ?? [],
+                  absPath: srcNode?.absPath,
+                  line: found?.callSiteLine,
+                });
+
                 if (srcNode?.absPath && found?.callSiteLine) {
                   postToHost({
                     type: "JUMP_TO_SOURCE",
@@ -326,20 +1555,57 @@ export const LiveButterflyView: React.FC<Props> = ({ state, lspHints }) => {
             >
               <Background gap={20} size={1} color="rgba(148,163,184,0.14)" />
               <Controls showInteractive={false} />
+              <MiniMap
+                pannable
+                zoomable
+                style={{ background: "var(--fs-panel)", border: "1px solid var(--fs-border)" }}
+                nodeColor="#38bdf8"
+                maskColor="rgba(15, 23, 42, 0.35)"
+              />
             </ReactFlow>
+            {selectedEdgeDetail && (
+              <div className="absolute bottom-3 left-3 z-20 max-w-sm rounded-lg border border-[var(--fs-border)] bg-[var(--fs-panel)] p-2.5 text-[11px] shadow-lg">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono font-semibold text-[var(--fs-accent-text)]">
+                    {selectedEdgeDetail.label || "调用关系详情"}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedEdgeDetail(null)}
+                    className="text-[var(--fs-muted)] hover:text-[var(--fs-fg)]"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                {selectedEdgeDetail.registeredAt && (
+                  <div className="mt-1 break-all font-mono text-[10px] text-amber-400">
+                    溯源: {selectedEdgeDetail.registeredAt}
+                  </div>
+                )}
+                {selectedEdgeDetail.conditions.length > 0 && (
+                  <div className="mt-1 break-all font-mono text-[10px] text-[var(--fs-muted)]">
+                    守卫条件: {selectedEdgeDetail.conditions.join(" && ")}
+                  </div>
+                )}
+              </div>
+            )}
           </ReactFlowProvider>
         )}
       </div>
 
       {/* Legend */}
       <div className="flex flex-wrap items-center gap-3 border-t border-[var(--fs-border)] bg-[var(--fs-panel)] px-3 py-1 text-[10px] text-[var(--fs-muted)]">
-        <span>单击节点/连线: 跳转源码</span>
-        <span>双击节点: 设为中心</span>
-        <span className="text-slate-300">━━ 直接调用</span>
-        <span className="text-cyan-300">╌╌ .ops操作表</span>
-        <span className="text-amber-300">╌╌ 异步回调/IRQ/Workqueue</span>
-        <span className="text-purple-300">╌╌ __weak钩子</span>
-        <span className="text-emerald-300">╌╌ C++虚函数派发</span>
+        <span>单击: 跳转源码</span>
+        <span>双击: 设为焦点</span>
+        {viewStyle === "TREE" ? (
+          <span>↑↓←→ / Enter: 键盘导航</span>
+        ) : (
+          <span>滚轮: 平移 · 悬停: 高亮整条链</span>
+        )}
+        <span className="text-[var(--fs-fg)]">━━▶ 直接调用</span>
+        <span className="text-cyan-400">╌╌▶ .ops表</span>
+        <span className="text-amber-400">╌╌▶ 回调/IRQ</span>
+        <span className="text-emerald-400">╌╌▶ C++虚分派</span>
       </div>
     </div>
   );
