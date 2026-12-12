@@ -1,9 +1,10 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   ArrowLeft,
   Box,
   ChevronLeft,
   ChevronRight,
+  ClipboardCopy,
   Code2,
   ExternalLink,
   GitFork,
@@ -97,6 +98,10 @@ export const TypeLayoutPanel: React.FC<Props> = ({
 }) => {
   const [filter, setFilter] = useState("");
   const [hoveredFieldIdx, setHoveredFieldIdx] = useState<number | null>(null);
+  useEffect(() => {
+    setFilter("");
+    setHoveredFieldIdx(null);
+  }, [info.name]);
   const q = filter.trim().toLowerCase();
 
   const fieldPad = info.fields.reduce((acc, f) => acc + f.paddingBeforeBytes, 0);
@@ -196,16 +201,23 @@ export const TypeLayoutPanel: React.FC<Props> = ({
           )}
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
-          {/* Live 32-bit / 64-bit ABI switcher */}
+          {/* Live 16-bit / 32-bit / 64-bit ABI switcher */}
           <div
             className="flex items-center rounded border border-[var(--fs-border)] bg-[var(--fs-bg)] p-0.5 text-[10px]"
-            title="实时对比 32-bit (AAPCS32) 与 64-bit (LP64) 结构体对齐与填充"
+            title="实时对比 16-bit (AVR16)、32-bit (AAPCS32) 与 64-bit (LP64) 结构体对齐与填充"
           >
-            {[32, 64].map((bits) => (
+            {[16, 32, 64].map((bits) => (
               <button
                 key={bits}
                 type="button"
-                onClick={() => postToHost({ type: "INSPECT_TYPE", name: info.name, archBits: bits })}
+                onClick={() =>
+                  postToHost({
+                    type: "INSPECT_TYPE",
+                    name: info.name,
+                    archBits: bits,
+                    pushHistory: false,
+                  })
+                }
                 className={`rounded px-1.5 py-0.5 font-mono ${
                   info.archBits === bits
                     ? "bg-cyan-500/25 font-bold text-[var(--fs-accent-text)]"
@@ -216,6 +228,56 @@ export const TypeLayoutPanel: React.FC<Props> = ({
               </button>
             ))}
           </div>
+          {info.fields.length > 0 && (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  const typeRef = info.kind === "struct" ? `struct ${info.name}` : info.name;
+                  const lines = [
+                    `#include <stddef.h>`,
+                    `_Static_assert(sizeof(${typeRef}) == ${info.totalBytes}, "${info.name} size mismatch (${info.archBits}-bit)");`,
+                    ...info.fields
+                      .filter((f) => f.bitfieldBits == null && !f.name.startsWith("<"))
+                      .map(
+                        (f) =>
+                          `_Static_assert(offsetof(${typeRef}, ${f.name}) == ${f.offsetBytes}, "${info.name}.${f.name} offset mismatch");`
+                      ),
+                  ];
+                  postToHost({
+                    type: "COPY_TEXT",
+                    text: lines.join("\n"),
+                    label: "_Static_assert 断言代码",
+                  });
+                }}
+                className="flex items-center gap-1 rounded border border-[var(--fs-border)] px-1.5 py-1 text-[10px] text-[var(--fs-fg)] hover:border-cyan-500"
+                title="复制 C11 _Static_assert sizeof & offsetof 校验宏"
+              >
+                <ClipboardCopy className="h-3 w-3" /> Assert
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const rows = info.fields.map(
+                    (f) =>
+                      `| +${f.offsetBytes} | ${f.sizeBytes}B | ${f.alignBytes}B | ${f.paddingBeforeBytes > 0 ? `+${f.paddingBeforeBytes}B` : "-"} | \`${f.typeStr}\` | \`${f.name}\` |`
+                  );
+                  const md = [
+                    `### ${info.kind} \`${info.name}\` (${info.archBits}-bit · sizeof=${info.totalBytes}B · align=${info.alignBytes}B · pad=${totalPad}B)`,
+                    "",
+                    "| Offset | Size | Align | Pad | Type | Field |",
+                    "| :--- | :--- | :--- | :--- | :--- | :--- |",
+                    ...rows,
+                  ].join("\n");
+                  postToHost({ type: "COPY_TEXT", text: md, label: "Markdown 结构体布局表" });
+                }}
+                className="flex items-center gap-1 rounded border border-[var(--fs-border)] px-1.5 py-1 text-[10px] text-[var(--fs-fg)] hover:border-cyan-500"
+                title="复制 Markdown 结构体字节布局表"
+              >
+                <ClipboardCopy className="h-3 w-3" /> MD
+              </button>
+            </>
+          )}
           {info.absPath && (
             <button
               type="button"
@@ -299,12 +361,33 @@ export const TypeLayoutPanel: React.FC<Props> = ({
 
         {/* Padding optimization hint */}
         {savableBytes > 0 && info.optimizedTotalBytes && (
-          <div className="flex items-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] text-[var(--fs-emerald-fg)]">
-            <Sparkles className="h-3.5 w-3.5 shrink-0" />
-            <span>
-              内存优化建议：按字段对齐降序重排可将结构体从 <b>{info.totalBytes}B</b> 缩减至{" "}
-              <b>{info.optimizedTotalBytes}B</b>（节省 <b>{savableBytes} Bytes</b> 填充）。
-            </span>
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] text-[var(--fs-emerald-fg)]">
+            <div className="flex items-center gap-2 min-w-0">
+              <Sparkles className="h-3.5 w-3.5 shrink-0" />
+              <span>
+                内存优化建议：按字段对齐降序重排可将结构体从 <b>{info.totalBytes}B</b> 缩减至{" "}
+                <b>{info.optimizedTotalBytes}B</b>（节省 <b>{savableBytes} Bytes</b> 填充）。
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                const sorted = [...info.fields].sort(
+                  (a, b) => b.alignBytes - a.alignBytes || b.sizeBytes - a.sizeBytes
+                );
+                const body = sorted
+                  .map((f) => {
+                    const bf = f.bitfieldBits != null ? ` : ${f.bitfieldBits}` : "";
+                    return `    ${f.typeStr} ${f.name}${bf}; /* align ${f.alignBytes}B, size ${f.sizeBytes}B */`;
+                  })
+                  .join("\n");
+                const snippet = `/* Reordered ${info.name}: ${info.totalBytes}B -> ${info.optimizedTotalBytes}B (saves ${savableBytes}B) */\n${info.kind} ${info.name} {\n${body}\n};`;
+                postToHost({ type: "COPY_TEXT", text: snippet, label: "优化重排结构体代码" });
+              }}
+              className="shrink-0 rounded border border-emerald-500/50 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-[var(--fs-emerald-fg)] hover:bg-emerald-500/25"
+            >
+              复制优化定义
+            </button>
           </div>
         )}
 

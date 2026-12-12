@@ -21,6 +21,8 @@
   --fs-rose-fg: #fda4af;
   --fs-danger-fg: #fca5a5;
   --fs-purple-fg: #d8b4fe;
+  --fs-minimap-mask: rgba(15, 23, 42, 0.35);
+  --fs-grid-dot: rgba(148, 163, 184, 0.16);
   /* Fix React Flow Controls dark-theme white-on-white visibility */
   --xy-controls-button-background-color: var(--fs-panel);
   --xy-controls-button-background-color-hover: var(--fs-chip-bg);
@@ -44,6 +46,8 @@ body.vscode-high-contrast-light {
   --fs-rose-fg: #be123c;
   --fs-danger-fg: #b91c1c;
   --fs-purple-fg: #7e22ce;
+  --fs-minimap-mask: rgba(15, 23, 42, 0.12);
+  --fs-grid-dot: rgba(15, 23, 42, 0.14);
   --xy-controls-box-shadow: 0 2px 6px rgba(15, 23, 42, 0.12);
 }
 

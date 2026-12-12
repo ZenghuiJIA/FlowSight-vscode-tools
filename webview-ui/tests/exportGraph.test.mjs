@@ -158,4 +158,19 @@ test("buildStandaloneSvg creates per-color arrowheads, supports themes and empty
   assert.match(svg, /<marker id="fs-arrow-0"[^>]*><path[^>]*fill="#ef4444"/);
   assert.match(svg, /marker-end="url\(#fs-arrow-0\)"/);
   assert.match(svg, /stroke-dasharray="5 4"/);
+
+  const svgWithBands = buildStandaloneSvg(
+    [
+      { id: "a", x: 40, y: 60, width: 255, height: 88, title: "app_main()", accentColor: "#38bdf8" },
+    ],
+    [],
+    "Studio Swimlane",
+    {
+      theme: "light",
+      direction: "TB",
+      bands: [{ x: 16, y: 24, width: 820, height: 150, label: "L1 · APP Layer" }],
+    }
+  );
+  assert.match(svgWithBands, /L1 · APP Layer/);
+  assert.match(svgWithBands, /rx="10"/);
 });

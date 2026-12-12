@@ -1,9 +1,10 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
   ChevronLeft,
   ChevronRight,
+  ClipboardCopy,
   Database,
   Lock,
   Search,
@@ -144,6 +145,10 @@ export const GlobalVarPanel: React.FC<Props> = ({
 }) => {
   const [filter, setFilter] = useState("");
   const [mode, setMode] = useState<AccessFilterMode>("ALL");
+  useEffect(() => {
+    setFilter("");
+    setMode("ALL");
+  }, [info.name]);
   const q = filter.trim().toLowerCase();
 
   const matchesItem = (item: SymbolRefDto) => {
@@ -208,6 +213,41 @@ export const GlobalVarPanel: React.FC<Props> = ({
           )}
         </div>
         <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => {
+              const fmtRefs = (refs: SymbolRefDto[]) =>
+                refs.length === 0
+                  ? "- 无"
+                  : refs
+                      .map((r) => {
+                        const tag = r.isIsr ? " [ISR]" : r.isCallback ? " [CB]" : "";
+                        const lns = r.accessLines?.length ? ` (lines: ${r.accessLines.join(", ")})` : "";
+                        return `- \`${r.qualifiedName || r.name}()\`${tag} — \`${r.file}:${r.lineStart}\`${lns}`;
+                      })
+                      .join("\n");
+              const md = [
+                `# 全局变量审计报告 — \`${info.name}\``,
+                "",
+                `- **类型**: \`${info.typeStr}\` (${info.bytes} Bytes${info.isStatic ? ", static" : ""})`,
+                `- **定义位置**: \`${info.file}:${info.line}\``,
+                info.hasCrossContextRace
+                  ? `- **竞态告警**: ⚠️ ${info.raceSummary || "存在跨上下文读写竞态风险"}`
+                  : "- **竞态检查**: 未发现跨 ISR/主循环竞态",
+                "",
+                `## 写入方 (${info.writers.length})`,
+                fmtRefs(info.writers),
+                "",
+                `## 读取方 (${info.readers.length})`,
+                fmtRefs(info.readers),
+              ].join("\n");
+              postToHost({ type: "COPY_TEXT", text: md, label: "全局变量审计报告" });
+            }}
+            className="flex items-center gap-1 rounded border border-[var(--fs-border)] px-2 py-1 text-[10px] text-[var(--fs-fg)] hover:border-cyan-500"
+            title="复制 Markdown 格式全局变量读写与竞态审计报告"
+          >
+            <ClipboardCopy className="h-3 w-3" /> 复制报告
+          </button>
           <button
             type="button"
             onClick={() => postToHost({ type: "TOGGLE_LOCK" })}

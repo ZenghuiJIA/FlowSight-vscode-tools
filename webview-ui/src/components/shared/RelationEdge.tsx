@@ -102,7 +102,7 @@ export const RelationEdge: React.FC<EdgeProps> = React.memo(({
               transform: `translate(-50%, -50%) translate(${labelX}px,${
                 labelY + (edgeData?.labelOffsetY ?? 0)
               }px)`,
-              pointerEvents: "all",
+              pointerEvents: "none",
               opacity: isDimmed ? 0.16 : 1,
             }}
             title={

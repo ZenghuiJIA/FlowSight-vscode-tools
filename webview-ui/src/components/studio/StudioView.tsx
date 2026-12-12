@@ -8,6 +8,7 @@ import {
   ReactFlow,
   ReactFlowProvider,
   useNodesState,
+  useReactFlow,
 } from "@xyflow/react";
 import {
   Activity,
@@ -36,6 +37,7 @@ import {
   buildStudioMermaid,
   buildStudioSequenceMermaid,
   renderSvgToPngDataUrl,
+  SimpleSvgBand,
 } from "../../utils/exportGraph";
 
 type StudioTab = "STORY" | "CANVAS" | "SWIMLANE" | "SEQUENCE";
@@ -115,6 +117,17 @@ function handleActivateKey(e: React.KeyboardEvent, fn: () => void) {
   }
 }
 
+const StudioAutoFit: React.FC<{ fitKey: string }> = ({ fitKey }) => {
+  const { fitView } = useReactFlow();
+  useEffect(() => {
+    const id = requestAnimationFrame(() => {
+      void fitView({ padding: 0.14, duration: 180 });
+    });
+    return () => cancelAnimationFrame(id);
+  }, [fitKey, fitView]);
+  return null;
+};
+
 export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => {
   const [tab, setTab] = useState<StudioTab>("SWIMLANE");
   const [heatmap, setHeatmap] = useState(true);
@@ -125,6 +138,9 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
     state.studioBudgetOverride ? String(state.studioBudgetOverride) : ""
   );
   const [seqQuery, setSeqQuery] = useState("");
+  const [seqFilterMode, setSeqFilterMode] = useState<"ALL" | "CRITICAL" | "CROSS_OR_CB">("ALL");
+  const [resetCounter, setResetCounter] = useState(0);
+  const [exportErr, setExportErr] = useState<string | null>(null);
   const [localManualPos, setLocalManualPos] = useState<Record<string, { x: number; y: number }>>(
     () => state.studioManualPositions ?? {}
   );
@@ -295,6 +311,7 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
           symbol: n,
           role: "STUDIO",
           showStack: true,
+          handleOrientation: "TB",
           isCriticalPath: heatmap && criticalNodes.has(n.id),
           isRecursion: recursionNodes.has(n.id),
           snippetExpanded: Boolean(expandedSnippets[n.id]),
@@ -364,6 +381,7 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
     const steps: SequenceStepItem[] = [];
     let truncated = false;
     const activeStack = new Set<string>();
+    const expandedOnce = new Set<string>();
     const rootNode = nodeMap.get(chain.rootSymbolId);
     const rootStack = rootNode?.stackBytes ?? 0;
 
@@ -394,7 +412,9 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
           cumStackBytes: cum,
           isCritical: criticalEdges.has(e.id),
         });
-        if (!activeStack.has(tgtNode.id)) {
+        // Expand each subtree at most once to avoid exponential DAG blowup on shared helpers
+        if (!activeStack.has(tgtNode.id) && !expandedOnce.has(tgtNode.id)) {
+          expandedOnce.add(tgtNode.id);
           activeStack.add(tgtNode.id);
           dfs(tgtNode.id, depth + 1, cum);
           activeStack.delete(tgtNode.id);
@@ -403,22 +423,32 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
     };
 
     activeStack.add(chain.rootSymbolId);
+    expandedOnce.add(chain.rootSymbolId);
     dfs(chain.rootSymbolId, 0, rootStack);
     return { sequenceSteps: steps, sequenceTruncated: truncated };
   }, [chain]);
 
   const filteredSequenceSteps = useMemo(() => {
     const q = seqQuery.trim().toLowerCase();
-    if (!q) return sequenceSteps;
-    return sequenceSteps.filter(
-      (st) =>
+    return sequenceSteps.filter((st) => {
+      if (seqFilterMode === "CRITICAL" && !st.isCritical) return false;
+      if (
+        seqFilterMode === "CROSS_OR_CB" &&
+        st.source.layer === st.target.layer &&
+        st.edge.kind === "DIRECT"
+      ) {
+        return false;
+      }
+      if (!q) return true;
+      return (
         st.source.name.toLowerCase().includes(q) ||
         st.target.name.toLowerCase().includes(q) ||
         st.source.layer.toLowerCase().includes(q) ||
         st.target.layer.toLowerCase().includes(q) ||
         (st.edge.label ?? "").toLowerCase().includes(q)
-    );
-  }, [sequenceSteps, seqQuery]);
+      );
+    });
+  }, [sequenceSteps, seqQuery, seqFilterMode]);
 
   // Worst-case stack critical path frame-by-frame breakdown
   const criticalFrames = useMemo(() => {
@@ -449,33 +479,63 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
 
   const buildStudioSvg = useCallback(() => {
     if (!chain) return "";
+    const bands: SimpleSvgBand[] = flowNodes
+      .filter((n) => n.type === "swimlaneBand")
+      .map((n) => {
+        const bd = n.data as { label: string; width: number; height: number };
+        return {
+          x: n.position.x,
+          y: n.position.y,
+          width: bd.width,
+          height: bd.height,
+          label: bd.label,
+        };
+      });
     const svgNodes = flowNodes
       .filter((n) => n.type === "butterflyNode")
       .map((n) => {
         const sym = (n.data as ButterflyNodeData).symbol;
+        const h = expandedSnippets[sym.id] ? 210 : 88;
         return {
           id: n.id,
           x: n.position.x,
           y: n.position.y,
-          width: 245,
-          height: 64,
+          width: 255,
+          height: h,
           title: `${sym.name}()`,
           subtitle: `[${sym.layer}] ${sym.file}:${sym.lineStart} (${sym.stackIsSu ? "" : "~"}${sym.stackBytes}B)`,
           isCenter: sym.id === chain.rootSymbolId,
           accentColor: LAYER_COLORS[sym.layer].hex,
         };
       });
-    const svgEdges = flowEdges.map((e) => ({
-      sourceId: e.source,
-      targetId: e.target,
-      color: e.data?.isCriticalPath ? "#ef4444" : "#64748b",
-      dashed: (e.data?.kind ?? "DIRECT") !== "DIRECT",
-      label: e.data?.label,
-    }));
-    return buildStandaloneSvg(svgNodes, svgEdges, `FlowSight Studio — ${chain.entryName}()`, {
-      direction: tab === "CANVAS" ? "TB" : "LR",
+    const svgEdges = flowEdges.map((e) => {
+      const kind = e.data?.kind ?? "DIRECT";
+      const color = e.data?.isCriticalPath
+        ? "#ef4444"
+        : e.data?.isRecursion
+        ? "#d946ef"
+        : kind === "OPS_TABLE"
+        ? "#22d3ee"
+        : kind === "ASYNC_CALLBACK"
+        ? "#f59e0b"
+        : kind === "VIRTUAL_DISPATCH"
+        ? "#34d399"
+        : kind === "WEAK_OVERRIDE"
+        ? "#c084fc"
+        : "#64748b";
+      return {
+        sourceId: e.source,
+        targetId: e.target,
+        color,
+        dashed: kind !== "DIRECT",
+        label: e.data?.label,
+      };
     });
-  }, [chain, flowNodes, flowEdges, tab]);
+    return buildStandaloneSvg(svgNodes, svgEdges, `FlowSight Studio — ${chain.entryName}()`, {
+      direction: "TB",
+      bands,
+    });
+  }, [chain, flowNodes, flowEdges, expandedSnippets]);
 
   if (!chain) {
     return (
@@ -577,6 +637,7 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
               type="button"
               onClick={() => {
                 setLocalManualPos({});
+                setResetCounter((c) => c + 1);
                 postToHost({ type: "RESET_STUDIO_POSITIONS", rootSymbolId: chain.rootSymbolId });
               }}
               className="flex items-center gap-1 rounded border border-[var(--fs-border)] px-2 py-1 text-[11px] hover:border-cyan-400"
@@ -649,18 +710,19 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
                 type="button"
                 onClick={async () => {
                   try {
+                    setExportErr(null);
                     const dataUrl = await renderSvgToPngDataUrl(buildStudioSvg(), 2);
                     postToHost({
                       type: "EXPORT_PNG",
                       fileName: `flowsight-studio-${chain.entryName}.png`,
                       dataUrl,
                     });
-                  } catch {
-                    // ignore render errors
+                  } catch (err) {
+                    setExportErr(`PNG 导出失败 (${String(err)})，请尝试导出 SVG`);
                   }
                 }}
                 className="flex items-center gap-1 rounded border border-[var(--fs-border)] px-2 py-1 text-[11px] hover:border-cyan-400"
-                title="导出当前画布为 2x 高清 PNG 图片"
+                title={exportErr || "导出当前画布为 2x 高清 PNG 图片"}
               >
                 <ImageIcon className="h-3 w-3" /> PNG
               </button>
@@ -838,7 +900,7 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
                       const notableLocals = node.localVars.filter((v) => v.isLarge || v.isVla || v.bytes >= 32);
                       return (
                         <div
-                          key={node.id}
+                          key={`${node.id}_${idx}`}
                           role="button"
                           tabIndex={0}
                           onClick={jump}
@@ -940,9 +1002,9 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
                           {fsm.ownerFnName}() · switch({fsm.switchExpr})
                         </div>
                         <div className="mt-2 flex flex-wrap gap-1.5">
-                          {fsm.steps.map((s) => (
+                          {fsm.steps.map((s, si) => (
                             <button
-                              key={s.stateName}
+                              key={`${s.stateName}_${s.line}_${si}`}
                               type="button"
                               onClick={() =>
                                 ownerNode?.absPath &&
@@ -1009,13 +1071,33 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
                     预算: {sm.budgetStackBytes}B ({sm.budgetSourceLabel})
                   </span>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(
+                    [
+                      ["ALL", "全部"],
+                      ["CRITICAL", "仅关键路径"],
+                      ["CROSS_OR_CB", "仅跨层/回调"],
+                    ] as const
+                  ).map(([modeId, modeLabel]) => (
+                    <button
+                      key={modeId}
+                      type="button"
+                      onClick={() => setSeqFilterMode(modeId)}
+                      className={`rounded border px-1.5 py-0.5 text-[10px] ${
+                        seqFilterMode === modeId
+                          ? "border-cyan-500 bg-cyan-500/20 font-semibold text-[var(--fs-accent-text)]"
+                          : "border-[var(--fs-border)] text-[var(--fs-muted)] hover:border-cyan-400"
+                      }`}
+                    >
+                      {modeLabel}
+                    </button>
+                  ))}
                   <input
                     type="text"
                     value={seqQuery}
                     onChange={(e) => setSeqQuery(e.target.value)}
                     placeholder="过滤函数 / 层级 / 边标签..."
-                    className="w-48 rounded border border-[var(--fs-border)] bg-[var(--fs-input-bg)] px-2 py-1 text-[11px]"
+                    className="w-40 rounded border border-[var(--fs-border)] bg-[var(--fs-input-bg)] px-2 py-1 text-[11px]"
                   />
                   <button
                     type="button"
@@ -1120,7 +1202,7 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
                               borderColor: lineColor,
                               color: lineColor,
                             }}
-                            className="absolute top-0.5 flex items-center gap-1 rounded-full border px-2 py-0 text-[9px] bg-[var(--fs-bg)]"
+                            className="absolute top-0.5 -translate-x-1/2 flex items-center gap-1 rounded-full border px-2 py-0 text-[9px] bg-[var(--fs-bg)] whitespace-nowrap"
                           >
                             <span>↻ 同层调用 (d={st.depth})</span>
                           </div>
@@ -1229,6 +1311,13 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
                       });
                     }
                   }}
+                  onNodeDoubleClick={(_, node) => {
+                    if (node.type === "swimlaneBand") return;
+                    const sym = (node.data as ButterflyNodeData).symbol;
+                    if (sym && !sym.isExternal && sym.id !== chain.rootSymbolId) {
+                      postToHost({ type: "OPEN_IN_STUDIO", symbolId: sym.id });
+                    }
+                  }}
                   onNodeDragStop={(_, node) => {
                     if (node.type === "swimlaneBand") return;
                     if (tab === "CANVAS") {
@@ -1249,8 +1338,12 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
                     }
                     if (tab !== "SWIMLANE") return;
                     const sym = (node.data as ButterflyNodeData).symbol;
-                    if (!sym || sym.isExternal) return;
-                    const centerY = node.position.y + 44;
+                    if (!sym || sym.isExternal) {
+                      setFlowNodes(layoutNodes);
+                      return;
+                    }
+                    const cardH = expandedSnippets[sym.id] ? 210 : 88;
+                    const centerY = node.position.y + cardH / 2;
                     let targetLayer: ArchLayer = sym.layer;
                     for (const lr of laneRanges) {
                       if (centerY >= lr.top && centerY <= lr.bottom + 16) {
@@ -1260,10 +1353,14 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
                     }
                     if (targetLayer !== sym.layer) {
                       postToHost({ type: "SET_LAYER_OVERRIDE", nodeId: sym.id, layer: targetLayer });
+                    } else {
+                      // Snap card cleanly back into its lane slot if dropped inside the same lane
+                      setFlowNodes(layoutNodes);
                     }
                   }}
                 >
-                  <Background gap={22} size={1} color="rgba(148,163,184,0.16)" />
+                  <StudioAutoFit fitKey={`${chain.rootSymbolId}:${tab}:${resetCounter}`} />
+                  <Background gap={22} size={1} color="var(--fs-grid-dot)" />
                   <Controls showInteractive={false} />
                 </ReactFlow>
               </ReactFlowProvider>
@@ -1273,13 +1370,13 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
 
         {/* Right Porting Boundary & Export Drawer */}
         {portDrawerOpen && (
-          <div className="flex w-80 shrink-0 flex-col border-l border-[var(--fs-border)] bg-[var(--fs-panel)] text-xs">
+          <div className="flex w-64 lg:w-80 shrink-0 flex-col border-l border-[var(--fs-border)] bg-[var(--fs-panel)] text-xs">
             <div className="flex items-center justify-between border-b border-[var(--fs-border)] px-3 py-2">
               <span className="font-bold">移植依赖边界清单</span>
               <button
                 type="button"
                 onClick={() => postToHost({ type: "RESET_LAYER_OVERRIDES" })}
-                className="flex items-center gap-1 text-[10px] text-[var(--fs-muted)] hover:text-cyan-300"
+                className="flex items-center gap-1 text-[10px] text-[var(--fs-muted)] hover:text-[var(--fs-accent-text)]"
                 title="重置手动拖拽分层覆盖"
               >
                 <RotateCcw className="h-3 w-3" /> 重置分层
@@ -1349,7 +1446,7 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
                               {fileNodeIds.length} 函数 →
                             </span>
                             <div className="flex gap-1">
-                              {(["APP", "CORE", "HAL"] as ArchLayer[]).map((ly) => (
+                              {(["APP", "CORE", "CALLBACK", "HAL"] as ArchLayer[]).map((ly) => (
                                 <button
                                   key={ly}
                                   type="button"
@@ -1364,7 +1461,7 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
                                   className="rounded border border-[var(--fs-border)] px-1 py-0 text-[8px] text-[var(--fs-muted)] hover:border-cyan-400 hover:text-[var(--fs-fg)]"
                                   title={`将该文件下 ${fileNodeIds.length} 个函数批量归入 ${ly} 层`}
                                 >
-                                  {ly}
+                                  {ly === "CALLBACK" ? "CB" : ly}
                                 </button>
                               ))}
                             </div>
@@ -1466,16 +1563,30 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
                     ⚙️ 关键配置宏 ({pb.configMacros.length})
                   </div>
                   <div className="space-y-1 max-h-28 overflow-y-auto">
-                    {pb.configMacros.map((m) => (
-                      <div
-                        key={m.name}
-                        className="flex items-center justify-between rounded border border-[var(--fs-border)] px-2 py-0.5 font-mono text-[9px]"
-                        title={`${m.file}: ${m.purpose}`}
-                      >
-                        <span className="truncate">{m.name}</span>
-                        <span className="ml-1 shrink-0 text-[var(--fs-muted)]">{m.defaultVal}</span>
-                      </div>
-                    ))}
+                    {pb.configMacros.map((m, mi) => {
+                      const matchedCore = pb.coreFilesToCopy.find((f) => f.file === m.file);
+                      const jumpMacro = () => {
+                        if (matchedCore?.absPath) {
+                          postToHost({ type: "JUMP_TO_SOURCE", absPath: matchedCore.absPath, line: 1 });
+                        }
+                      };
+                      return (
+                        <div
+                          key={`${m.name}_${mi}`}
+                          role={matchedCore ? "button" : undefined}
+                          tabIndex={matchedCore ? 0 : undefined}
+                          onClick={matchedCore ? jumpMacro : undefined}
+                          onKeyDown={matchedCore ? (e) => handleActivateKey(e, jumpMacro) : undefined}
+                          className={`flex items-center justify-between rounded border border-[var(--fs-border)] px-2 py-0.5 font-mono text-[9px] ${
+                            matchedCore ? "cursor-pointer hover:border-cyan-500" : ""
+                          }`}
+                          title={`${m.file}: ${m.purpose}`}
+                        >
+                          <span className="truncate">{m.name}</span>
+                          <span className="ml-1 shrink-0 text-[var(--fs-muted)]">{m.defaultVal}</span>
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
               )}

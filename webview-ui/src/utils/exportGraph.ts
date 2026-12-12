@@ -236,11 +236,19 @@ function escapeXml(s: string): string {
     .replace(/"/g, "&quot;");
 }
 
+export interface SimpleSvgBand {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  label: string;
+}
+
 export function buildStandaloneSvg(
   nodes: SimpleSvgNode[],
   edges: SimpleSvgEdge[],
   title: string,
-  options?: { theme?: "dark" | "light"; direction?: "LR" | "TB" }
+  options?: { theme?: "dark" | "light"; direction?: "LR" | "TB"; bands?: SimpleSvgBand[] }
 ): string {
   const isLight =
     options?.theme === "light" ||
@@ -251,6 +259,8 @@ export function buildStandaloneSvg(
   const bg = isLight ? "#f8fafc" : "#0f172a";
   const nodeBg = isLight ? "#ffffff" : "#1e293b";
   const nodeStroke = isLight ? "#cbd5e1" : "#334155";
+  const bandBg = isLight ? "rgba(15, 23, 42, 0.035)" : "rgba(148, 163, 184, 0.06)";
+  const bandPillBg = isLight ? "rgba(15, 23, 42, 0.08)" : "rgba(148, 163, 184, 0.16)";
   const titleFg = isLight ? "#0369a1" : "#38bdf8";
   const textFg = isLight ? "#0f172a" : "#f1f5f9";
   const centerFg = isLight ? "#0369a1" : "#67e8f9";
@@ -270,6 +280,13 @@ export function buildStandaloneSvg(
     minY = Math.min(minY, n.y);
     maxX = Math.max(maxX, n.x + n.width);
     maxY = Math.max(maxY, n.y + n.height);
+  }
+  const bands = options?.bands ?? [];
+  for (const b of bands) {
+    minX = Math.min(minX, b.x);
+    minY = Math.min(minY, b.y);
+    maxX = Math.max(maxX, b.x + b.width);
+    maxY = Math.max(maxY, b.y + b.height);
   }
 
   const pad = 36;
@@ -307,6 +324,18 @@ export function buildStandaloneSvg(
     `<rect width="100%" height="100%" fill="${bg}" />`,
     `<text x="${pad}" y="26" fill="${titleFg}" font-family="ui-monospace, Consolas, monospace" font-size="14" font-weight="700">${escapeXml(title)}</text>`,
   ];
+
+  for (const b of bands) {
+    const bx = b.x + offX;
+    const by = b.y + offY;
+    parts.push(
+      `<g>`,
+      `<rect x="${bx}" y="${by}" width="${b.width}" height="${b.height}" rx="10" fill="${bandBg}" stroke="${nodeStroke}" stroke-width="1" />`,
+      `<rect x="${bx + 10}" y="${by + 8}" width="${Math.min(b.width - 20, Math.max(120, b.label.length * 8.5 + 16))}" height="20" rx="4" fill="${bandPillBg}" />`,
+      `<text x="${bx + 18}" y="${by + 21}" fill="${titleFg}" font-family="ui-monospace, Consolas, monospace" font-size="10" font-weight="600">${escapeXml(b.label)}</text>`,
+      `</g>`
+    );
+  }
 
   for (const e of edges) {
     const s = byId.get(e.sourceId);

@@ -106,7 +106,7 @@ function moduleColorHex(file: string): string {
 function dirOfFile(file: string): string {
   const norm = (file || "").replace(/\\/g, "/");
   const idx = norm.lastIndexOf("/");
-  return idx > 0 ? norm.slice(0, idx + 1) : norm;
+  return idx > 0 ? norm.slice(0, idx + 1) : "";
 }
 
 const AutoFitOnFocus: React.FC<{ focusKey: string }> = ({ focusKey }) => {
@@ -454,10 +454,10 @@ function computeButterflyBaseLayout(
       seen.add(nid);
       const role =
         idx === 0
-          ? "UPSTREAM"
+          ? "CENTER"
           : idx === activePathSubgraph.pathNodeIds.length - 1
           ? "DOWNSTREAM"
-          : "CENTER";
+          : "UPSTREAM";
       pathSyms.push({ sym, role });
     });
     const pathEdges: RelationEdgeDto[] = [];
@@ -746,11 +746,12 @@ export const LiveButterflyView: React.FC<Props> = ({
     }
   }, [state.hideNoiseByDefault, hideNoiseUserSet]);
 
-  // Clear stale edge detail & hover when focus symbol changes
+  // Clear stale edge detail, hover & path subgraph when focus symbol changes
   useEffect(() => {
     setSelectedEdgeDetail(null);
     setHoveredNodeId(null);
     setHoveredEdgeId(null);
+    setHighlightedPathIdx(null);
   }, [slice?.center.id]);
 
   // Stop Path Finder spinner when result or error arrives
@@ -940,7 +941,7 @@ export const LiveButterflyView: React.FC<Props> = ({
       }
     );
 
-    // Offset edge labels using both fan-out and fan-in counters to reduce label collisions
+    // Offset edge labels ONLY for edges that actually render a label (non-DIRECT or highlighted)
     const outIdxBySource = new Map<string, number>();
     const inIdxByTarget = new Map<string, number>();
     const styledEdges: Edge<RelationEdgeCustomData>[] = baseLayout.visibleEdgesRaw.map((e) => {
@@ -949,13 +950,17 @@ export const LiveButterflyView: React.FC<Props> = ({
         baseLayout.isPathSubgraph || (spotlight && spotlight.edgeIds.has(e.id))
       );
       const isDimmed = Boolean(spotlight && !spotlight.edgeIds.has(e.id));
-      const outSeq = outIdxBySource.get(e.source) ?? 0;
-      outIdxBySource.set(e.source, outSeq + 1);
-      const inSeq = inIdxByTarget.get(e.target) ?? 0;
-      inIdxByTarget.set(e.target, inSeq + 1);
-      const seq = Math.max(outSeq, inSeq);
-      const labelOffsetY =
-        seq === 0 ? 0 : (seq % 2 === 1 ? -1 : 1) * Math.min(24, Math.ceil(seq / 2) * 11);
+      const hasVisibleLabel = Boolean(e.label) && (e.kind !== "DIRECT" || isHighlighted);
+      let labelOffsetY = 0;
+      if (hasVisibleLabel) {
+        const outSeq = outIdxBySource.get(e.source) ?? 0;
+        outIdxBySource.set(e.source, outSeq + 1);
+        const inSeq = inIdxByTarget.get(e.target) ?? 0;
+        inIdxByTarget.set(e.target, inSeq + 1);
+        const seq = Math.max(outSeq, inSeq);
+        labelOffsetY =
+          seq === 0 ? 0 : (seq % 2 === 1 ? -1 : 1) * Math.min(36, Math.ceil(seq / 2) * 14);
+      }
       return {
         id: e.id,
         source: e.source,
@@ -1118,8 +1123,18 @@ export const LiveButterflyView: React.FC<Props> = ({
       jumpForTreeItem(prev, true);
     } else if (curIdx >= 0) {
       const cur = flatVisibleTreeRows[curIdx];
-      if (ev.key === "ArrowLeft" && cur.children.length > 0) {
-        setCollapsedTreeIds((p) => ({ ...p, [cur.rowKey]: true }));
+      if (ev.key === "ArrowLeft") {
+        if (cur.children.length > 0 && !collapsedTreeIds[cur.rowKey]) {
+          setCollapsedTreeIds((p) => ({ ...p, [cur.rowKey]: true }));
+        } else if (cur.depth > 1) {
+          for (let j = curIdx - 1; j >= 0; j--) {
+            if (flatVisibleTreeRows[j].dir === cur.dir && flatVisibleTreeRows[j].depth < cur.depth) {
+              setSelectedTreeRowKey(flatVisibleTreeRows[j].rowKey);
+              scrollTreeRowIntoView(flatVisibleTreeRows[j].rowKey);
+              break;
+            }
+          }
+        }
       } else if (ev.key === "ArrowRight") {
         if (cur.children.length > 0 && collapsedTreeIds[cur.rowKey]) {
           setCollapsedTreeIds((p) => ({ ...p, [cur.rowKey]: false }));
@@ -1312,6 +1327,13 @@ export const LiveButterflyView: React.FC<Props> = ({
                 </span>
               )}
 
+              {colorMode === "MODULE" && (
+                <span
+                  className="h-2 w-2 shrink-0 rounded-full"
+                  style={{ backgroundColor: moduleColorHex(item.node.file) }}
+                  title={`模块目录: ${dirOfFile(item.node.file) || item.node.file}`}
+                />
+              )}
               {item.node.isIsr && <Zap className="h-3 w-3 shrink-0 text-[var(--fs-amber-fg)]" />}
               <span className="truncate font-mono font-medium text-[var(--fs-fg)]">
                 {formatShortQualified(item.node)}()
@@ -1339,11 +1361,45 @@ export const LiveButterflyView: React.FC<Props> = ({
             </div>
 
             <div className="flex shrink-0 items-center gap-1">
-              <span className="max-w-[110px] truncate font-mono text-[10px] text-[var(--fs-muted)] sm:max-w-[180px]">
-                {item.node.file}:{item.edge.callSiteLine ?? item.node.lineStart}
+              <span
+                className="max-w-[110px] truncate font-mono text-[10px] text-[var(--fs-muted)] sm:max-w-[180px]"
+                title={
+                  item.edge.callSiteLine
+                    ? `定义: ${item.node.file}:${item.node.lineStart} · 调用行: L${item.edge.callSiteLine}`
+                    : `${item.node.file}:${item.node.lineStart}`
+                }
+              >
+                {item.node.file}:{item.node.lineStart}
+                {item.dir === "DOWNSTREAM" && item.edge.callSiteLine ? ` @L${item.edge.callSiteLine}` : ""}
               </span>
+              {item.node.absPath && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    postToHost({
+                      type: "JUMP_TO_SOURCE",
+                      absPath: item.node.absPath,
+                      line: item.node.lineStart,
+                    });
+                  }}
+                  className="rounded border border-[var(--fs-border)] px-1 py-0 text-[8px] text-[var(--fs-muted)] opacity-0 transition-opacity hover:border-cyan-500 hover:text-[var(--fs-accent-text)] group-hover:opacity-100 focus:opacity-100"
+                  title="跳转到被调函数定义处"
+                >
+                  定义
+                </button>
+              )}
               {showStack && !item.node.isExternal && item.node.stackBytes > 0 && (
-                <span className="rounded bg-[var(--fs-chip-bg)] px-1 font-mono text-[9px] text-[var(--fs-muted)]">
+                <span
+                  className={`rounded px-1 font-mono text-[9px] ${
+                    item.node.stackWarnings.length > 0 || item.node.stackBytes >= 256
+                      ? "bg-red-500/20 text-[var(--fs-danger-fg)] font-semibold"
+                      : item.node.stackIsSu
+                      ? "bg-emerald-500/15 text-[var(--fs-emerald-fg)]"
+                      : "bg-[var(--fs-chip-bg)] text-[var(--fs-muted)]"
+                  }`}
+                >
+                  {item.node.stackIsSu ? "SU " : ""}
                   {item.node.stackBytes}B
                 </span>
               )}
@@ -1454,7 +1510,7 @@ export const LiveButterflyView: React.FC<Props> = ({
             onClick={() => postToHost({ type: "TOGGLE_LOCK" })}
             className={`flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-medium transition ${
               state.locked
-                ? "border-amber-400 bg-amber-500/20 text-amber-400"
+                ? "border-amber-400 bg-amber-500/20 text-[var(--fs-amber-fg)]"
                 : "border-[var(--fs-border)] hover:border-cyan-400"
             }`}
             title="锁定后可点击节点跨文件跳转代码而不改变当前焦点"
@@ -2137,7 +2193,9 @@ export const LiveButterflyView: React.FC<Props> = ({
                               >
                                 {node?.name ?? nid}()
                               </button>
-                              {ni + 1 < p.nodeIds.length && <span className="text-cyan-400">→</span>}
+                              {ni + 1 < p.nodeIds.length && (
+                                <span className="text-[var(--fs-accent-text)]">→</span>
+                              )}
                             </React.Fragment>
                           );
                         })}
@@ -2169,6 +2227,7 @@ export const LiveButterflyView: React.FC<Props> = ({
                 onClick={() => {
                   setHideNoiseUserSet(true);
                   setHideNoise(false);
+                  postToHost({ type: "SET_SLICE_FILTERS", hideNoise: false });
                 }}
                 className="rounded bg-purple-500/15 px-1.5 py-0 text-[9px] text-[var(--fs-purple-fg)] hover:bg-purple-500/25"
                 title="点击临时显示被噪点过滤隐藏的节点"
@@ -2209,7 +2268,7 @@ export const LiveButterflyView: React.FC<Props> = ({
 
       {/* Main Content */}
       <div
-        className="relative flex-1 min-h-0 outline-none"
+        className="relative flex-1 min-h-0 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-cyan-500/40"
         tabIndex={0}
         onKeyDown={handleTreeKeyDown}
       >
@@ -2246,7 +2305,7 @@ export const LiveButterflyView: React.FC<Props> = ({
               <button
                 type="button"
                 onClick={() => setUpstreamOpen((v) => !v)}
-                className="flex w-full items-center justify-between px-2.5 py-1.5 text-[11px] font-semibold text-sky-400 hover:bg-[var(--fs-chip-bg)]"
+                className="flex w-full items-center justify-between px-2.5 py-1.5 text-[11px] font-semibold text-[var(--fs-sky-fg)] hover:bg-[var(--fs-chip-bg)]"
               >
                 <span className="flex items-center gap-1">
                   {upstreamOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
@@ -2280,7 +2339,7 @@ export const LiveButterflyView: React.FC<Props> = ({
                   }}
                   className="flex min-w-0 cursor-pointer items-center gap-1.5"
                 >
-                  <span className="text-xs text-cyan-400">★</span>
+                  <span className="text-xs text-[var(--fs-accent-text)]">★</span>
                   <span className="truncate font-mono text-xs font-bold text-[var(--fs-accent-text)]">
                     {slice.center.qualifiedName || slice.center.name}()
                   </span>
@@ -2314,7 +2373,7 @@ export const LiveButterflyView: React.FC<Props> = ({
               <button
                 type="button"
                 onClick={() => setDownstreamOpen((v) => !v)}
-                className="flex w-full items-center justify-between px-2.5 py-1.5 text-[11px] font-semibold text-amber-400 hover:bg-[var(--fs-chip-bg)]"
+                className="flex w-full items-center justify-between px-2.5 py-1.5 text-[11px] font-semibold text-[var(--fs-amber-fg)] hover:bg-[var(--fs-chip-bg)]"
               >
                 <span className="flex items-center gap-1">
                   {downstreamOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
@@ -2377,18 +2436,21 @@ export const LiveButterflyView: React.FC<Props> = ({
               }}
               onEdgeClick={(_, edge) => {
                 const ed = edge.data as RelationEdgeCustomData | undefined;
-                const found = slice.edges.find((x) => x.id === edge.id);
+                const edgePool =
+                  baseLayout.isPathSubgraph && activePathSubgraph
+                    ? activePathSubgraph.edges
+                    : slice.edges;
+                const nodePool =
+                  baseLayout.isPathSubgraph && activePathSubgraph
+                    ? activePathSubgraph.nodes
+                    : [slice.center, ...slice.upstreamNodes, ...slice.downstreamNodes];
+                const found = edgePool.find((x) => x.id === edge.id);
                 const msgParts = [
                   ed?.registeredAt ? `溯源: ${ed.registeredAt}` : "",
                   ed?.conditions?.length ? `条件: ${ed.conditions.join(" && ")}` : "",
                 ].filter(Boolean);
 
-                const srcNode =
-                  slice.center.id === edge.source
-                    ? slice.center
-                    : [...slice.upstreamNodes, ...slice.downstreamNodes].find(
-                        (n) => n.id === edge.source
-                      );
+                const srcNode = nodePool.find((n) => n.id === edge.source);
 
                 setSelectedEdgeDetail({
                   label: ed?.label,
@@ -2409,22 +2471,28 @@ export const LiveButterflyView: React.FC<Props> = ({
               }}
             >
               <AutoFitOnFocus
-                focusKey={`${baseLayout.isPathSubgraph ? `path:${highlightedPathIdx}` : slice.center.id}:${nodes.length}`}
+                focusKey={
+                  baseLayout.isPathSubgraph
+                    ? `path:${highlightedPathIdx}`
+                    : `sym:${slice.center.id}`
+                }
               />
-              <Background gap={20} size={1} color="rgba(148,163,184,0.16)" />
+              <Background gap={20} size={1} color="var(--fs-grid-dot)" />
               <Controls showInteractive={false} />
-              <MiniMap
-                pannable
-                zoomable
-                style={{ background: "var(--fs-panel)", border: "1px solid var(--fs-border)" }}
-                nodeColor={(n) => {
-                  const nd = n.data as ButterflyNodeData | undefined;
-                  if (!nd) return "#38bdf8";
-                  if (nd.role === "CENTER") return "#06b6d4";
-                  return nd.accentHex || layerColorHex(nd.symbol.layer);
-                }}
-                maskColor="rgba(15, 23, 42, 0.3)"
-              />
+              {!state.isBottomDocked && (
+                <MiniMap
+                  pannable
+                  zoomable
+                  style={{ background: "var(--fs-panel)", border: "1px solid var(--fs-border)" }}
+                  nodeColor={(n) => {
+                    const nd = n.data as ButterflyNodeData | undefined;
+                    if (!nd) return "#38bdf8";
+                    if (nd.role === "CENTER") return "#06b6d4";
+                    return nd.accentHex || layerColorHex(nd.symbol.layer);
+                  }}
+                  maskColor="var(--fs-minimap-mask)"
+                />
+              )}
             </ReactFlow>
             {baseLayout.isPathSubgraph && pathFinderResult && highlightedPathIdx != null && (
               <div className="absolute left-3 top-3 z-20 flex flex-wrap items-center gap-2 rounded-lg border border-amber-500/60 bg-[var(--fs-panel)]/95 px-2.5 py-1.5 text-[11px] shadow-lg">
@@ -2500,8 +2568,8 @@ export const LiveButterflyView: React.FC<Props> = ({
       {contextMenu && (
         <div
           style={{
-            left: Math.min(contextMenu.x, window.innerWidth - 205),
-            top: Math.min(contextMenu.y, window.innerHeight - 250),
+            left: Math.max(8, Math.min(contextMenu.x, window.innerWidth - 205)),
+            top: Math.max(8, Math.min(contextMenu.y, window.innerHeight - 260)),
           }}
           onMouseDown={(e) => e.stopPropagation()}
           className="fixed z-50 w-48 rounded-lg border border-[var(--fs-border)] bg-[var(--fs-panel)] py-1 text-[11px] shadow-2xl"
@@ -2518,7 +2586,7 @@ export const LiveButterflyView: React.FC<Props> = ({
               }}
               className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left hover:bg-[var(--fs-chip-bg)]"
             >
-              <GitBranch className="h-3 w-3 text-cyan-400" /> 设为当前焦点
+              <GitBranch className="h-3 w-3 text-[var(--fs-accent-text)]" /> 设为当前焦点
             </button>
           )}
           {!contextMenu.isLsp && (
@@ -2533,7 +2601,7 @@ export const LiveButterflyView: React.FC<Props> = ({
                 }}
                 className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left hover:bg-[var(--fs-chip-bg)]"
               >
-                <Route className="h-3 w-3 text-sky-400" /> 设为 A➔B 路径起点
+                <Route className="h-3 w-3 text-[var(--fs-sky-fg)]" /> 设为 A➔B 路径起点
               </button>
               <button
                 type="button"
@@ -2545,7 +2613,7 @@ export const LiveButterflyView: React.FC<Props> = ({
                 }}
                 className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left hover:bg-[var(--fs-chip-bg)]"
               >
-                <Route className="h-3 w-3 text-amber-400" /> 设为 A➔B 路径终点
+                <Route className="h-3 w-3 text-[var(--fs-amber-fg)]" /> 设为 A➔B 路径终点
               </button>
               <button
                 type="button"
@@ -2564,18 +2632,17 @@ export const LiveButterflyView: React.FC<Props> = ({
                 }}
                 className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left hover:bg-[var(--fs-chip-bg)]"
               >
-                <Pin className="h-3 w-3 text-cyan-400" /> 钉选到顶部标签
+                <Pin className="h-3 w-3 text-[var(--fs-accent-text)]" /> 钉选到顶部标签
               </button>
               <button
                 type="button"
                 onClick={() => {
-                  postToHost({ type: "FOCUS_SYMBOL", symbolId: contextMenu.symbol.id });
-                  postToHost({ type: "SET_UI_MODE", mode: "STUDIO" });
+                  postToHost({ type: "OPEN_IN_STUDIO", symbolId: contextMenu.symbol.id });
                   setContextMenu(null);
                 }}
                 className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left hover:bg-[var(--fs-chip-bg)]"
               >
-                <Compass className="h-3 w-3 text-emerald-400" /> 在全景台 Studio 打开
+                <Compass className="h-3 w-3 text-[var(--fs-emerald-fg)]" /> 在全景台 Studio 打开
               </button>
             </>
           )}
@@ -2604,18 +2671,20 @@ export const LiveButterflyView: React.FC<Props> = ({
           >
             <EyeOff className="h-3 w-3" /> 屏蔽此噪点函数
           </button>
-          {contextMenu.symbol.file && !contextMenu.symbol.isExternal && (
-            <button
-              type="button"
-              onClick={() => {
-                postToHost({ type: "ADD_EXCLUDED_DIR", dir: dirOfFile(contextMenu.symbol.file) });
-                setContextMenu(null);
-              }}
-              className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-[var(--fs-rose-fg)] hover:bg-[var(--fs-chip-bg)]"
-            >
-              <FolderX className="h-3 w-3" /> 屏蔽目录 ({dirOfFile(contextMenu.symbol.file)})
-            </button>
-          )}
+          {contextMenu.symbol.file &&
+            !contextMenu.symbol.isExternal &&
+            Boolean(dirOfFile(contextMenu.symbol.file)) && (
+              <button
+                type="button"
+                onClick={() => {
+                  postToHost({ type: "ADD_EXCLUDED_DIR", dir: dirOfFile(contextMenu.symbol.file) });
+                  setContextMenu(null);
+                }}
+                className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-[var(--fs-rose-fg)] hover:bg-[var(--fs-chip-bg)]"
+              >
+                <FolderX className="h-3 w-3" /> 屏蔽目录 ({dirOfFile(contextMenu.symbol.file)})
+              </button>
+            )}
         </div>
       )}
 
@@ -2649,22 +2718,24 @@ export const LiveButterflyView: React.FC<Props> = ({
         </div>
       )}
 
-      {/* Legend */}
-      <div className="flex flex-wrap items-center gap-2.5 border-t border-[var(--fs-border)] bg-[var(--fs-panel)] px-3 py-1 text-[10px] text-[var(--fs-muted)]">
-        <span>单击: 跳源码</span>
-        <span>双击: 设焦点</span>
-        <span>右键: 菜单</span>
-        {viewStyle === "TREE" ? (
-          <span>↑↓←→ / Enter: 导航</span>
-        ) : (
-          <span>滚轮平移 · 左下角控件缩放</span>
-        )}
-        <span className="text-[var(--fs-fg)]">━━▶ 直接</span>
-        <span className="text-cyan-400">╌╌▶ .ops表</span>
-        <span className="text-amber-400">╌╌▶ 回调/IRQ</span>
-        <span className="text-emerald-400">╌╌▶ 虚分派</span>
-        <span className="text-purple-400">╌╌▶ __weak</span>
-      </div>
+      {/* Legend (hidden in compact bottom-docked panel; still available via ? help modal) */}
+      {!state.isBottomDocked && (
+        <div className="flex flex-wrap items-center gap-2.5 border-t border-[var(--fs-border)] bg-[var(--fs-panel)] px-3 py-1 text-[10px] text-[var(--fs-muted)]">
+          <span>单击: 跳源码</span>
+          <span>双击: 设焦点</span>
+          <span>右键: 菜单</span>
+          {viewStyle === "TREE" ? (
+            <span>↑↓←→ / Enter: 导航</span>
+          ) : (
+            <span>滚轮平移 · 左下角控件缩放</span>
+          )}
+          <span className="text-[var(--fs-fg)]">━━▶ 直接</span>
+          <span className="text-[var(--fs-accent-text)]">╌╌▶ .ops表</span>
+          <span className="text-[var(--fs-amber-fg)]">╌╌▶ 回调/IRQ</span>
+          <span className="text-[var(--fs-emerald-fg)]">╌╌▶ 虚分派</span>
+          <span className="text-[var(--fs-purple-fg)]">╌╌▶ __weak</span>
+        </div>
+      )}
     </div>
   );
 };

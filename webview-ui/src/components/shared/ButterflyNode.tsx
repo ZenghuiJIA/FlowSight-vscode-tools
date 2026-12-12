@@ -11,6 +11,7 @@ export interface ButterflyNodeData extends Record<string, unknown> {
   nodeWidth?: number;
   accentHex?: string;
   showParamSig?: boolean;
+  handleOrientation?: "LR" | "TB";
   isCriticalPath?: boolean;
   isRecursion?: boolean;
   isSearchMatch?: boolean;
@@ -236,6 +237,7 @@ export const ButterflyNode: React.FC<{ data: ButterflyNodeData; selected?: boole
   }
 
   const { qualifierPrefix, shortName } = formatDisplayLabel(symbol);
+  const isVertical = data.handleOrientation === "TB";
 
   return (
     <div
@@ -243,8 +245,16 @@ export const ButterflyNode: React.FC<{ data: ButterflyNodeData; selected?: boole
         isDimmed ? "opacity-35" : ""
       } ${isCenter ? "min-w-[260px] max-w-[300px]" : "min-w-[220px] max-w-[265px]"}`}
     >
-      <Handle type="target" position={Position.Left} className="!h-2 !w-2 !bg-cyan-400" />
-      <Handle type="source" position={Position.Right} className="!h-2 !w-2 !bg-amber-400" />
+      <Handle
+        type="target"
+        position={isVertical ? Position.Top : Position.Left}
+        className="!h-2 !w-2 !bg-cyan-400"
+      />
+      <Handle
+        type="source"
+        position={isVertical ? Position.Bottom : Position.Right}
+        className="!h-2 !w-2 !bg-amber-400"
+      />
 
       <div className="flex items-center justify-between gap-1.5">
         <div className="flex items-center gap-1.5 min-w-0">
@@ -271,7 +281,7 @@ export const ButterflyNode: React.FC<{ data: ButterflyNodeData; selected?: boole
             <span
               className={`rounded px-1 py-0.5 font-mono text-[9px] font-semibold ${
                 hasStackWarn
-                  ? "bg-red-500/20 text-red-500 border border-red-400/40"
+                  ? "bg-red-500/20 text-[var(--fs-danger-fg)] border border-red-400/40"
                   : "bg-[var(--fs-chip-bg)] text-[var(--fs-muted)]"
               }`}
               title={symbol.stackWarnings.join("; ") || `栈帧 ${symbol.stackBytes} Bytes`}
@@ -296,7 +306,7 @@ export const ButterflyNode: React.FC<{ data: ButterflyNodeData; selected?: boole
                 e.stopPropagation();
                 data.onToggleSnippet?.(symbol.id);
               }}
-              className="rounded border border-[var(--fs-border)] px-1 py-0.5 text-[9px] hover:border-cyan-400 hover:text-cyan-300"
+              className="rounded border border-[var(--fs-border)] px-1 py-0.5 text-[9px] hover:border-cyan-400 hover:text-[var(--fs-accent-text)]"
               title="展开/收起核心代码切片"
             >
               <Code2 className="inline h-2.5 w-2.5" />
