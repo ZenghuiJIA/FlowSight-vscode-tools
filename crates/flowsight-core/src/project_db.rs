@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use walkdir::WalkDir;
 
-const SOURCE_EXTS: &[&str] = &["c", "cc", "cpp", "cxx"];
-const HEADER_EXTS: &[&str] = &["h", "hh", "hpp", "hxx"];
+const SOURCE_EXTS: &[&str] = &["c", "cc", "cpp", "cxx", "c++", "cu", "m", "mm"];
+const HEADER_EXTS: &[&str] = &["h", "hh", "hpp", "hxx", "inl", "ipp", "tpp", "inc", "ixx"];
 
 pub fn is_source_ext(ext: &str) -> bool {
     SOURCE_EXTS.contains(&ext.to_ascii_lowercase().as_str())
@@ -31,9 +31,7 @@ pub fn is_ignored_dir_name(name: &str) -> bool {
             | ".idea"
             | ".flowsight"
             | "node_modules"
-            | "target"
             | "dist"
-            | "out"
             | "obj"
             | "objects"
             | "listings"
@@ -44,6 +42,31 @@ pub fn is_ignored_dir_name(name: &str) -> bool {
             | "cmake-build-debug"
             | "cmake-build-release"
     )
+}
+
+fn is_ignored_walk_dir(root: &Path, entry: &walkdir::DirEntry) -> bool {
+    if entry.depth() == 0 || !entry.file_type().is_dir() {
+        return false;
+    }
+    let name = entry.file_name().to_string_lossy();
+    if is_ignored_dir_name(&name) {
+        return true;
+    }
+    let low = name.to_ascii_lowercase();
+    // Only ignore top-level Rust `target/` or build-artifact `out/` so real embedded dirs
+    // like `src/target/stm32/` are never accidentally skipped.
+    if entry.depth() == 1 && low == "target" && root.join("Cargo.toml").is_file() {
+        return true;
+    }
+    if entry.depth() == 1
+        && low == "out"
+        && (entry.path().join("build").is_dir()
+            || entry.path().join("compile_commands.json").is_file()
+            || entry.path().join("Default").is_dir())
+    {
+        return true;
+    }
+    false
 }
 
 pub fn normalize_slash(p: &Path) -> String {
@@ -62,6 +85,14 @@ pub fn read_text_auto(path: &Path) -> Option<String> {
             return Some(s.to_string());
         }
     }
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let (decoded, _, _) = encoding_rs::UTF_16LE.decode(&bytes[2..]);
+        return Some(decoded.into_owned());
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let (decoded, _, _) = encoding_rs::UTF_16BE.decode(&bytes[2..]);
+        return Some(decoded.into_owned());
+    }
     if let Ok(utf8) = std::str::from_utf8(&bytes) {
         return Some(utf8.to_string());
     }
@@ -75,11 +106,7 @@ pub fn scan_all_code_files(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut headers = Vec::new();
     for entry in WalkDir::new(root)
         .into_iter()
-        .filter_entry(|e| {
-            e.depth() == 0
-                || !e.file_type().is_dir()
-                || !is_ignored_dir_name(&e.file_name().to_string_lossy())
-        })
+        .filter_entry(|e| !is_ignored_walk_dir(root, e))
         .flatten()
     {
         if !entry.file_type().is_file() {
@@ -597,6 +624,9 @@ fn find_compile_commands_json(root: &Path) -> Option<PathBuf> {
     for rel in [
         "compile_commands.json",
         "build/compile_commands.json",
+        "build/Debug/compile_commands.json",
+        "build/Release/compile_commands.json",
+        "builddir/compile_commands.json",
         "out/compile_commands.json",
         "Debug/compile_commands.json",
         "Release/compile_commands.json",
@@ -607,6 +637,19 @@ fn find_compile_commands_json(root: &Path) -> Option<PathBuf> {
         let p = root.join(rel);
         if p.is_file() {
             return Some(p);
+        }
+    }
+    // Also support CMake Presets layout: `out/build/<preset>/compile_commands.json`
+    let out_build = root.join("out").join("build");
+    if let Ok(rd) = fs::read_dir(&out_build) {
+        let mut presets: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path().join("compile_commands.json"))
+            .filter(|p| p.is_file())
+            .collect();
+        presets.sort();
+        if let Some(first) = presets.into_iter().next() {
+            return Some(first);
         }
     }
     None
@@ -624,7 +667,29 @@ fn shell_split(cmd: &str) -> Vec<String> {
             '"' if !in_single => in_double = !in_double,
             '\\' if in_double => {
                 if let Some(&next) = chars.peek() {
-                    if next == '"' || next == '\\' {
+                    if next == '"' {
+                        // Windows trailing backslash in path `"C:\dir\"` followed by delimiter:
+                        // treat `\` as literal path separator and let `"` close the quote.
+                        let lookahead = chars.clone().nth(1);
+                        let looks_win_path = cur.contains(':') || cur.contains('\\');
+                        if looks_win_path && (lookahead.is_none() || lookahead.unwrap().is_whitespace())
+                        {
+                            cur.push('\\');
+                        } else {
+                            cur.push(chars.next().unwrap());
+                        }
+                    } else if next == '\\' {
+                        cur.push(chars.next().unwrap());
+                    } else {
+                        cur.push(c);
+                    }
+                } else {
+                    cur.push(c);
+                }
+            }
+            '\\' if !in_single && !in_double => {
+                if let Some(&next) = chars.peek() {
+                    if next == ' ' || next == '"' || next == '\'' {
                         cur.push(chars.next().unwrap());
                     } else {
                         cur.push(c);
@@ -645,6 +710,29 @@ fn shell_split(cmd: &str) -> Vec<String> {
         tokens.push(cur);
     }
     tokens
+}
+
+fn expand_response_files(tokens: Vec<String>, base_dir: &Path, depth: u8) -> Vec<String> {
+    if depth >= 4 {
+        return tokens;
+    }
+    let mut out = Vec::with_capacity(tokens.len());
+    for tok in tokens {
+        if let Some(rsp_raw) = tok.strip_prefix('@') {
+            if !rsp_raw.is_empty() {
+                if let Some(rsp_path) = resolve_existing_path(base_dir, rsp_raw) {
+                    if let Some(txt) = read_text_auto(&rsp_path) {
+                        let sub = shell_split(&txt);
+                        let rsp_dir = rsp_path.parent().unwrap_or(base_dir);
+                        out.extend(expand_response_files(sub, rsp_dir, depth + 1));
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(tok);
+    }
+    out
 }
 
 fn detect_compiler_flavor(bin: &str) -> (CompilerFlavor, u8) {
@@ -751,16 +839,17 @@ fn parse_compile_commands_json(
             }
         }
 
-        let tokens: Vec<String> = if let Some(args) = item.get("arguments").and_then(|v| v.as_array())
-        {
-            args.iter()
-                .filter_map(|a| a.as_str().map(|s| s.to_string()))
-                .collect()
-        } else if let Some(cmd) = item.get("command").and_then(|v| v.as_str()) {
-            shell_split(cmd)
-        } else {
-            Vec::new()
-        };
+        let raw_tokens: Vec<String> =
+            if let Some(args) = item.get("arguments").and_then(|v| v.as_array()) {
+                args.iter()
+                    .filter_map(|a| a.as_str().map(|s| s.to_string()))
+                    .collect()
+            } else if let Some(cmd) = item.get("command").and_then(|v| v.as_str()) {
+                shell_split(cmd)
+            } else {
+                Vec::new()
+            };
+        let tokens = expand_response_files(raw_tokens, &base_dir, 0);
 
         if flavor == CompilerFlavor::Unknown {
             if let Some(first) = tokens.first() {
@@ -773,7 +862,14 @@ fn parse_compile_commands_json(
         let mut i = 0;
         while i < tokens.len() {
             let tok = &tokens[i];
-            if tok == "-I" || tok == "-isystem" || tok == "-iquote" {
+            if tok == "-I"
+                || tok == "-isystem"
+                || tok == "-iquote"
+                || tok == "-idirafter"
+                || tok == "-imsvc"
+                || tok == "/I"
+                || tok == "/imsvc"
+            {
                 if let Some(next) = tokens.get(i + 1) {
                     if let Some(p) = resolve_existing_path(&base_dir, next) {
                         if p.is_dir() && seen_inc.insert(p.clone()) {
@@ -783,7 +879,14 @@ fn parse_compile_commands_json(
                     i += 2;
                     continue;
                 }
-            } else if let Some(rest) = tok.strip_prefix("-I").or_else(|| tok.strip_prefix("-isystem")) {
+            } else if let Some(rest) = tok
+                .strip_prefix("-I")
+                .or_else(|| tok.strip_prefix("-isystem"))
+                .or_else(|| tok.strip_prefix("-iquote"))
+                .or_else(|| tok.strip_prefix("-idirafter"))
+                .or_else(|| tok.strip_prefix("-imsvc"))
+                .or_else(|| tok.strip_prefix("/I"))
+            {
                 if !rest.is_empty() {
                     if let Some(p) = resolve_existing_path(&base_dir, rest) {
                         if p.is_dir() && seen_inc.insert(p.clone()) {
@@ -791,9 +894,16 @@ fn parse_compile_commands_json(
                         }
                     }
                 }
-            } else if tok == "-D" {
+            } else if tok == "-D" || tok == "/D" {
                 if let Some(next) = tokens.get(i + 1) {
                     if let Some((k, v)) = parse_define_token(next) {
+                        if let Some(ref sp) = src_path_opt {
+                            let flag = match &v {
+                                Some(val) => format!("-D{}={}", k, val),
+                                None => format!("-D{}", k),
+                            };
+                            per_file_flags.entry(sp.clone()).or_default().push(flag);
+                        }
                         if seen_def.insert(k.clone()) {
                             defines.push((k, v));
                         }
@@ -801,10 +911,70 @@ fn parse_compile_commands_json(
                     i += 2;
                     continue;
                 }
-            } else if let Some(rest) = tok.strip_prefix("-D") {
+            } else if let Some(rest) = tok.strip_prefix("-D").or_else(|| tok.strip_prefix("/D")) {
                 if let Some((k, v)) = parse_define_token(rest) {
+                    if let Some(ref sp) = src_path_opt {
+                        let flag = match &v {
+                            Some(val) => format!("-D{}={}", k, val),
+                            None => format!("-D{}", k),
+                        };
+                        per_file_flags.entry(sp.clone()).or_default().push(flag);
+                    }
                     if seen_def.insert(k.clone()) {
                         defines.push((k, v));
+                    }
+                }
+            } else if tok == "-U" || tok == "/U" {
+                if let Some(next) = tokens.get(i + 1) {
+                    let key = next.trim();
+                    if !key.is_empty() {
+                        if let Some(ref sp) = src_path_opt {
+                            per_file_flags
+                                .entry(sp.clone())
+                                .or_default()
+                                .push(format!("-U{}", key));
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+            } else if let Some(rest) = tok.strip_prefix("-U").or_else(|| tok.strip_prefix("/U")) {
+                let key = rest.trim();
+                if !key.is_empty() {
+                    if let Some(ref sp) = src_path_opt {
+                        per_file_flags
+                            .entry(sp.clone())
+                            .or_default()
+                            .push(format!("-U{}", key));
+                    }
+                }
+            } else if tok == "-include" || tok == "-imacros" || tok == "/FI" {
+                if let Some(next) = tokens.get(i + 1) {
+                    if let Some(p) = resolve_existing_path(&base_dir, next) {
+                        if let Some(parent) = p.parent() {
+                            if parent.is_dir() && seen_inc.insert(parent.to_path_buf()) {
+                                include_dirs.push(parent.to_path_buf());
+                            }
+                        }
+                        if let Some(ref sp) = src_path_opt {
+                            per_file_flags
+                                .entry(sp.clone())
+                                .or_default()
+                                .push(format!("-include={}", normalize_slash(&p)));
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+            } else if let Some(rest) = tok.strip_prefix("/FI") {
+                if !rest.is_empty() {
+                    if let Some(p) = resolve_existing_path(&base_dir, rest) {
+                        if let Some(ref sp) = src_path_opt {
+                            per_file_flags
+                                .entry(sp.clone())
+                                .or_default()
+                                .push(format!("-include={}", normalize_slash(&p)));
+                        }
                     }
                 }
             } else if tok.starts_with("-std=") || tok.starts_with("--target=") {
@@ -1034,7 +1204,10 @@ fn expand_qmake_vars(token: &str, pro_dir: &Path, vars: &HashMap<String, Vec<Str
         .replace("$$PRO_FILE_PWD", &dir_str)
         .replace("$${OUT_PWD}", &dir_str)
         .replace("$$OUT_PWD", &dir_str);
-    for (k, vals) in vars {
+    let mut sorted_keys: Vec<(&String, &Vec<String>)> = vars.iter().collect();
+    // Expand longer variable names first so `$$A` never corrupts `$$AB`.
+    sorted_keys.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(b.0)));
+    for (k, vals) in sorted_keys {
         if vals.is_empty() {
             continue;
         }
@@ -2274,12 +2447,15 @@ fn parse_cmake_static(
     }
 
     let inc_cmd_re = Regex::new(
-        r"(?is)(?:target_include_directories|include_directories|idf_component_register\s*\([^)]*INCLUDE_DIRS)\s*\(([^)]*)\)",
+        r"(?is)(target_include_directories|include_directories)\s*\(([^)]*)\)",
     )
     .unwrap();
-    let def_cmd_re =
-        Regex::new(r"(?is)(?:target_compile_definitions|add_compile_definitions|add_definitions)\s*\(([^)]*)\)")
-            .unwrap();
+    let idf_inc_re =
+        Regex::new(r"(?is)idf_component_register\s*\([^)]*INCLUDE_DIRS\s+([^)\r\n]+)").unwrap();
+    let def_cmd_re = Regex::new(
+        r"(?is)(target_compile_definitions|add_compile_definitions|add_definitions)\s*\(([^)]*)\)",
+    )
+    .unwrap();
 
     let mut include_dirs = Vec::new();
     let mut seen_inc = HashSet::new();
@@ -2287,12 +2463,23 @@ fn parse_cmake_static(
     let mut seen_def = HashSet::new();
 
     for cf in &cmake_files {
-        let Some(txt) = read_text_auto(cf) else {
+        let Some(raw_txt) = read_text_auto(cf) else {
             continue;
         };
+        // Strip `#` line comments so commented-out flags are ignored
+        let txt: String = raw_txt
+            .lines()
+            .map(|l| l.split('#').next().unwrap_or(l))
+            .collect::<Vec<_>>()
+            .join("\n");
         let cf_dir = cf.parent().unwrap_or(root);
         for caps in inc_cmd_re.captures_iter(&txt) {
-            for raw in caps[1].split_whitespace() {
+            let is_target_cmd = caps[1].eq_ignore_ascii_case("target_include_directories");
+            let mut toks = caps[2].split_whitespace();
+            if is_target_cmd {
+                let _ = toks.next(); // skip <target> name
+            }
+            for raw in toks {
                 if matches!(
                     raw,
                     "PUBLIC" | "PRIVATE" | "INTERFACE" | "SYSTEM" | "BEFORE" | "AFTER"
@@ -2315,12 +2502,33 @@ fn parse_cmake_static(
                 }
             }
         }
-        for caps in def_cmd_re.captures_iter(&txt) {
+        for caps in idf_inc_re.captures_iter(&txt) {
             for raw in caps[1].split_whitespace() {
+                if matches!(
+                    raw,
+                    "SRCS" | "PRIV_INCLUDE_DIRS" | "REQUIRES" | "PRIV_REQUIRES" | "EMBED_FILES"
+                ) {
+                    break;
+                }
+                let clean = raw.trim_matches('"');
+                if let Some(p) = resolve_existing_path(cf_dir, clean) {
+                    if p.is_dir() && seen_inc.insert(p.clone()) {
+                        include_dirs.push(p);
+                    }
+                }
+            }
+        }
+        for caps in def_cmd_re.captures_iter(&txt) {
+            let is_target_cmd = caps[1].eq_ignore_ascii_case("target_compile_definitions");
+            let mut toks = caps[2].split_whitespace();
+            if is_target_cmd {
+                let _ = toks.next(); // skip <target> name so it is never injected as `-D<target>`
+            }
+            for raw in toks {
                 if matches!(raw, "PUBLIC" | "PRIVATE" | "INTERFACE") {
                     continue;
                 }
-                if raw.starts_with('$') || raw.ends_with(".c") {
+                if raw.starts_with('$') || raw.ends_with(".c") || raw.ends_with(".cpp") {
                     continue;
                 }
                 if let Some((k, v)) = parse_define_token(raw) {
@@ -2828,5 +3036,48 @@ mod tests {
         assert!(names.contains(&"fw.c".to_string()));
         assert!(names.contains(&"ui.cpp".to_string()));
         assert!(names.contains(&"worker.cpp".to_string()));
+    }
+
+    #[test]
+    fn test_cmake_target_define_skip_and_cdb_rsp_and_target_subdir_kept() {
+        // 1. CMake target_compile_definitions must skip target name & keep src/target/stm32/drv.c
+        let dir1 = tempfile::tempdir().unwrap();
+        let root1 = dir1.path();
+        fs::create_dir_all(root1.join("src/target/stm32")).unwrap();
+        fs::write(root1.join("src/target/stm32/drv.c"), "void drv_init(void) {}\n").unwrap();
+        fs::write(
+            root1.join("CMakeLists.txt"),
+            "add_executable(my_app src/target/stm32/drv.c)\ntarget_compile_definitions(my_app PRIVATE REAL_MACRO=1)\n",
+        )
+        .unwrap();
+        let m1 = discover_project_model(root1);
+        let t1 = m1.active_target().unwrap();
+        assert!(t1.defines.iter().any(|(k, _)| k == "REAL_MACRO"));
+        assert!(
+            !t1.defines.iter().any(|(k, _)| k == "my_app"),
+            "CMake target name must not be injected as -Dmy_app"
+        );
+        assert!(
+            t1.sources.iter().any(|p| normalize_slash(p).ends_with("src/target/stm32/drv.c")),
+            "Embedded src/target/ directory must not be skipped"
+        );
+
+        // 2. compile_commands.json expands @flags.rsp and stores per-file defines
+        let dir2 = tempfile::tempdir().unwrap();
+        let root2 = dir2.path();
+        fs::create_dir_all(root2.join("inc")).unwrap();
+        fs::write(root2.join("flags.rsp"), "-Iinc -DFROM_RSP=42").unwrap();
+        let main_c = root2.join("main.c");
+        fs::write(&main_c, "int main(void) { return 0; }\n").unwrap();
+        let cdb = json!([{
+            "directory": root2.to_string_lossy(),
+            "file": main_c.to_string_lossy(),
+            "command": "gcc @flags.rsp -c main.c"
+        }]);
+        fs::write(root2.join("compile_commands.json"), cdb.to_string()).unwrap();
+        let m2 = discover_project_model(root2);
+        let t2 = m2.active_target().unwrap();
+        assert!(t2.defines.iter().any(|(k, v)| k == "FROM_RSP" && v.as_deref() == Some("42")));
+        assert!(!t2.per_file_flags.is_empty());
     }
 }

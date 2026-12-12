@@ -1,15 +1,15 @@
 use crate::types::FileSymbolSummary;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-const CACHE_FORMAT_VERSION: u32 = 5;
-const CACHE_FILENAME: &str = "index_v5.bin";
-const CACHE_TMP_FILENAME: &str = "index_v5.bin.tmp";
+const CACHE_FORMAT_VERSION: u32 = 6;
+const CACHE_FILENAME: &str = "index_v6.bin";
+const CACHE_TMP_FILENAME: &str = "index_v6.bin.tmp";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceCacheBlob {
@@ -19,13 +19,24 @@ pub struct WorkspaceCacheBlob {
 }
 
 pub fn default_cache_dir(storage_dir: Option<&Path>, workspace_root: &Path) -> PathBuf {
+    let norm_root = crate::project_db::normalize_slash(workspace_root);
+    let key_str = if cfg!(windows) {
+        norm_root.to_ascii_lowercase()
+    } else {
+        norm_root
+    };
     let mut hasher = blake3::Hasher::new();
-    hasher.update(workspace_root.to_string_lossy().as_bytes());
+    hasher.update(key_str.as_bytes());
     let ws_hex = &hasher.finalize().to_hex()[..16];
 
     if let Some(sd) = storage_dir {
         sd.join("flowsight_cache").join(ws_hex)
-    } else if let Ok(home) = std::env::var("HOME") {
+    } else if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        PathBuf::from(local_app_data)
+            .join("flowsight")
+            .join("cache")
+            .join(ws_hex)
+    } else if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
         PathBuf::from(home).join(".cache").join("flowsight").join(ws_hex)
     } else {
         std::env::temp_dir().join("flowsight_cache").join(ws_hex)
@@ -95,8 +106,20 @@ pub fn save_cache_merged(
     defines_hash: [u8; 32],
     updated_files: &HashMap<String, FileSymbolSummary>,
 ) -> Result<(), String> {
+    save_cache_merged_with_deletes(cache_dir, defines_hash, updated_files, &HashSet::new())
+}
+
+pub fn save_cache_merged_with_deletes(
+    cache_dir: &Path,
+    defines_hash: [u8; 32],
+    updated_files: &HashMap<String, FileSymbolSummary>,
+    deleted_files: &HashSet<String>,
+) -> Result<(), String> {
     fs::create_dir_all(cache_dir).map_err(|e| format!("Failed to create cache dir: {}", e))?;
     let mut merged = load_cache(cache_dir, defines_hash);
+    for del in deleted_files {
+        merged.remove(del);
+    }
     for (k, v) in updated_files {
         merged.insert(k.clone(), v.clone());
     }
@@ -128,6 +151,7 @@ struct PendingCacheState {
     cache_dir: Option<PathBuf>,
     defines_hash: [u8; 32],
     dirty_files: HashMap<String, FileSymbolSummary>,
+    deleted_files: HashSet<String>,
     deadline: Option<Instant>,
     flush_now: bool,
     in_flight: bool,
@@ -151,6 +175,7 @@ impl AsyncCacheWriter {
                 cache_dir: None,
                 defines_hash: [0u8; 32],
                 dirty_files: HashMap::new(),
+                deleted_files: HashSet::new(),
                 deadline: None,
                 flush_now: false,
                 in_flight: false,
@@ -193,8 +218,32 @@ impl AsyncCacheWriter {
                 st.cache_dir = Some(cache_dir.to_path_buf());
                 st.defines_hash = defines_hash;
                 st.dirty_files.clear();
+                st.deleted_files.clear();
             }
+            st.deleted_files.remove(&rel);
             st.dirty_files.insert(rel, summary);
+            st.deadline = Some(Instant::now() + self.debounce);
+            cvar.notify_one();
+        }
+    }
+
+    pub fn schedule_delete(&self, cache_dir: &Path, defines_hash: [u8; 32], rel: String) {
+        if self.worker.is_none() {
+            let mut dels = HashSet::with_capacity(1);
+            dels.insert(rel);
+            let _ = save_cache_merged_with_deletes(cache_dir, defines_hash, &HashMap::new(), &dels);
+            return;
+        }
+        let (lock, cvar) = &*self.inner;
+        if let Ok(mut st) = lock.lock() {
+            if st.cache_dir.as_deref() != Some(cache_dir) || st.defines_hash != defines_hash {
+                st.cache_dir = Some(cache_dir.to_path_buf());
+                st.defines_hash = defines_hash;
+                st.dirty_files.clear();
+                st.deleted_files.clear();
+            }
+            st.dirty_files.remove(&rel);
+            st.deleted_files.insert(rel);
             st.deadline = Some(Instant::now() + self.debounce);
             cvar.notify_one();
         }
@@ -208,14 +257,21 @@ impl AsyncCacheWriter {
         let Ok(mut st) = lock.lock() else {
             return;
         };
-        if !st.in_flight && st.dirty_files.is_empty() && st.completed_generation >= st.flush_generation {
+        if !st.in_flight
+            && st.dirty_files.is_empty()
+            && st.deleted_files.is_empty()
+            && st.completed_generation >= st.flush_generation
+        {
             return;
         }
         st.flush_generation += 1;
         let target_gen = st.flush_generation;
         st.flush_now = true;
         cvar.notify_all();
-        while (st.in_flight || !st.dirty_files.is_empty() || st.completed_generation < target_gen)
+        while (st.in_flight
+            || !st.dirty_files.is_empty()
+            || !st.deleted_files.is_empty()
+            || st.completed_generation < target_gen)
             && !st.shutdown
         {
             match cvar.wait_timeout(st, Duration::from_secs(5)) {
@@ -238,13 +294,15 @@ impl AsyncCacheWriter {
                     return;
                 };
                 loop {
+                    let has_pending = !st.dirty_files.is_empty() || !st.deleted_files.is_empty();
                     if st.shutdown {
-                        if !st.dirty_files.is_empty() {
+                        if has_pending {
                             st.in_flight = true;
                             break Some((
                                 st.cache_dir.clone(),
                                 st.defines_hash,
                                 std::mem::take(&mut st.dirty_files),
+                                std::mem::take(&mut st.deleted_files),
                                 st.flush_generation,
                                 true,
                             ));
@@ -253,7 +311,7 @@ impl AsyncCacheWriter {
                         cvar.notify_all();
                         return;
                     }
-                    if st.dirty_files.is_empty() {
+                    if !has_pending {
                         if st.flush_now {
                             st.flush_now = false;
                             st.completed_generation = st.flush_generation;
@@ -273,6 +331,7 @@ impl AsyncCacheWriter {
                             st.cache_dir.clone(),
                             st.defines_hash,
                             std::mem::take(&mut st.dirty_files),
+                            std::mem::take(&mut st.deleted_files),
                             st.flush_generation,
                             false,
                         ));
@@ -286,6 +345,7 @@ impl AsyncCacheWriter {
                                 st.cache_dir.clone(),
                                 st.defines_hash,
                                 std::mem::take(&mut st.dirty_files),
+                                std::mem::take(&mut st.deleted_files),
                                 st.flush_generation,
                                 false,
                             ));
@@ -304,8 +364,8 @@ impl AsyncCacheWriter {
                 }
             };
 
-            if let Some((Some(dir), def_hash, dirty, gen, exiting)) = job {
-                let _ = save_cache_merged(&dir, def_hash, &dirty);
+            if let Some((Some(dir), def_hash, dirty, deleted, gen, exiting)) = job {
+                let _ = save_cache_merged_with_deletes(&dir, def_hash, &dirty, &deleted);
                 if let Ok(mut st) = lock.lock() {
                     st.in_flight = false;
                     if st.completed_generation < gen {

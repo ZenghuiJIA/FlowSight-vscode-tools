@@ -13,10 +13,37 @@ use std::fs;
 use std::path::Path;
 use walkdir::WalkDir;
 
+fn insert_su_line(map: &mut HashMap<String, u32>, line: &str, re_cpp: &Regex, re_simple: &Regex) {
+    let t = line.trim();
+    if let Some(caps) = re_cpp.captures(t) {
+        if let Ok(bytes) = caps[2].parse::<u32>() {
+            let raw_sym = caps[1].trim();
+            // Extract unqualified & qualified C++ function name before `(`
+            let before_paren = raw_sym.split('(').next().unwrap_or(raw_sym).trim();
+            let qual = before_paren.split_whitespace().last().unwrap_or(before_paren);
+            if !qual.is_empty() {
+                map.insert(qual.to_string(), bytes);
+                if let Some(short) = qual.rsplit("::").next() {
+                    if !short.is_empty() && short != qual {
+                        map.entry(short.to_string()).or_insert(bytes);
+                    }
+                }
+            }
+            return;
+        }
+    }
+    if let Some(caps) = re_simple.captures(t) {
+        if let Ok(bytes) = caps[2].parse::<u32>() {
+            map.insert(caps[1].to_string(), bytes);
+        }
+    }
+}
+
 /// Scan `.su` (GCC `-fstack-usage`) files inside the workspace / build directory.
 pub fn scan_su_stack_usage_files(root: &Path) -> HashMap<String, u32> {
     let mut map = HashMap::new();
-    let re_su = Regex::new(r":([a-zA-Z_]\w*)\s+(\d+)\s+(?:static|dynamic|bounded)").unwrap();
+    let re_cpp = Regex::new(r":\d+:\d+:(.+?)\s+(\d+)\s+(?:static|dynamic|bounded)").unwrap();
+    let re_simple = Regex::new(r":([a-zA-Z_]\w*)\s+(\d+)\s+(?:static|dynamic|bounded)").unwrap();
 
     for entry in WalkDir::new(root)
         .max_depth(5)
@@ -35,11 +62,7 @@ pub fn scan_su_stack_usage_files(root: &Path) -> HashMap<String, u32> {
         if entry.path().extension().and_then(|s| s.to_str()) == Some("su") {
             if let Some(txt) = read_text_auto(entry.path()) {
                 for line in txt.lines() {
-                    if let Some(caps) = re_su.captures(line) {
-                        if let Ok(bytes) = caps[2].parse::<u32>() {
-                            map.insert(caps[1].to_string(), bytes);
-                        }
-                    }
+                    insert_su_line(&mut map, line, &re_cpp, &re_simple);
                 }
             }
         }
@@ -49,15 +72,10 @@ pub fn scan_su_stack_usage_files(root: &Path) -> HashMap<String, u32> {
 
 pub fn parse_su_text(su_text: &str) -> HashMap<String, u32> {
     let mut map = HashMap::new();
-    let re1 = Regex::new(r":([a-zA-Z_]\w*)\s+(\d+)\s+(?:static|dynamic|bounded)").unwrap();
-    let re2 = Regex::new(r"^([a-zA-Z_]\w*)\s+(\d+)\b").unwrap();
+    let re_cpp = Regex::new(r":\d+:\d+:(.+?)\s+(\d+)\s+(?:static|dynamic|bounded)").unwrap();
+    let re_simple = Regex::new(r"^([a-zA-Z_][\w:]*)\s+(\d+)\b").unwrap();
     for line in su_text.lines() {
-        let t = line.trim();
-        if let Some(caps) = re1.captures(t).or_else(|| re2.captures(t)) {
-            if let Ok(b) = caps[2].parse::<u32>() {
-                map.insert(caps[1].to_string(), b);
-            }
-        }
+        insert_su_line(&mut map, line, &re_cpp, &re_simple);
     }
     map
 }
@@ -192,7 +210,25 @@ fn compute_stack_metrics(
         }
     }
 
-    // DFS cycle detection
+    // Build synchronous-only adjacency for stack frame summation:
+    // exclude `Bind` (registration) and `AsyncCallback` (separate thread/task/ISR stack!)
+    // so spawned RTOS tasks / workqueues / IRQs are never summed onto the caller's stack.
+    let mut sync_adj: HashMap<String, Vec<&crate::types::RelationEdgeDto>> = HashMap::new();
+    for id in node_ids {
+        sync_adj.insert(id.clone(), Vec::new());
+    }
+    for e in edges {
+        if e.relation_type == crate::types::EdgeRelationType::Bind
+            || e.kind == EdgeKind::AsyncCallback
+        {
+            continue;
+        }
+        if let Some(v) = sync_adj.get_mut(&e.source) {
+            v.push(e);
+        }
+    }
+
+    // DFS cycle detection over synchronous edges
     let mut color: HashMap<String, u8> = HashMap::new();
     let mut trace: Vec<String> = Vec::new();
     let mut rec_nodes: HashSet<String> = HashSet::new();
@@ -227,10 +263,10 @@ fn compute_stack_metrics(
         color.insert(u.to_string(), 2);
     }
 
-    dfs_cycle(root_id, &adj, &mut color, &mut trace, &mut rec_nodes, &mut rec_edges);
+    dfs_cycle(root_id, &sync_adj, &mut color, &mut trace, &mut rec_nodes, &mut rec_edges);
     for id in node_ids {
         if *color.get(id).unwrap_or(&0) == 0 {
-            dfs_cycle(id, &adj, &mut color, &mut trace, &mut rec_nodes, &mut rec_edges);
+            dfs_cycle(id, &sync_adj, &mut color, &mut trace, &mut rec_nodes, &mut rec_edges);
         }
     }
 
@@ -246,9 +282,27 @@ fn compute_stack_metrics(
         u: &str,
         adj: &HashMap<String, Vec<&crate::types::RelationEdgeDto>>,
         node_map: &HashMap<String, SymbolNodeDto>,
+        rec_nodes: &HashSet<String>,
         on_path: &mut HashSet<String>,
+        memo: &mut HashMap<String, PathRes>,
+        budget: &mut usize,
     ) -> PathRes {
+        let can_memo = !rec_nodes.contains(u);
+        if can_memo {
+            if let Some(cached) = memo.get(u) {
+                return cached.clone();
+            }
+        }
         let self_stk = node_map.get(u).map(|n| n.stack_bytes).unwrap_or(0);
+        if *budget == 0 {
+            return PathRes {
+                stack: self_stk,
+                depth: 1,
+                nodes: vec![u.to_string()],
+                edges: Vec::new(),
+            };
+        }
+        *budget = budget.saturating_sub(1);
         on_path.insert(u.to_string());
         let mut best_child = PathRes {
             stack: 0,
@@ -261,7 +315,7 @@ fn compute_stack_metrics(
                 if on_path.contains(&e.target) {
                     continue;
                 }
-                let r = best_from(&e.target, adj, node_map, on_path);
+                let r = best_from(&e.target, adj, node_map, rec_nodes, on_path, memo, budget);
                 if r.stack > best_child.stack
                     || (r.stack == best_child.stack && r.depth > best_child.depth)
                 {
@@ -279,16 +333,30 @@ fn compute_stack_metrics(
         on_path.remove(u);
         let mut np = vec![u.to_string()];
         np.extend(best_child.nodes);
-        PathRes {
+        let res = PathRes {
             stack: self_stk.saturating_add(best_child.stack),
             depth: 1 + best_child.depth,
             nodes: np,
             edges: best_child.edges,
+        };
+        if can_memo {
+            memo.insert(u.to_string(), res.clone());
         }
+        res
     }
 
     let mut on_path = HashSet::new();
-    let best = best_from(root_id, &adj, node_map, &mut on_path);
+    let mut memo = HashMap::new();
+    let mut budget = 4096usize;
+    let best = best_from(
+        root_id,
+        &sync_adj,
+        node_map,
+        &rec_nodes,
+        &mut on_path,
+        &mut memo,
+        &mut budget,
+    );
 
     let large_stack_node_ids: Vec<String> = node_ids
         .iter()
@@ -683,7 +751,14 @@ pub fn generate_porting_bundle(
         layer_overrides,
         &HashMap::new(),
     )?;
-    let feat_slug = chain.entry_name.to_ascii_lowercase();
+    let feat_slug: String = chain
+        .entry_name
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect();
+    let feat_slug = feat_slug.trim_matches('_');
+    let feat_slug = if feat_slug.is_empty() { "feature" } else { feat_slug };
     let adapter_file_name = format!("port_{}_adapter.c", feat_slug);
 
     let header_includes: String = chain
@@ -691,13 +766,7 @@ pub fn generate_porting_bundle(
         .core_files_to_copy
         .iter()
         .filter(|f| f.file.ends_with(".h") || f.file.ends_with(".hpp"))
-        .map(|f| {
-            let fname = Path::new(&f.file)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(&f.file);
-            format!("#include \"{}\"", fname)
-        })
+        .map(|f| format!("#include \"{}\"", f.file.replace('\\', "/")))
         .collect::<Vec<_>>()
         .join("\n");
 

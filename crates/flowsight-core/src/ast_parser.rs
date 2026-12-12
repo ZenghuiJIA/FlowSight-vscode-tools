@@ -91,9 +91,13 @@ fn normalize_qt_syntax(source: &str) -> QtNormResult {
         "Q_DECLARE_METATYPE",
         "Q_DECLARE_INTERFACE",
         "Q_PLUGIN_METADATA",
+        "Q_DISABLE_COPY_MOVE",
         "Q_DISABLE_COPY",
+        "Q_DISABLE_MOVE",
+        "Q_DECLARE_TYPEINFO",
         "Q_DECLARE_FLAGS",
         "Q_DECLARE_OPERATORS_FOR_FLAGS",
+        "Q_REVISION",
     ];
     let bytes = source.as_bytes();
     let mut pass1 = bytes.to_vec();
@@ -152,6 +156,25 @@ fn normalize_qt_syntax(source: &str) -> QtNormResult {
             in_block_comment = true;
             i += 2;
             continue;
+        }
+        if b == b'R' && i + 1 < len && bytes[i + 1] == b'"' {
+            if let Some(open_p) = source[i + 2..].find('(') {
+                let delim = &source[i + 2..i + 2 + open_p];
+                if delim.len() <= 16
+                    && !delim.contains(char::is_whitespace)
+                    && !delim.contains(')')
+                    && !delim.contains('\\')
+                {
+                    let end_pat = format!("){}\"", delim);
+                    let body_start = i + 2 + open_p + 1;
+                    if let Some(rel_end) = source[body_start..].find(&end_pat) {
+                        i = body_start + rel_end + end_pat.len();
+                        continue;
+                    } else {
+                        break;
+                    }
+                }
+            }
         }
         if b == b'"' {
             in_str = true;
@@ -954,7 +977,7 @@ fn unwrap_smart_ptr_type(cleaned: &str) -> String {
     cleaned.to_string()
 }
 
-fn is_qt_connect_call(call: Node, src: &[u8]) -> bool {
+fn is_async_lambda_call(call: Node, src: &[u8]) -> bool {
     let Some(fn_node) = call.child_by_field_name("function") else {
         return false;
     };
@@ -969,7 +992,10 @@ fn is_qt_connect_call(call: Node, src: &[u8]) -> bool {
             .unwrap_or(""),
         _ => "",
     };
-    name == "connect"
+    matches!(
+        name,
+        "connect" | "singleShot" | "invokeMethod" | "async" | "thread" | "jthread" | "post" | "dispatch_async"
+    )
 }
 
 fn clean_type_name(raw: &str) -> String {
@@ -1016,7 +1042,12 @@ fn extract_decl_base_type(decl: Node, src: &[u8]) -> Option<String> {
 
 fn extract_declarator_ident(node: Node, src: &[u8]) -> Option<String> {
     match node.kind() {
-        "identifier" | "field_identifier" | "type_identifier" | "destructor_name" => {
+        "identifier"
+        | "field_identifier"
+        | "type_identifier"
+        | "destructor_name"
+        | "operator_name"
+        | "operator_cast" => {
             let t = node_text(node, src).trim();
             if t.is_empty() { None } else { Some(t.to_string()) }
         }
@@ -1113,12 +1144,43 @@ fn collect_top_level(
                     var_types,
                 );
             }
+            "alias_declaration" => {
+                // C++11 `using Alias = TargetType;`
+                if let (Some(name_n), Some(type_n)) = (
+                    child.child_by_field_name("name"),
+                    child.child_by_field_name("type"),
+                ) {
+                    let alias_name = node_text(name_n, src).trim().to_string();
+                    let raw_target = node_text(type_n, src).trim();
+                    let is_ptr_alias = raw_target.contains('*');
+                    let target_t = clean_type_name(raw_target);
+                    if !alias_name.is_empty() && !target_t.is_empty() {
+                        type_defs.push(TypeDefSummary {
+                            name: alias_name,
+                            kind: TypeKind::TypedefAlias(target_t),
+                            fields: Vec::new(),
+                            methods: Vec::new(),
+                            base_classes: Vec::new(),
+                            is_ptr_alias,
+                            rel_file: rel_file.to_string(),
+                            line_start: child.start_position().row + 1,
+                            is_packed: false,
+                            pack_align: None,
+                        });
+                    }
+                }
+            }
             "using_declaration" => {
                 let raw = node_text(child, src).trim();
                 if let Some(rest) = raw.strip_prefix("using") {
                     let rest = rest.trim().trim_end_matches(';').trim();
                     if let Some(ns_part) = rest.strip_prefix("namespace") {
                         let ns_name = ns_part.trim().to_string();
+                        if !ns_name.is_empty() && !using_namespaces.contains(&ns_name) {
+                            using_namespaces.push(ns_name);
+                        }
+                    } else if let Some((ns_prefix, _sym)) = rest.rsplit_once("::") {
+                        let ns_name = ns_prefix.trim().trim_start_matches("::").to_string();
                         if !ns_name.is_empty() && !using_namespaces.contains(&ns_name) {
                             using_namespaces.push(ns_name);
                         }
@@ -1153,10 +1215,16 @@ fn collect_top_level(
                 }
             }
             "namespace_definition" => {
-                let next_ns = child
+                let own_ns = child
                     .child_by_field_name("name")
                     .map(|n| node_text(n, src).trim().to_string())
-                    .or_else(|| ns.map(|s| s.to_string()));
+                    .filter(|s| !s.is_empty());
+                let next_ns = match (ns, own_ns) {
+                    (Some(p), Some(c)) => Some(format!("{}::{}", p, c)),
+                    (None, Some(c)) => Some(c),
+                    (Some(p), None) => Some(p.to_string()),
+                    (None, None) => None,
+                };
                 if let Some(body) = child.child_by_field_name("body") {
                     collect_top_level(
                         body,
@@ -1248,6 +1316,10 @@ fn parse_typedef(
                             methods: Vec::new(),
                             base_classes: Vec::new(),
                             is_ptr_alias,
+                            rel_file: rel_file.to_string(),
+                            line_start: node.start_position().row + 1,
+                            is_packed: false,
+                            pack_align: None,
                         });
                     }
                 }
@@ -1262,6 +1334,10 @@ fn parse_typedef(
                         methods: Vec::new(),
                         base_classes: Vec::new(),
                         is_ptr_alias,
+                        rel_file: rel_file.to_string(),
+                        line_start: node.start_position().row + 1,
+                        is_packed: false,
+                        pack_align: None,
                     });
                 }
             }
@@ -1334,6 +1410,19 @@ fn parse_aggregate_type(
         (_, c) => c.to_string(),
     };
 
+    let raw_agg = node_text(node, src);
+    let parent_raw = node.parent().map(|p| node_text(p, src)).unwrap_or("");
+    let pragma_pack = detect_preceding_pragma_pack(src, node.start_byte());
+    let is_packed = raw_agg.contains("__packed")
+        || raw_agg.contains("((packed))")
+        || raw_agg.contains("((__packed__))")
+        || parent_raw.contains("__packed")
+        || parent_raw.contains("((packed))")
+        || parent_raw.contains("((__packed__))")
+        || pragma_pack == Some(1);
+    let pack_align = pragma_pack.or_else(|| if is_packed { Some(1) } else { None });
+    let agg_line = node.start_position().row + 1;
+
     let mut fields = Vec::new();
     let mut methods = Vec::new();
     if let Some(body) = node.child_by_field_name("body") {
@@ -1348,6 +1437,18 @@ fn parse_aggregate_type(
             } else {
                 ch
             };
+            if matches!(
+                actual.kind(),
+                "struct_specifier" | "union_specifier" | "class_specifier" | "enum_specifier"
+            ) {
+                let nested_ns = if !qual_cls.is_empty() {
+                    Some(qual_cls.as_str())
+                } else {
+                    ns
+                };
+                parse_aggregate_type(actual, src, rel_file, None, nested_ns, qt_norm, out);
+                continue;
+            }
             if matches!(actual.kind(), "field_declaration" | "declaration" | "function_definition") {
                 if let Some(fn_decl) = find_first_kind(actual, "function_declarator") {
                     if !cls_owner.is_empty() {
@@ -1361,7 +1462,35 @@ fn parse_aggregate_type(
                 }
             }
             if actual.kind() == "field_declaration" {
+                if let Some(ty_node) = actual.child_by_field_name("type") {
+                    if matches!(ty_node.kind(), "struct_specifier" | "union_specifier")
+                        && actual.child_by_field_name("declarator").is_none()
+                    {
+                        let mut anon_out = Vec::new();
+                        parse_aggregate_type(
+                            ty_node,
+                            src,
+                            rel_file,
+                            Some("__anon__"),
+                            None,
+                            qt_norm,
+                            &mut anon_out,
+                        );
+                        if let Some(anon_td) = anon_out.into_iter().next() {
+                            fields.extend(anon_td.fields);
+                        }
+                        continue;
+                    }
+                }
                 let base_t = extract_decl_base_type(actual, src).unwrap_or_else(|| "int".to_string());
+                let bitfield_bits = find_first_kind(actual, "bitfield_clause").and_then(|bf| {
+                    let txt = node_text(bf, src)
+                        .trim()
+                        .trim_start_matches(':')
+                        .trim()
+                        .to_string();
+                    txt.parse::<u8>().ok()
+                });
                 let mut fc = actual.walk();
                 for sub in actual.children(&mut fc) {
                     if matches!(
@@ -1384,6 +1513,7 @@ fn parse_aggregate_type(
                                 is_ptr,
                                 is_fn_ptr,
                                 array_dims: dims,
+                                bitfield_bits,
                             });
                         }
                     }
@@ -1405,7 +1535,25 @@ fn parse_aggregate_type(
                 methods: methods.clone(),
                 base_classes: base_classes.clone(),
                 is_ptr_alias: false,
+                rel_file: rel_file.to_string(),
+                line_start: agg_line,
+                is_packed,
+                pack_align,
             });
+            if !qual_cls.is_empty() && qual_cls != tn {
+                out.push(TypeDefSummary {
+                    name: qual_cls.clone(),
+                    kind: kind.clone(),
+                    fields: fields.clone(),
+                    methods: methods.clone(),
+                    base_classes: base_classes.clone(),
+                    is_ptr_alias: false,
+                    rel_file: rel_file.to_string(),
+                    line_start: agg_line,
+                    is_packed,
+                    pack_align,
+                });
+            }
         }
         if let Some(alias) = typedef_alias {
             if alias != tn {
@@ -1420,6 +1568,10 @@ fn parse_aggregate_type(
                     methods,
                     base_classes,
                     is_ptr_alias: false,
+                    rel_file: rel_file.to_string(),
+                    line_start: agg_line,
+                    is_packed,
+                    pack_align,
                 });
             }
         }
@@ -1431,8 +1583,37 @@ fn parse_aggregate_type(
             methods,
             base_classes,
             is_ptr_alias: false,
+            rel_file: rel_file.to_string(),
+            line_start: agg_line,
+            is_packed,
+            pack_align,
         });
     }
+}
+
+fn detect_preceding_pragma_pack(src: &[u8], byte_pos: usize) -> Option<u32> {
+    let prefix = std::str::from_utf8(&src[..byte_pos.min(src.len())]).ok()?;
+    let mut active_pack: Option<u32> = None;
+    for line in prefix.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("#pragma") {
+            let r = rest.trim();
+            if let Some(p) = r.strip_prefix("pack") {
+                let inner = p.trim().trim_start_matches('(').trim_end_matches(')').trim();
+                if inner.is_empty() || inner.contains("pop") {
+                    active_pack = None;
+                } else {
+                    let last_tok = inner.split(',').last().unwrap_or("").trim();
+                    if let Ok(n) = last_tok.parse::<u32>() {
+                        if n.is_power_of_two() {
+                            active_pack = Some(n);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    active_pack
 }
 
 fn extract_fn_params_sig(fn_decl: Node, src: &[u8]) -> (Vec<String>, usize) {
@@ -1455,16 +1636,30 @@ fn extract_fn_params_sig(fn_decl: Node, src: &[u8]) -> (Vec<String>, usize) {
                 if !has_default {
                     min_arity += 1;
                 }
-                let p_name = ch
-                    .child_by_field_name("declarator")
-                    .and_then(|d| extract_declarator_ident(d, src))
-                    .unwrap_or_default();
-                let type_only = if !p_name.is_empty() {
-                    raw_p
-                        .split('=')
-                        .next()
-                        .unwrap_or(raw_p)
-                        .replacen(&p_name, "", 1)
+                // Strip the parameter identifier using exact AST byte offsets so type names
+                // like `int i`, `char c`, `const T &t` are never corrupted by substring replace.
+                let type_only = if let Some(p_decl) = ch.child_by_field_name("declarator") {
+                    if let Some(ident_leaf) = find_ident_leaf(p_decl) {
+                        let ch_start = ch.start_byte();
+                        let ch_end = ch.end_byte().min(src.len());
+                        let rel_s = ident_leaf.start_byte().saturating_sub(ch_start);
+                        let rel_e = ident_leaf.end_byte().saturating_sub(ch_start);
+                        let ch_bytes = &src[ch_start..ch_end];
+                        if rel_s <= rel_e && rel_e <= ch_bytes.len() {
+                            let mut s = String::new();
+                            if let Ok(pre) = std::str::from_utf8(&ch_bytes[..rel_s]) {
+                                s.push_str(pre);
+                            }
+                            if let Ok(post) = std::str::from_utf8(&ch_bytes[rel_e..]) {
+                                s.push_str(post);
+                            }
+                            s.split('=').next().unwrap_or(&s).to_string()
+                        } else {
+                            raw_p.split('=').next().unwrap_or(raw_p).to_string()
+                        }
+                    } else {
+                        raw_p.split('=').next().unwrap_or(raw_p).to_string()
+                    }
                 } else {
                     raw_p.split('=').next().unwrap_or(raw_p).to_string()
                 };
@@ -1668,6 +1863,33 @@ fn extract_init_bindings(node: Node, src: &[u8], out: &mut Vec<StructInitFieldBi
         return;
     }
 
+    if node.kind() == "initializer_list" {
+        let mut pos_idx = 0usize;
+        let mut c = node.walk();
+        for ch in node.children(&mut c) {
+            if matches!(ch.kind(), "{" | "}" | ",") {
+                continue;
+            }
+            if ch.kind() == "initializer_pair" || ch.kind() == "initializer_list" {
+                extract_init_bindings(ch, src, out);
+            } else if let Some(target_fn) = extract_fn_ident_from_expr(ch, src) {
+                if !is_c_keyword(&target_fn)
+                    && !target_fn
+                        .chars()
+                        .all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit())
+                {
+                    out.push(StructInitFieldBinding {
+                        field: format!("[{}]", pos_idx),
+                        target_fn,
+                        line: ch.start_position().row + 1,
+                    });
+                }
+            }
+            pos_idx += 1;
+        }
+        return;
+    }
+
     let mut c = node.walk();
     for ch in node.children(&mut c) {
         extract_init_bindings(ch, src, out);
@@ -1706,10 +1928,16 @@ fn collect_functions(
                 }
             }
             "namespace_definition" => {
-                let next_ns = child
+                let own_ns = child
                     .child_by_field_name("name")
                     .map(|n| node_text(n, src).trim().to_string())
-                    .or_else(|| ns.map(|s| s.to_string()));
+                    .filter(|s| !s.is_empty());
+                let next_ns = match (ns, own_ns) {
+                    (Some(p), Some(c)) => Some(format!("{}::{}", p, c)),
+                    (None, Some(c)) => Some(c),
+                    (Some(p), None) => Some(format!("{}::__anon__", p)),
+                    (None, None) => Some("__anon__".to_string()),
+                };
                 if let Some(body) = child.child_by_field_name("body") {
                     collect_functions(
                         body,
@@ -1726,10 +1954,16 @@ fn collect_functions(
                 }
             }
             "class_specifier" | "struct_specifier" => {
-                let next_cls = child
+                let own_cls = child
                     .child_by_field_name("name")
                     .map(|n| node_text(n, src).trim().to_string())
-                    .or_else(|| cls.map(|s| s.to_string()));
+                    .filter(|s| !s.is_empty());
+                let next_cls = match (cls, own_cls) {
+                    (Some(outer), Some(inner)) => Some(format!("{}::{}", outer, inner)),
+                    (None, Some(inner)) => Some(inner),
+                    (Some(outer), None) => Some(outer.to_string()),
+                    (None, None) => None,
+                };
                 if let Some(body) = child.child_by_field_name("body") {
                     collect_functions(
                         body,
@@ -1793,7 +2027,12 @@ fn extract_function(
         let parts: Vec<&str> = raw_q.split("::").collect();
         let nm = parts.last().copied().unwrap_or(raw_q).trim().to_string();
         let c_part = if parts.len() >= 2 {
-            Some(parts[..parts.len() - 1].join("::"))
+            let joined = parts[..parts.len() - 1]
+                .iter()
+                .map(|seg| seg.split('<').next().unwrap_or(seg).trim())
+                .collect::<Vec<_>>()
+                .join("::");
+            Some(joined)
         } else {
             enclosing_cls.map(|s| s.to_string())
         };
@@ -1809,7 +2048,17 @@ fn extract_function(
         return None;
     }
 
-    let qualified_name = match (ns, scope_cls.as_deref()) {
+    let in_anon_ns = ns.map(|n| n.contains("__anon__")).unwrap_or(false);
+    let clean_ns: Option<String> = ns.and_then(|n| {
+        let filtered: Vec<&str> = n.split("::").filter(|s| !s.is_empty() && *s != "__anon__").collect();
+        if filtered.is_empty() {
+            None
+        } else {
+            Some(filtered.join("::"))
+        }
+    });
+
+    let qualified_name = match (clean_ns.as_deref(), scope_cls.as_deref()) {
         (Some(n), Some(c)) if !c.contains("::") => format!("{}::{}::{}", n, c, fn_name),
         (_, Some(c)) => format!("{}::{}", c, fn_name),
         (Some(n), None) => format!("{}::{}", n, fn_name),
@@ -1835,7 +2084,7 @@ fn extract_function(
     let tokens: Vec<&str> = header_raw
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .collect();
-    let is_static = tokens.contains(&"static");
+    let is_static = tokens.contains(&"static") || in_anon_ns;
     let is_weak = tokens.contains(&"__WEAK")
         || tokens.contains(&"__weak")
         || header_raw.contains("attribute__((weak))")
@@ -1885,7 +2134,10 @@ fn extract_function(
         let mut pc = plist.walk();
         let mut p_idx = 0usize;
         for ch in plist.children(&mut pc) {
-            if ch.kind() == "parameter_declaration" {
+            if matches!(
+                ch.kind(),
+                "parameter_declaration" | "optional_parameter_declaration"
+            ) {
                 let raw_p = node_text(ch, src).trim();
                 if raw_p == "void" {
                     continue;
@@ -1943,6 +2195,15 @@ fn extract_function(
         heap_apis: Vec::new(),
     };
 
+    // Walk constructor member initializer list (`Foo::Foo() : m(make()), Base(x) {}`)
+    {
+        let mut fc = fn_node.walk();
+        for ch in fn_node.children(&mut fc) {
+            if ch.kind() == "field_initializer_list" {
+                ctx.walk(ch);
+            }
+        }
+    }
     ctx.walk(body_node);
 
     let reads_globals: Vec<String> = ctx
@@ -1962,7 +2223,7 @@ fn extract_function(
         name: fn_name,
         qualified_name,
         class_name: scope_cls,
-        namespace: ns.map(|s| s.to_string()),
+        namespace: clean_ns,
         return_type,
         signature,
         rel_file: rel_file.to_string(),
@@ -2231,18 +2492,39 @@ impl<'a> BodyWalkCtx<'a> {
             }
             "assignment_expression" => {
                 self.handle_assignment(node);
+                // Walk index/pointer subexpressions on LHS (e.g. `g_arr[g_idx] = 1` reads `g_idx`)
+                if let Some(left) = node.child_by_field_name("left") {
+                    if left.kind() == "subscript_expression" {
+                        if let Some(idx_node) = left.child_by_field_name("index") {
+                            self.walk(idx_node);
+                        }
+                    } else if left.kind() == "pointer_expression" {
+                        if let Some(arg) = left.child_by_field_name("argument") {
+                            self.walk(arg);
+                        }
+                    }
+                }
                 if let Some(right) = node.child_by_field_name("right") {
                     self.walk(right);
                 }
             }
+            "update_expression" => {
+                // `g++`, `--g`, `obj->cnt++`
+                if let Some(arg) = node.child_by_field_name("argument") {
+                    if let Some(lhs_id) = extract_lhs_root_ident(arg, self.src) {
+                        self.written_idents.insert(lhs_id.clone());
+                        self.referenced_idents.insert(lhs_id);
+                    }
+                    self.walk(arg);
+                }
+            }
             "call_expression" => {
-                let is_qt_connect = is_qt_connect_call(node, self.src);
-                self.handle_call(node, is_qt_connect);
+                let is_async_lambda = is_async_lambda_call(node, self.src);
+                self.handle_call(node, is_async_lambda);
                 if let Some(al) = node.child_by_field_name("arguments") {
-                    if is_qt_connect {
-                        // Skip descending into lambda_expression args of Qt connect() so
-                        // async slot calls are linked via Qt signal->slot edges rather than
-                        // synchronous calls from the registration function.
+                    if is_async_lambda {
+                        // Skip descending into lambda_expression args of async/Qt connect() so
+                        // async callback calls are linked via async edges rather than synchronous calls.
                         let mut ac = al.walk();
                         for ch in al.children(&mut ac) {
                             if ch.kind() != "lambda_expression" {
@@ -2252,6 +2534,17 @@ impl<'a> BodyWalkCtx<'a> {
                     } else {
                         self.walk(al);
                     }
+                }
+            }
+            "qualified_identifier" | "scoped_identifier" => {
+                let txt = node_text(node, self.src).trim();
+                if let Some(last) = txt.rsplit("::").next() {
+                    if is_c_ident(last) {
+                        self.referenced_idents.insert(last.to_string());
+                    }
+                }
+                if !txt.is_empty() {
+                    self.referenced_idents.insert(txt.to_string());
                 }
             }
             "identifier" => {
@@ -2410,7 +2703,7 @@ impl<'a> BodyWalkCtx<'a> {
         }
     }
 
-    fn handle_call(&mut self, call: Node, is_qt_connect: bool) {
+    fn handle_call(&mut self, call: Node, is_async_lambda: bool) {
         let Some(fn_node) = call.child_by_field_name("function") else {
             return;
         };
@@ -2427,7 +2720,7 @@ impl<'a> BodyWalkCtx<'a> {
             for ch in al.children(&mut ac) {
                 if !matches!(ch.kind(), "(" | ")" | ",") {
                     let is_lambda = ch.kind() == "lambda_expression";
-                    let lambda_calls = if is_lambda && is_qt_connect {
+                    let lambda_calls = if is_lambda && is_async_lambda {
                         self.extract_lambda_calls(ch)
                     } else {
                         Vec::new()
@@ -2435,6 +2728,18 @@ impl<'a> BodyWalkCtx<'a> {
                     let raw_text = compact_expr(node_text(ch, self.src));
                     let ident = extract_fn_ident_from_expr(ch, self.src);
                     let address_of_ident = extract_address_of_ident(ch, self.src);
+                    // Track address-taken globals passed to mutating APIs like `memset(&g, ...)`
+                    if idx == 0 {
+                        if let Some(ref addr_id) = address_of_ident {
+                            let fn_txt = node_text(fn_node, self.src).trim();
+                            if matches!(
+                                fn_txt,
+                                "memset" | "memcpy" | "memmove" | "strcpy" | "strncpy" | "sprintf" | "snprintf" | "scanf" | "sscanf"
+                            ) {
+                                self.written_idents.insert(addr_id.clone());
+                            }
+                        }
+                    }
                     let arg_ty = self.infer_call_arg_type(ch);
                     arg_types.push(arg_ty);
                     args.push(AstCallArg {
@@ -2450,9 +2755,19 @@ impl<'a> BodyWalkCtx<'a> {
             }
         }
 
-        match fn_node.kind() {
+        // Unwrap `template_function` (`foo<int>()`, `std::make_shared<T>()`, `qobject_cast<W*>(p)`)
+        // and `parenthesized_expression` (`(*fp)()`, `(*ops->write)()`, `(obj->*pmf)()`).
+        let eff_fn = if fn_node.kind() == "template_function" {
+            fn_node.child_by_field_name("name").unwrap_or(fn_node)
+        } else if fn_node.kind() == "parenthesized_expression" {
+            unwrap_paren_call_target(fn_node)
+        } else {
+            fn_node
+        };
+
+        match eff_fn.kind() {
             "identifier" => {
-                let callee = node_text(fn_node, self.src).trim().to_string();
+                let callee = node_text(eff_fn, self.src).trim().to_string();
                 if callee == "alloca" || callee == "__builtin_alloca" {
                     self.has_vla_or_alloca = true;
                 }
@@ -2526,11 +2841,18 @@ impl<'a> BodyWalkCtx<'a> {
                 }
             }
             "qualified_identifier" | "scoped_identifier" => {
-                let raw_q = node_text(fn_node, self.src).trim();
+                let raw_q = node_text(eff_fn, self.src).trim();
                 let parts: Vec<&str> = raw_q.split("::").collect();
-                let callee = parts.last().copied().unwrap_or(raw_q).trim().to_string();
+                let callee_raw = parts.last().copied().unwrap_or(raw_q).trim();
+                let callee = callee_raw.split('<').next().unwrap_or(callee_raw).trim().to_string();
                 let qualifier = if parts.len() >= 2 {
-                    Some(parts[..parts.len() - 1].join("::"))
+                    Some(
+                        parts[..parts.len() - 1]
+                            .iter()
+                            .map(|s| s.split('<').next().unwrap_or(s).trim())
+                            .collect::<Vec<_>>()
+                            .join("::"),
+                    )
                 } else {
                     None
                 };
@@ -2551,10 +2873,13 @@ impl<'a> BodyWalkCtx<'a> {
                 });
             }
             "field_expression" => {
-                let field_name = fn_node
+                let field_name = eff_fn
                     .child_by_field_name("field")
-                    .map(|f| node_text(f, self.src).trim().to_string());
-                let recv_node = fn_node.child_by_field_name("argument");
+                    .map(|f| {
+                        let t = node_text(f, self.src).trim();
+                        t.split('<').next().unwrap_or(t).trim().to_string()
+                    });
+                let recv_node = eff_fn.child_by_field_name("argument");
                 let receiver_call = recv_node.and_then(|r| {
                     if r.kind() == "call_expression" {
                         r.child_by_field_name("function").and_then(|fn_n| match fn_n.kind() {
@@ -2573,13 +2898,27 @@ impl<'a> BodyWalkCtx<'a> {
                         None
                     }
                 });
+                // For chained expressions `a->b->foo()`, preserve the immediate field name if known
                 let receiver = recv_node
-                    .and_then(|r| extract_lhs_root_ident(r, self.src))
+                    .and_then(|r| {
+                        if r.kind() == "field_expression" {
+                            r.child_by_field_name("field")
+                                .map(|f| node_text(f, self.src).trim().to_string())
+                                .or_else(|| extract_lhs_root_ident(r, self.src))
+                        } else {
+                            extract_lhs_root_ident(r, self.src)
+                        }
+                    })
                     .unwrap_or_else(|| "obj".to_string());
-                let receiver_type = self.resolve_var_type(&receiver);
-                let is_dot_op = node_text(fn_node, self.src).contains('.') && !node_text(fn_node, self.src).contains("->");
+                let root_receiver = recv_node
+                    .and_then(|r| extract_lhs_root_ident(r, self.src))
+                    .unwrap_or_else(|| receiver.clone());
+                let receiver_type = self
+                    .resolve_var_type(&receiver)
+                    .or_else(|| self.resolve_var_type(&root_receiver));
+                let is_dot_op = node_text(eff_fn, self.src).contains('.') && !node_text(eff_fn, self.src).contains("->");
                 let is_val_recv = is_dot_op && !self.local_decls.iter().any(|d| d.name == receiver && d.is_ptr);
-                let slot_keys = self.extract_slot_keys_from_expr(fn_node);
+                let slot_keys = self.extract_slot_keys_from_expr(eff_fn);
 
                 // Also emit direct call candidate for C++ `obj->method()` / `this->method()` / `getBus()->method()`
                 if let Some(ref fld) = field_name {
@@ -2613,13 +2952,42 @@ impl<'a> BodyWalkCtx<'a> {
                 });
             }
             "subscript_expression" => {
-                let slot_keys = self.extract_slot_keys_from_expr(fn_node);
-                let recv = extract_lhs_root_ident(fn_node, self.src)
+                let slot_keys = self.extract_slot_keys_from_expr(eff_fn);
+                let recv = extract_lhs_root_ident(eff_fn, self.src)
                     .unwrap_or_else(|| "arr".to_string());
                 self.indirect_calls.push(AstIndirectCall {
                     receiver: recv,
                     receiver_type: None,
                     field: None,
+                    callee_param_index: None,
+                    slot_keys,
+                    line,
+                    col,
+                    expr,
+                    conditions: self.conditions.clone(),
+                });
+            }
+            "binary_expression" => {
+                // Pointer-to-member call `(obj->*pmf)()` or `(obj.*pmf)()`
+                let lhs_id = eff_fn
+                    .child_by_field_name("left")
+                    .and_then(|n| extract_lhs_root_ident(n, self.src))
+                    .unwrap_or_else(|| "obj".to_string());
+                let rhs_id = eff_fn
+                    .child_by_field_name("right")
+                    .and_then(|n| extract_lhs_root_ident(n, self.src));
+                let recv_ty = self.resolve_var_type(&lhs_id);
+                let mut slot_keys = Vec::new();
+                if let Some(ref rf) = rhs_id {
+                    slot_keys.push(SlotKey::GlobalVar(rf.clone()));
+                    if let Some(ref ty) = recv_ty {
+                        slot_keys.push(SlotKey::StructField(ty.clone(), rf.clone()));
+                    }
+                }
+                self.indirect_calls.push(AstIndirectCall {
+                    receiver: lhs_id,
+                    receiver_type: recv_ty,
+                    field: rhs_id,
                     callee_param_index: None,
                     slot_keys,
                     line,
@@ -2636,10 +3004,32 @@ impl<'a> BodyWalkCtx<'a> {
         let Some(body) = lambda_node.child_by_field_name("body") else {
             return Vec::new();
         };
+        let mut lambda_vars = self.local_var_types.clone();
+        // Inject lambda parameter types (`[](Foo *f){ f->run(); }`) into sub_ctx
+        if let Some(decl) = lambda_node.child_by_field_name("declarator") {
+            if let Some(plist) = decl.child_by_field_name("parameters") {
+                let mut pc = plist.walk();
+                for ch in plist.children(&mut pc) {
+                    if matches!(
+                        ch.kind(),
+                        "parameter_declaration" | "optional_parameter_declaration"
+                    ) {
+                        if let Some(ty) = extract_decl_base_type(ch, self.src) {
+                            if let Some(pname) = ch
+                                .child_by_field_name("declarator")
+                                .and_then(|d| extract_declarator_ident(d, self.src))
+                            {
+                                lambda_vars.insert(pname, ty);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut sub_ctx = BodyWalkCtx {
             src: self.src,
             param_name_to_idx: HashMap::new(),
-            local_var_types: self.local_var_types.clone(),
+            local_var_types: lambda_vars,
             file_var_types: self.file_var_types,
             qt_emit_lines: self.qt_emit_lines,
             conditions: Vec::new(),
@@ -2736,12 +3126,56 @@ impl<'a> BodyWalkCtx<'a> {
     }
 }
 
+fn unwrap_paren_call_target<'a>(mut node: Node<'a>) -> Node<'a> {
+    loop {
+        match node.kind() {
+            "parenthesized_expression" => {
+                let mut c = node.walk();
+                let inner = node
+                    .children(&mut c)
+                    .find(|ch| !matches!(ch.kind(), "(" | ")"));
+                if let Some(n) = inner {
+                    node = n;
+                    continue;
+                }
+                break;
+            }
+            "pointer_expression" => {
+                if let Some(arg) = node.child_by_field_name("argument") {
+                    node = arg;
+                    continue;
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    node
+}
+
+fn find_balanced_angle_close(s: &str) -> Option<usize> {
+    let mut depth = 1i32;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '<' => depth += 1,
+            '>' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn infer_auto_init_type(val_node: Node, src: &[u8]) -> Option<String> {
     let raw = node_text(val_node, src).trim();
     if let Some(rest) = raw.strip_prefix("new ") {
         let ty = rest.split(['(', '{', '[', ' ']).next().unwrap_or("").trim();
         if !ty.is_empty() {
-            return Some(ty.to_string());
+            return Some(clean_type_name(ty));
         }
     }
     for prefix in [
@@ -2749,13 +3183,15 @@ fn infer_auto_init_type(val_node: Node, src: &[u8]) -> Option<String> {
         "make_shared<",
         "std::make_unique<",
         "make_unique<",
+        "qobject_cast<",
         "static_cast<",
         "dynamic_cast<",
         "reinterpret_cast<",
+        "const_cast<",
     ] {
         if let Some(idx) = raw.find(prefix) {
             let after = &raw[idx + prefix.len()..];
-            if let Some(end) = after.find('>') {
+            if let Some(end) = find_balanced_angle_close(after) {
                 let ty = after[..end]
                     .trim()
                     .trim_end_matches('*')
@@ -2842,15 +3278,17 @@ fn extract_address_of_ident(node: Node, src: &[u8]) -> Option<String> {
 }
 
 /// Real recursive `sizeof` estimator driven by AST-parsed `struct` / `union` / `typedef` & `#define` constants.
-/// Never relies on hardcoded vendor struct size tables!
-pub fn sizeof_c_type(
+/// Compute both `(size_bytes, align_bytes)` with accurate power-of-2 alignment,
+/// `#pragma pack` / `packed`, bitfields, union arrays, C++ base classes / vptr, and constant macros.
+pub fn sizeof_and_align_c_type(
     type_name: &str,
     is_ptr: bool,
     arch_bits: u8,
     types: &HashMap<String, TypeDefSummary>,
+    consts: &HashMap<String, i64>,
     visited: &mut HashSet<String>,
-) -> u32 {
-    let ptr_sz = if arch_bits <= 16 {
+) -> (u32, u32) {
+    let ptr_sz: u32 = if arch_bits <= 16 {
         2
     } else if arch_bits == 32 {
         4
@@ -2858,64 +3296,181 @@ pub fn sizeof_c_type(
         8
     };
     if is_ptr {
-        return ptr_sz;
+        return (ptr_sz, ptr_sz);
     }
 
     let cleaned = clean_type_name(type_name);
-    if let Some(prim) = primitive_size(&cleaned, ptr_sz) {
-        return prim;
+    if let Some((prim_sz, prim_align)) = primitive_size_and_align(&cleaned, ptr_sz) {
+        return (prim_sz, prim_align);
     }
 
     if !visited.insert(cleaned.clone()) {
-        return ptr_sz;
+        return (ptr_sz, ptr_sz);
     }
 
-    let sz = if let Some(td) = types.get(&cleaned) {
+    let res = if let Some(td) = types.get(&cleaned).or_else(|| types.get(type_name)) {
         match &td.kind {
-            TypeKind::Enum => 4,
+            TypeKind::Enum => (4, 4),
             TypeKind::TypedefAlias(target) => {
-                sizeof_c_type(target, td.is_ptr_alias, arch_bits, types, visited)
+                sizeof_and_align_c_type(target, td.is_ptr_alias, arch_bits, types, consts, visited)
             }
             TypeKind::Union => {
-                let mut max_f = 4u32;
+                let mut max_sz = 0u32;
+                let mut max_align = 1u32;
                 for f in &td.fields {
-                    let fsz = sizeof_c_type(&f.base_type, f.is_ptr || f.is_fn_ptr, arch_bits, types, visited);
-                    max_f = max_f.max(fsz);
+                    let (elem_sz, elem_align) = sizeof_and_align_c_type(
+                        &f.base_type,
+                        f.is_ptr || f.is_fn_ptr,
+                        arch_bits,
+                        types,
+                        consts,
+                        visited,
+                    );
+                    let eff_align = match td.pack_align {
+                        Some(pa) => elem_align.min(pa).max(1),
+                        None if td.is_packed => 1,
+                        None => elem_align.max(1),
+                    };
+                    max_align = max_align.max(eff_align);
+                    let count: u32 = f
+                        .array_dims
+                        .iter()
+                        .map(|d| eval_const_expr(d, consts).unwrap_or(1).max(1) as u32)
+                        .product::<u32>()
+                        .max(1);
+                    max_sz = max_sz.max(elem_sz.saturating_mul(count));
                 }
-                max_f
+                let aligned = if max_sz == 0 {
+                    1
+                } else if max_sz % max_align != 0 {
+                    max_sz + (max_align - (max_sz % max_align))
+                } else {
+                    max_sz
+                };
+                (aligned, max_align)
             }
             TypeKind::Struct | TypeKind::Class => {
-                if td.fields.is_empty() {
-                    ptr_sz * 4
-                } else {
-                    let mut total = 0u32;
-                    for f in &td.fields {
-                        let elem = sizeof_c_type(&f.base_type, f.is_ptr || f.is_fn_ptr, arch_bits, types, visited);
-                        let align = elem.min(ptr_sz).max(1);
-                        if total % align != 0 {
-                            total += align - (total % align);
+                let mut total = 0u32;
+                let mut max_align = 1u32;
+                let has_virtual = td.methods.iter().any(|m| m.is_virtual || m.is_pure_virtual);
+                let mut base_has_vptr = false;
+
+                // Include C++ base class subobjects
+                for base in &td.base_classes {
+                    let base_short = base.rsplit("::").next().unwrap_or(base);
+                    if let Some(btd) = types.get(base).or_else(|| types.get(base_short)) {
+                        if btd.methods.iter().any(|m| m.is_virtual || m.is_pure_virtual) {
+                            base_has_vptr = true;
                         }
-                        let count: u32 = f
-                            .array_dims
-                            .iter()
-                            .map(|d| d.trim().parse::<u32>().unwrap_or(1).max(1))
-                            .product::<u32>()
-                            .max(1);
-                        total = total.saturating_add(elem.saturating_mul(count));
+                        if !btd.fields.is_empty() || base_has_vptr {
+                            let (bsz, balign) =
+                                sizeof_and_align_c_type(base, false, arch_bits, types, consts, visited);
+                            let eff = match td.pack_align {
+                                Some(pa) => balign.min(pa).max(1),
+                                None if td.is_packed => 1,
+                                None => balign.max(1),
+                            };
+                            max_align = max_align.max(eff);
+                            if total % eff != 0 {
+                                total += eff - (total % eff);
+                            }
+                            total = total.saturating_add(bsz);
+                        }
                     }
-                    if total % ptr_sz != 0 {
-                        total += ptr_sz - (total % ptr_sz);
+                }
+                if has_virtual && !base_has_vptr {
+                    let eff = match td.pack_align {
+                        Some(pa) => ptr_sz.min(pa).max(1),
+                        None if td.is_packed => 1,
+                        None => ptr_sz,
+                    };
+                    max_align = max_align.max(eff);
+                    if total % eff != 0 {
+                        total += eff - (total % eff);
                     }
-                    total.max(4)
+                    total = total.saturating_add(ptr_sz);
+                }
+
+                let mut bf_unit_bytes: u32 = 0;
+                let mut bf_bits_used: u32 = 0;
+                for f in &td.fields {
+                    let (elem_sz, elem_align) = sizeof_and_align_c_type(
+                        &f.base_type,
+                        f.is_ptr || f.is_fn_ptr,
+                        arch_bits,
+                        types,
+                        consts,
+                        visited,
+                    );
+                    let eff_align = match td.pack_align {
+                        Some(pa) => elem_align.min(pa).max(1),
+                        None if td.is_packed => 1,
+                        None => elem_align.max(1),
+                    };
+                    max_align = max_align.max(eff_align);
+
+                    if let Some(bits) = f.bitfield_bits {
+                        let bits_u32 = bits as u32;
+                        let unit_cap = elem_sz.saturating_mul(8);
+                        if bits_u32 > 0
+                            && bf_unit_bytes == elem_sz
+                            && bf_bits_used + bits_u32 <= unit_cap
+                        {
+                            bf_bits_used += bits_u32;
+                            continue;
+                        }
+                        if total % eff_align != 0 {
+                            total += eff_align - (total % eff_align);
+                        }
+                        total = total.saturating_add(elem_sz);
+                        bf_unit_bytes = elem_sz;
+                        bf_bits_used = bits_u32;
+                        continue;
+                    }
+                    bf_unit_bytes = 0;
+                    bf_bits_used = 0;
+
+                    if total % eff_align != 0 {
+                        total += eff_align - (total % eff_align);
+                    }
+                    let count: u32 = f
+                        .array_dims
+                        .iter()
+                        .map(|d| eval_const_expr(d, consts).unwrap_or(1).max(1) as u32)
+                        .product::<u32>()
+                        .max(1);
+                    total = total.saturating_add(elem_sz.saturating_mul(count));
+                }
+
+                if total == 0 {
+                    (1, 1)
+                } else {
+                    let aligned = if total % max_align != 0 {
+                        total + (max_align - (total % max_align))
+                    } else {
+                        total
+                    };
+                    (aligned, max_align)
                 }
             }
         }
     } else {
-        ptr_sz
+        (ptr_sz, ptr_sz)
     };
 
     visited.remove(&cleaned);
-    sz
+    res
+}
+
+pub fn sizeof_c_type(
+    type_name: &str,
+    is_ptr: bool,
+    arch_bits: u8,
+    types: &HashMap<String, TypeDefSummary>,
+    visited: &mut HashSet<String>,
+) -> u32 {
+    let empty_consts = HashMap::new();
+    sizeof_and_align_c_type(type_name, is_ptr, arch_bits, types, &empty_consts, visited).0
 }
 
 /// Compute detailed byte offset, alignment, and padding layout for a struct/class/union/typedef.
@@ -2965,8 +3520,19 @@ pub fn compute_struct_layout(
         let mut union_sz = 0u32;
         for f in &td.fields {
             let mut vis = HashSet::new();
-            let elem_sz = sizeof_c_type(&f.base_type, f.is_ptr || f.is_fn_ptr, arch_bits, types, &mut vis);
-            let align = elem_sz.min(ptr_sz).max(1);
+            let (elem_sz, raw_align) = sizeof_and_align_c_type(
+                &f.base_type,
+                f.is_ptr || f.is_fn_ptr,
+                arch_bits,
+                types,
+                consts,
+                &mut vis,
+            );
+            let align = match td.pack_align {
+                Some(pa) => raw_align.min(pa).max(1),
+                None if td.is_packed => 1,
+                None => raw_align.max(1),
+            };
             max_align = max_align.max(align);
             let count: u32 = f
                 .array_dims
@@ -2995,7 +3561,9 @@ pub fn compute_struct_layout(
                 array_dims: f.array_dims.clone(),
             });
         }
-        let total = if union_sz % max_align != 0 {
+        let total = if union_sz == 0 {
+            1
+        } else if union_sz % max_align != 0 {
             union_sz + (max_align - (union_sz % max_align))
         } else {
             union_sz
@@ -3004,10 +3572,14 @@ pub fn compute_struct_layout(
         return Some(crate::types::TypeLayoutDto {
             name: td.name.clone(),
             kind: kind_str,
-            total_bytes: total.max(1),
+            total_bytes: total,
             align_bytes: max_align,
             tail_padding_bytes: tail_pad,
             arch_bits,
+            file: td.rel_file.clone(),
+            abs_path: String::new(),
+            line: td.line_start,
+            is_packed: td.is_packed,
             base_classes: td.base_classes.clone(),
             derived_classes: Vec::new(),
             fields: fields_out,
@@ -3016,11 +3588,137 @@ pub fn compute_struct_layout(
         });
     }
 
+    let has_virtual = td.methods.iter().any(|m| m.is_virtual || m.is_pure_virtual);
+    let mut base_has_vptr = false;
+    for base in &td.base_classes {
+        let base_short = base.rsplit("::").next().unwrap_or(base);
+        if let Some(btd) = types.get(base).or_else(|| types.get(base_short)) {
+            if btd.methods.iter().any(|m| m.is_virtual || m.is_pure_virtual) {
+                base_has_vptr = true;
+            }
+            if !btd.fields.is_empty() || base_has_vptr {
+                let mut vis = HashSet::new();
+                let (bsz, balign) =
+                    sizeof_and_align_c_type(base, false, arch_bits, types, consts, &mut vis);
+                let align = match td.pack_align {
+                    Some(pa) => balign.min(pa).max(1),
+                    None if td.is_packed => 1,
+                    None => balign.max(1),
+                };
+                max_align = max_align.max(align);
+                let pad_before = if offset % align != 0 {
+                    align - (offset % align)
+                } else {
+                    0
+                };
+                offset = offset.saturating_add(pad_before);
+                fields_out.push(crate::types::TypeFieldLayoutDto {
+                    name: format!("<base {}>", base),
+                    type_str: base.clone(),
+                    offset_bytes: offset,
+                    size_bytes: bsz,
+                    align_bytes: align,
+                    padding_before_bytes: pad_before,
+                    is_ptr: false,
+                    is_fn_ptr: false,
+                    array_dims: Vec::new(),
+                });
+                offset = offset.saturating_add(bsz);
+            }
+        }
+    }
+    if has_virtual && !base_has_vptr {
+        let align = match td.pack_align {
+            Some(pa) => ptr_sz.min(pa).max(1),
+            None if td.is_packed => 1,
+            None => ptr_sz,
+        };
+        max_align = max_align.max(align);
+        let pad_before = if offset % align != 0 {
+            align - (offset % align)
+        } else {
+            0
+        };
+        offset = offset.saturating_add(pad_before);
+        fields_out.push(crate::types::TypeFieldLayoutDto {
+            name: "<vptr>".to_string(),
+            type_str: "void*".to_string(),
+            offset_bytes: offset,
+            size_bytes: ptr_sz,
+            align_bytes: align,
+            padding_before_bytes: pad_before,
+            is_ptr: true,
+            is_fn_ptr: false,
+            array_dims: Vec::new(),
+        });
+        offset = offset.saturating_add(ptr_sz);
+    }
+
+    let mut bf_unit_bytes: u32 = 0;
+    let mut bf_bits_used: u32 = 0;
+    let mut bf_unit_offset: u32 = 0;
     for f in &td.fields {
         let mut vis = HashSet::new();
-        let elem_sz = sizeof_c_type(&f.base_type, f.is_ptr || f.is_fn_ptr, arch_bits, types, &mut vis);
-        let align = elem_sz.min(ptr_sz).max(1);
+        let (elem_sz, raw_align) = sizeof_and_align_c_type(
+            &f.base_type,
+            f.is_ptr || f.is_fn_ptr,
+            arch_bits,
+            types,
+            consts,
+            &mut vis,
+        );
+        let align = match td.pack_align {
+            Some(pa) => raw_align.min(pa).max(1),
+            None if td.is_packed => 1,
+            None => raw_align.max(1),
+        };
         max_align = max_align.max(align);
+
+        if let Some(bits) = f.bitfield_bits {
+            let bits_u32 = bits as u32;
+            let unit_cap = elem_sz.saturating_mul(8);
+            let type_str = format!("{}:{}", f.base_type, bits);
+            if bits_u32 > 0 && bf_unit_bytes == elem_sz && bf_bits_used + bits_u32 <= unit_cap {
+                fields_out.push(crate::types::TypeFieldLayoutDto {
+                    name: f.name.clone(),
+                    type_str,
+                    offset_bytes: bf_unit_offset,
+                    size_bytes: 0, // packed inside current bitfield storage unit
+                    align_bytes: align,
+                    padding_before_bytes: 0,
+                    is_ptr: false,
+                    is_fn_ptr: false,
+                    array_dims: Vec::new(),
+                });
+                bf_bits_used += bits_u32;
+                continue;
+            }
+            let pad_before = if offset % align != 0 {
+                align - (offset % align)
+            } else {
+                0
+            };
+            offset = offset.saturating_add(pad_before);
+            bf_unit_offset = offset;
+            bf_unit_bytes = elem_sz;
+            bf_bits_used = bits_u32;
+            fields_out.push(crate::types::TypeFieldLayoutDto {
+                name: f.name.clone(),
+                type_str,
+                offset_bytes: offset,
+                size_bytes: elem_sz,
+                align_bytes: align,
+                padding_before_bytes: pad_before,
+                is_ptr: false,
+                is_fn_ptr: false,
+                array_dims: Vec::new(),
+            });
+            offset = offset.saturating_add(elem_sz);
+            continue;
+        }
+        bf_unit_bytes = 0;
+        bf_bits_used = 0;
+
         let pad_before = if offset % align != 0 {
             align - (offset % align)
         } else {
@@ -3059,8 +3757,7 @@ pub fn compute_struct_layout(
     let total_bytes = if matches!(td.kind, TypeKind::Enum) {
         4
     } else if raw_end == 0 {
-        let mut vis = HashSet::new();
-        sizeof_c_type(&td.name, false, arch_bits, types, &mut vis)
+        1
     } else if raw_end % max_align != 0 {
         raw_end + (max_align - (raw_end % max_align))
     } else {
@@ -3075,6 +3772,10 @@ pub fn compute_struct_layout(
         align_bytes: max_align,
         tail_padding_bytes,
         arch_bits,
+        file: td.rel_file.clone(),
+        abs_path: String::new(),
+        line: td.line_start,
+        is_packed: td.is_packed,
         base_classes: td.base_classes.clone(),
         derived_classes: Vec::new(),
         fields: fields_out,
@@ -3083,15 +3784,24 @@ pub fn compute_struct_layout(
     })
 }
 
-fn primitive_size(t: &str, ptr_sz: u32) -> Option<u32> {
-    match t {
-        "uint8_t" | "int8_t" | "char" | "unsigned char" | "signed char" | "bool" | "_Bool" | "u8" | "s8" => Some(1),
-        "uint16_t" | "int16_t" | "short" | "unsigned short" | "u16" | "s16" | "__le16" | "__be16" => Some(2),
-        "uint32_t" | "int32_t" | "int" | "unsigned int" | "unsigned" | "float" | "u32" | "s32" | "__le32" | "__be32" => Some(4),
-        "uint64_t" | "int64_t" | "long long" | "unsigned long long" | "double" | "u64" | "s64" | "__le64" | "__be64" => Some(8),
-        "long" | "unsigned long" | "size_t" | "ssize_t" | "uintptr_t" | "intptr_t" | "ptrdiff_t" => Some(ptr_sz),
-        _ => None,
-    }
+fn primitive_size_and_align(t: &str, ptr_sz: u32) -> Option<(u32, u32)> {
+    let sz = match t {
+        "uint8_t" | "int8_t" | "char" | "unsigned char" | "signed char" | "bool" | "_Bool"
+        | "u8" | "s8" | "BYTE" => 1,
+        "uint16_t" | "int16_t" | "short" | "unsigned short" | "u16" | "s16" | "__le16"
+        | "__be16" | "char16_t" | "WORD" => 2,
+        "wchar_t" => if cfg!(windows) { 2 } else { 4 },
+        "uint32_t" | "int32_t" | "int" | "unsigned int" | "unsigned" | "float" | "u32" | "s32"
+        | "__le32" | "__be32" | "char32_t" | "DWORD" => 4,
+        "uint64_t" | "int64_t" | "long long" | "unsigned long long" | "double" | "u64" | "s64"
+        | "__le64" | "__be64" | "QWORD" => 8,
+        "long double" => if ptr_sz == 8 { 16 } else { 8 },
+        "long" | "unsigned long" => if cfg!(windows) && ptr_sz == 8 { 4 } else { ptr_sz },
+        "size_t" | "ssize_t" | "uintptr_t" | "intptr_t" | "ptrdiff_t" => ptr_sz,
+        _ => return None,
+    };
+    let align = sz.min(ptr_sz).max(1);
+    Some((sz, align))
 }
 
 fn compact_expr(s: &str) -> String {
@@ -3250,5 +3960,120 @@ public:
             .find(|f| f.qualified_name == "UartTransport::send")
             .expect("UartTransport::send parsed");
         assert!(uart_send.is_override);
+    }
+
+    #[test]
+    fn test_param_sig_no_corruption_and_default_args() {
+        let code = r#"
+struct State {};
+class Bar { public: void ping() {} };
+void process(int i, char c, const State &s, Bar *b = nullptr) {
+    b->ping();
+}
+"#;
+        let summary = parse_file_summary(
+            "src/params.cpp",
+            Path::new("/tmp/params.cpp"),
+            code,
+            0,
+            code.len() as u64,
+            [0u8; 32],
+            &HashMap::new(),
+            false,
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        let proc_fn = summary
+            .functions
+            .iter()
+            .find(|f| f.name == "process")
+            .expect("process parsed");
+        assert_eq!(proc_fn.param_type_sig, vec!["int", "char", "const State&", "Bar*"]);
+        assert_eq!(proc_fn.min_arity, 3);
+        assert_eq!(proc_fn.params.len(), 4, "Optional parameter must be kept in FuncSummary::params");
+        assert_eq!(proc_fn.params[3].name, "b");
+        assert_eq!(proc_fn.params[3].type_name.as_deref(), Some("Bar"));
+        let ping_call = proc_fn
+            .direct_calls
+            .iter()
+            .find(|c| c.callee == "ping")
+            .expect("b->ping() recorded");
+        assert_eq!(ping_call.qualifier.as_deref(), Some("Bar"));
+    }
+
+    #[test]
+    fn test_struct_layout_exact_alignment_packed_union_bitfield() {
+        let code = r#"
+#define BUF_SZ 64
+typedef struct {
+    uint8_t a;
+    uint8_t b;
+} TinyPair;
+
+typedef struct {
+    uint8_t raw[3];
+} ThreeBytes;
+
+typedef struct {
+    uint8_t tag;
+    ThreeBytes payload;
+} Wrapper;
+
+typedef union {
+    uint8_t buf[BUF_SZ];
+    uint32_t word;
+} PacketUnion;
+
+#pragma pack(push, 1)
+typedef struct {
+    uint8_t hdr;
+    uint32_t val;
+} PackedFrame;
+#pragma pack(pop)
+
+typedef struct {
+    uint32_t flag_a : 1;
+    uint32_t flag_b : 7;
+    uint32_t rest   : 24;
+} BitFlags;
+"#;
+        let summary = parse_file_summary(
+            "inc/layouts.h",
+            Path::new("/tmp/layouts.h"),
+            code,
+            0,
+            code.len() as u64,
+            [0u8; 32],
+            &HashMap::new(),
+            false,
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        let types: HashMap<String, TypeDefSummary> = summary
+            .type_defs
+            .iter()
+            .map(|t| (t.name.clone(), t.clone()))
+            .collect();
+        let consts = &summary.const_macros;
+
+        let tiny = compute_struct_layout("TinyPair", 64, &types, consts).unwrap();
+        assert_eq!(tiny.total_bytes, 2);
+        assert_eq!(tiny.align_bytes, 1);
+
+        let wrap = compute_struct_layout("Wrapper", 64, &types, consts).unwrap();
+        assert_eq!(wrap.total_bytes, 4, "ThreeBytes has align=1, so Wrapper must be 4B with align=1");
+        assert_eq!(wrap.align_bytes, 1);
+
+        let uni = compute_struct_layout("PacketUnion", 64, &types, consts).unwrap();
+        assert_eq!(uni.total_bytes, 64);
+        assert_eq!(uni.align_bytes, 4);
+
+        let packed = compute_struct_layout("PackedFrame", 64, &types, consts).unwrap();
+        assert_eq!(packed.total_bytes, 5);
+        assert_eq!(packed.align_bytes, 1);
+        assert!(packed.is_packed);
+
+        let bf = compute_struct_layout("BitFlags", 64, &types, consts).unwrap();
+        assert_eq!(bf.total_bytes, 4, "32 bits packed into a single uint32_t storage unit");
     }
 }

@@ -7,13 +7,18 @@ enum BranchState {
     UnknownKeep,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct PpFrame {
     parent_active: bool,
     current: BranchState,
     taken_any: bool,
     strip_directives: bool,
+    /// Line indices & original lines of directives stripped for this frame,
+    /// so if a later `#elif UNKNOWN` requires balanced directives we can restore them.
+    stripped_directive_lines: Vec<(usize, String)>,
 }
+
+const MAX_PP_EVAL_DEPTH: u8 = 32;
 
 #[derive(Debug, Clone)]
 pub struct PruneResult {
@@ -30,15 +35,40 @@ pub fn eval_pp_expr(
     defines: &HashMap<String, Option<String>>,
     strict_macros: bool,
 ) -> Option<bool> {
+    eval_pp_expr_inner(expr, defines, strict_macros, 0)
+}
+
+fn eval_pp_expr_inner(
+    expr: &str,
+    defines: &HashMap<String, Option<String>>,
+    strict_macros: bool,
+    depth: u8,
+) -> Option<bool> {
+    if depth >= MAX_PP_EVAL_DEPTH {
+        return None;
+    }
     let s = strip_inline_comment(expr).trim();
     if s.is_empty() {
         return None;
     }
     let s = strip_outer_parens(s);
 
+    // Ternary `cond ? a : b`
+    if let Some((cond, rest)) = split_top_level(s, "?") {
+        if let Some((t_branch, f_branch)) = split_top_level(rest, ":") {
+            let c = eval_pp_expr_inner(cond, defines, strict_macros, depth + 1)?;
+            return eval_pp_expr_inner(
+                if c { t_branch } else { f_branch },
+                defines,
+                strict_macros,
+                depth + 1,
+            );
+        }
+    }
+
     if let Some((lhs, rhs)) = split_top_level(s, "||") {
-        let l = eval_pp_expr(lhs, defines, strict_macros);
-        let r = eval_pp_expr(rhs, defines, strict_macros);
+        let l = eval_pp_expr_inner(lhs, defines, strict_macros, depth + 1);
+        let r = eval_pp_expr_inner(rhs, defines, strict_macros, depth + 1);
         return match (l, r) {
             (Some(true), _) | (_, Some(true)) => Some(true),
             (Some(false), Some(false)) => Some(false),
@@ -47,8 +77,8 @@ pub fn eval_pp_expr(
     }
 
     if let Some((lhs, rhs)) = split_top_level(s, "&&") {
-        let l = eval_pp_expr(lhs, defines, strict_macros);
-        let r = eval_pp_expr(rhs, defines, strict_macros);
+        let l = eval_pp_expr_inner(lhs, defines, strict_macros, depth + 1);
+        let r = eval_pp_expr_inner(rhs, defines, strict_macros, depth + 1);
         return match (l, r) {
             (Some(false), _) | (_, Some(false)) => Some(false),
             (Some(true), Some(true)) => Some(true),
@@ -56,13 +86,52 @@ pub fn eval_pp_expr(
         };
     }
 
-    if let Some(rest) = s.strip_prefix('!') {
-        if !rest.starts_with('=') {
-            return eval_pp_expr(rest.trim(), defines, strict_macros).map(|v| !v);
+    // Evaluate comparisons BEFORE prefix `defined(...)` / `IS_ENABLED(...)` so
+    // `defined(A) == 0` or `IS_ENABLED(X) == 1` or `(VER >> 8) >= 2` work cleanly.
+    for (op, cmp_fn) in [
+        ("==", (|a: i64, b: i64| a == b) as fn(i64, i64) -> bool),
+        ("!=", |a, b| a != b),
+        ("<=", |a, b| a <= b),
+        (">=", |a, b| a >= b),
+        ("<", |a, b| a < b),
+        (">", |a, b| a > b),
+    ] {
+        if let Some((lhs, rhs)) = split_top_level(s, op) {
+            let mut vis_l = HashSet::new();
+            let l = eval_pp_int_inner(lhs, defines, strict_macros, &mut vis_l, depth + 1)?;
+            let mut vis_r = HashSet::new();
+            let r = eval_pp_int_inner(rhs, defines, strict_macros, &mut vis_r, depth + 1)?;
+            return Some(cmp_fn(l, r));
         }
     }
 
-    // Handle Linux kernel IS_ENABLED(CONFIG_FOO), IS_BUILTIN(CONFIG_FOO), IS_MODULE(CONFIG_FOO)
+    if let Some(rest) = s.strip_prefix('!') {
+        if !rest.starts_with('=') {
+            return eval_pp_expr_inner(rest.trim(), defines, strict_macros, depth + 1).map(|v| !v);
+        }
+    }
+
+    if let Some(v) = eval_kernel_is_enabled(s, defines, strict_macros) {
+        return Some(v);
+    }
+
+    if let Some(v) = eval_defined_expr(s, defines, strict_macros) {
+        return Some(v);
+    }
+
+    let mut visited = HashSet::new();
+    if let Some(num) = eval_pp_int_inner(s, defines, strict_macros, &mut visited, depth + 1) {
+        return Some(num != 0);
+    }
+
+    None
+}
+
+fn eval_kernel_is_enabled(
+    s: &str,
+    defines: &HashMap<String, Option<String>>,
+    strict_macros: bool,
+) -> Option<bool> {
     for k_macro in ["IS_ENABLED", "IS_BUILTIN", "IS_MODULE", "IS_REACHABLE"] {
         if let Some(rest) = s.strip_prefix(k_macro) {
             let after = rest.trim();
@@ -76,7 +145,9 @@ pub fn eval_pp_expr(
                         };
                         if k_macro == "IS_MODULE" {
                             let mod_key = format!("{}_MODULE", inner);
-                            return Some(defines.contains_key(&mod_key) || v_opt.as_deref() == Some("m"));
+                            return Some(
+                                defines.contains_key(&mod_key) || v_opt.as_deref() == Some("m"),
+                            );
                         }
                         return Some(enabled);
                     }
@@ -89,7 +160,14 @@ pub fn eval_pp_expr(
             }
         }
     }
+    None
+}
 
+fn eval_defined_expr(
+    s: &str,
+    defines: &HashMap<String, Option<String>>,
+    strict_macros: bool,
+) -> Option<bool> {
     if let Some(rest) = s.strip_prefix("defined") {
         let after = rest.trim();
         if after.starts_with('(') || rest.starts_with(char::is_whitespace) {
@@ -102,95 +180,241 @@ pub fn eval_pp_expr(
             }
         }
     }
-
-    for (op, cmp_fn) in [
-        ("==", (|a: i64, b: i64| a == b) as fn(i64, i64) -> bool),
-        ("!=", |a, b| a != b),
-        ("<=", |a, b| a <= b),
-        (">=", |a, b| a >= b),
-        ("<", |a, b| a < b),
-        (">", |a, b| a > b),
-    ] {
-        if let Some((lhs, rhs)) = split_top_level(s, op) {
-            let l = eval_pp_int(lhs, defines)?;
-            let r = eval_pp_int(rhs, defines)?;
-            return Some(cmp_fn(l, r));
-        }
-    }
-
-    if let Some(num) = eval_pp_int(s, defines) {
-        return Some(num != 0);
-    }
-
     None
 }
 
-pub fn eval_pp_int(tok: &str, defines: &HashMap<String, Option<String>>) -> Option<i64> {
-    let t = strip_outer_parens(tok.trim());
-    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        let clean = hex.trim_end_matches(|c| matches!(c, 'u' | 'U' | 'l' | 'L'));
-        return i64::from_str_radix(clean, 16).ok();
+fn parse_c_int_literal(tok: &str) -> Option<i64> {
+    let t = tok.trim();
+    if t.is_empty() {
+        return None;
     }
-    let clean_dec = t.trim_end_matches(|c| matches!(c, 'u' | 'U' | 'l' | 'L'));
-    if let Ok(n) = clean_dec.parse::<i64>() {
+    // Character literal like `'A'` or `'\n'`
+    if t.starts_with('\'') && t.ends_with('\'') && t.len() >= 3 {
+        let inner = &t[1..t.len() - 1];
+        if inner.len() == 1 {
+            return Some(inner.as_bytes()[0] as i64);
+        }
+        if inner.starts_with('\\') && inner.len() == 2 {
+            return match inner.as_bytes()[1] {
+                b'n' => Some(b'\n' as i64),
+                b'r' => Some(b'\r' as i64),
+                b't' => Some(b'\t' as i64),
+                b'0' => Some(0),
+                b'\\' => Some(b'\\' as i64),
+                b'\'' => Some(b'\'' as i64),
+                _ => None,
+            };
+        }
+    }
+    let clean = t.trim_end_matches(|c| matches!(c, 'u' | 'U' | 'l' | 'L'));
+    if clean.is_empty() {
+        return None;
+    }
+    if let Some(hex) = clean.strip_prefix("0x").or_else(|| clean.strip_prefix("0X")) {
+        return i64::from_str_radix(&hex.replace('\'', ""), 16).ok();
+    }
+    if let Some(bin) = clean.strip_prefix("0b").or_else(|| clean.strip_prefix("0B")) {
+        return i64::from_str_radix(&bin.replace('\'', ""), 2).ok();
+    }
+    if clean.len() > 1 && clean.starts_with('0') && clean.bytes().all(|b| (b'0'..=b'7').contains(&b))
+    {
+        return i64::from_str_radix(&clean[1..], 8).ok();
+    }
+    clean.replace('\'', "").parse::<i64>().ok()
+}
+
+pub fn eval_pp_int(tok: &str, defines: &HashMap<String, Option<String>>) -> Option<i64> {
+    let mut visited = HashSet::new();
+    eval_pp_int_inner(tok, defines, false, &mut visited, 0)
+}
+
+fn eval_pp_int_inner(
+    tok: &str,
+    defines: &HashMap<String, Option<String>>,
+    strict_macros: bool,
+    visited: &mut HashSet<String>,
+    depth: u8,
+) -> Option<i64> {
+    if depth >= MAX_PP_EVAL_DEPTH {
+        return None;
+    }
+    let t = strip_outer_parens(strip_inline_comment(tok).trim());
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(v) = eval_defined_expr(t, defines, strict_macros) {
+        return Some(if v { 1 } else { 0 });
+    }
+    if let Some(v) = eval_kernel_is_enabled(t, defines, strict_macros) {
+        return Some(if v { 1 } else { 0 });
+    }
+    // Bitwise / shift / arithmetic operators (lowest to highest precedence)
+    if let Some((lhs, rhs)) = split_top_level_single(t, b'|') {
+        let l = eval_pp_int_inner(lhs, defines, strict_macros, visited, depth + 1)?;
+        let r = eval_pp_int_inner(rhs, defines, strict_macros, visited, depth + 1)?;
+        return Some(l | r);
+    }
+    if let Some((lhs, rhs)) = split_top_level_single(t, b'^') {
+        let l = eval_pp_int_inner(lhs, defines, strict_macros, visited, depth + 1)?;
+        let r = eval_pp_int_inner(rhs, defines, strict_macros, visited, depth + 1)?;
+        return Some(l ^ r);
+    }
+    if let Some((lhs, rhs)) = split_top_level_single(t, b'&') {
+        let l = eval_pp_int_inner(lhs, defines, strict_macros, visited, depth + 1)?;
+        let r = eval_pp_int_inner(rhs, defines, strict_macros, visited, depth + 1)?;
+        return Some(l & r);
+    }
+    if let Some((lhs, rhs)) = split_top_level(t, "<<") {
+        let l = eval_pp_int_inner(lhs, defines, strict_macros, visited, depth + 1)?;
+        let r = eval_pp_int_inner(rhs, defines, strict_macros, visited, depth + 1)?;
+        return u32::try_from(r).ok().and_then(|sh| l.checked_shl(sh));
+    }
+    if let Some((lhs, rhs)) = split_top_level(t, ">>") {
+        let l = eval_pp_int_inner(lhs, defines, strict_macros, visited, depth + 1)?;
+        let r = eval_pp_int_inner(rhs, defines, strict_macros, visited, depth + 1)?;
+        return u32::try_from(r).ok().and_then(|sh| l.checked_shr(sh));
+    }
+    if let Some((lhs, rhs)) = split_top_level_add_sub(t, b'+') {
+        let l = eval_pp_int_inner(lhs, defines, strict_macros, visited, depth + 1)?;
+        let r = eval_pp_int_inner(rhs, defines, strict_macros, visited, depth + 1)?;
+        return l.checked_add(r);
+    }
+    if let Some((lhs, rhs)) = split_top_level_add_sub(t, b'-') {
+        let l = eval_pp_int_inner(lhs, defines, strict_macros, visited, depth + 1)?;
+        let r = eval_pp_int_inner(rhs, defines, strict_macros, visited, depth + 1)?;
+        return l.checked_sub(r);
+    }
+    if let Some((lhs, rhs)) = split_top_level_rhs(t, "*") {
+        let l = eval_pp_int_inner(lhs, defines, strict_macros, visited, depth + 1)?;
+        let r = eval_pp_int_inner(rhs, defines, strict_macros, visited, depth + 1)?;
+        return l.checked_mul(r);
+    }
+    if let Some((lhs, rhs)) = split_top_level_rhs(t, "/") {
+        let d = eval_pp_int_inner(rhs, defines, strict_macros, visited, depth + 1)?;
+        if d != 0 {
+            let l = eval_pp_int_inner(lhs, defines, strict_macros, visited, depth + 1)?;
+            return l.checked_div(d);
+        }
+        return None;
+    }
+    if let Some((lhs, rhs)) = split_top_level_rhs(t, "%") {
+        let d = eval_pp_int_inner(rhs, defines, strict_macros, visited, depth + 1)?;
+        if d != 0 {
+            let l = eval_pp_int_inner(lhs, defines, strict_macros, visited, depth + 1)?;
+            return l.checked_rem(d);
+        }
+        return None;
+    }
+    if let Some(rest) = t.strip_prefix('~') {
+        return eval_pp_int_inner(rest, defines, strict_macros, visited, depth + 1).map(|v| !v);
+    }
+    if let Some(rest) = t.strip_prefix('-') {
+        return eval_pp_int_inner(rest, defines, strict_macros, visited, depth + 1)
+            .and_then(|v| v.checked_neg());
+    }
+    if let Some(rest) = t.strip_prefix('+') {
+        return eval_pp_int_inner(rest, defines, strict_macros, visited, depth + 1);
+    }
+    if let Some(n) = parse_c_int_literal(t) {
         return Some(n);
     }
     if is_ident(t) {
         if let Some(val_opt) = defines.get(t) {
-            return match val_opt {
-                Some(v) => eval_pp_int(v, defines).or(Some(1)),
+            if !visited.insert(t.to_string()) {
+                return None;
+            }
+            let res = match val_opt {
+                Some(v) => eval_pp_int_inner(v, defines, strict_macros, visited, depth + 1),
                 None => Some(1),
             };
+            visited.remove(t);
+            return res;
         }
     }
     None
 }
 
-/// Evaluate simple integer constant arithmetic expressions for `#define` and array dimensions,
-/// e.g. `(512 * 2)`, `1U << 10`, `0x100 + 16`.
+/// Evaluate integer constant arithmetic expressions for `#define` and array dimensions,
+/// e.g. `(512 * 2)`, `1U << 10`, `0x100 + 16`, `10 + -5`, `0b1010 | 0x05`.
 pub fn eval_const_expr(expr: &str, consts: &HashMap<String, i64>) -> Option<i64> {
+    eval_const_expr_inner(expr, consts, 0)
+}
+
+fn eval_const_expr_inner(expr: &str, consts: &HashMap<String, i64>, depth: u8) -> Option<i64> {
+    if depth >= MAX_PP_EVAL_DEPTH {
+        return None;
+    }
     let s = strip_inline_comment(expr).trim();
     if s.is_empty() {
         return None;
     }
     let s = strip_outer_parens(s);
 
+    if let Some((lhs, rhs)) = split_top_level_single(s, b'|') {
+        return Some(
+            eval_const_expr_inner(lhs, consts, depth + 1)?
+                | eval_const_expr_inner(rhs, consts, depth + 1)?,
+        );
+    }
+    if let Some((lhs, rhs)) = split_top_level_single(s, b'^') {
+        return Some(
+            eval_const_expr_inner(lhs, consts, depth + 1)?
+                ^ eval_const_expr_inner(rhs, consts, depth + 1)?,
+        );
+    }
+    if let Some((lhs, rhs)) = split_top_level_single(s, b'&') {
+        return Some(
+            eval_const_expr_inner(lhs, consts, depth + 1)?
+                & eval_const_expr_inner(rhs, consts, depth + 1)?,
+        );
+    }
     if let Some((lhs, rhs)) = split_top_level(s, "<<") {
-        let l = eval_const_expr(lhs, consts)?;
-        let r = eval_const_expr(rhs, consts)?;
-        return l.checked_shl(r as u32);
+        let l = eval_const_expr_inner(lhs, consts, depth + 1)?;
+        let r = eval_const_expr_inner(rhs, consts, depth + 1)?;
+        return u32::try_from(r).ok().and_then(|sh| l.checked_shl(sh));
     }
     if let Some((lhs, rhs)) = split_top_level(s, ">>") {
-        let l = eval_const_expr(lhs, consts)?;
-        let r = eval_const_expr(rhs, consts)?;
-        return l.checked_shr(r as u32);
+        let l = eval_const_expr_inner(lhs, consts, depth + 1)?;
+        let r = eval_const_expr_inner(rhs, consts, depth + 1)?;
+        return u32::try_from(r).ok().and_then(|sh| l.checked_shr(sh));
     }
-    if let Some((lhs, rhs)) = split_top_level_rhs(s, "+") {
-        if !lhs.is_empty() {
-            return eval_const_expr(lhs, consts)?.checked_add(eval_const_expr(rhs, consts)?);
-        }
+    if let Some((lhs, rhs)) = split_top_level_add_sub(s, b'+') {
+        return eval_const_expr_inner(lhs, consts, depth + 1)?
+            .checked_add(eval_const_expr_inner(rhs, consts, depth + 1)?);
     }
-    if let Some((lhs, rhs)) = split_top_level_rhs(s, "-") {
-        if !lhs.is_empty() {
-            return eval_const_expr(lhs, consts)?.checked_sub(eval_const_expr(rhs, consts)?);
-        }
+    if let Some((lhs, rhs)) = split_top_level_add_sub(s, b'-') {
+        return eval_const_expr_inner(lhs, consts, depth + 1)?
+            .checked_sub(eval_const_expr_inner(rhs, consts, depth + 1)?);
     }
     if let Some((lhs, rhs)) = split_top_level_rhs(s, "*") {
-        return eval_const_expr(lhs, consts)?.checked_mul(eval_const_expr(rhs, consts)?);
+        return eval_const_expr_inner(lhs, consts, depth + 1)?
+            .checked_mul(eval_const_expr_inner(rhs, consts, depth + 1)?);
     }
     if let Some((lhs, rhs)) = split_top_level_rhs(s, "/") {
-        let d = eval_const_expr(rhs, consts)?;
+        let d = eval_const_expr_inner(rhs, consts, depth + 1)?;
         if d != 0 {
-            return eval_const_expr(lhs, consts)?.checked_div(d);
+            return eval_const_expr_inner(lhs, consts, depth + 1)?.checked_div(d);
         }
+        return None;
+    }
+    if let Some((lhs, rhs)) = split_top_level_rhs(s, "%") {
+        let d = eval_const_expr_inner(rhs, consts, depth + 1)?;
+        if d != 0 {
+            return eval_const_expr_inner(lhs, consts, depth + 1)?.checked_rem(d);
+        }
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix('~') {
+        return eval_const_expr_inner(rest, consts, depth + 1).map(|v| !v);
+    }
+    if let Some(rest) = s.strip_prefix('-') {
+        return eval_const_expr_inner(rest, consts, depth + 1).and_then(|v| v.checked_neg());
+    }
+    if let Some(rest) = s.strip_prefix('+') {
+        return eval_const_expr_inner(rest, consts, depth + 1);
     }
 
-    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        let clean = hex.trim_end_matches(|c| matches!(c, 'u' | 'U' | 'l' | 'L'));
-        return i64::from_str_radix(clean, 16).ok();
-    }
-    let clean_dec = s.trim_end_matches(|c| matches!(c, 'u' | 'U' | 'l' | 'L'));
-    if let Ok(n) = clean_dec.parse::<i64>() {
+    if let Some(n) = parse_c_int_literal(s) {
         return Some(n);
     }
     if is_ident(s) {
@@ -243,7 +467,9 @@ pub fn prune_inactive_branches(
             || up.starts_with("SOC_")
     };
 
-    for raw_line in raw_lines {
+    let mut idx = 0usize;
+    while idx < raw_lines.len() {
+        let raw_line = raw_lines[idx];
         let trimmed = raw_line.trim();
         let parent_active = stack
             .last()
@@ -262,10 +488,41 @@ pub fn prune_inactive_branches(
                 pruned_lines += 1;
                 out_lines.push(String::new());
             }
+            idx += 1;
             continue;
         }
 
-        if let Some(rest) = strip_pp_directive(trimmed, "ifdef") {
+        // Handle multi-line preprocessor directives joined by trailing `\` while keeping 1:1 line count
+        let (logical_owned, span_end) = if trimmed.starts_with('#') && ends_with_line_cont(raw_line) {
+            let mut joined = strip_line_cont(raw_line).to_string();
+            let mut end = idx + 1;
+            while end < raw_lines.len() {
+                let next_l = raw_lines[end];
+                joined.push(' ');
+                joined.push_str(strip_line_cont(next_l).trim());
+                end += 1;
+                if !ends_with_line_cont(next_l) {
+                    break;
+                }
+            }
+            (Some(joined), end)
+        } else {
+            (None, idx + 1)
+        };
+        let logical_trimmed = logical_owned
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or(trimmed);
+
+        let sync_directive_block_comment =
+            |start: usize, end: usize, in_bc: &mut bool| {
+                let mut dummy = 0i32;
+                for l in &raw_lines[start..end] {
+                    update_paren_depth_safe(l, &mut dummy, in_bc);
+                }
+            };
+
+        if let Some(rest) = strip_pp_directive(logical_trimmed, "ifdef") {
             let ident = strip_inline_comment(rest).trim();
             let state = if !parent_active {
                 BranchState::Inactive
@@ -279,21 +536,28 @@ pub fn prune_inactive_branches(
                 BranchState::UnknownKeep
             };
             let strip_directives = !matches!(state, BranchState::UnknownKeep) || paren_depth > 0;
+            let mut stripped_directive_lines = Vec::new();
+            for li in idx..span_end {
+                if strip_directives {
+                    stripped_directive_lines.push((out_lines.len(), raw_lines[li].to_string()));
+                    out_lines.push(String::new());
+                } else {
+                    out_lines.push(raw_lines[li].to_string());
+                }
+            }
             stack.push(PpFrame {
                 parent_active,
                 current: state,
                 taken_any: matches!(state, BranchState::Active),
                 strip_directives,
+                stripped_directive_lines,
             });
-            out_lines.push(if strip_directives {
-                String::new()
-            } else {
-                raw_line.to_string()
-            });
+            sync_directive_block_comment(idx, span_end, &mut in_block_comment);
+            idx = span_end;
             continue;
         }
 
-        if let Some(rest) = strip_pp_directive(trimmed, "ifndef") {
+        if let Some(rest) = strip_pp_directive(logical_trimmed, "ifndef") {
             let ident = strip_inline_comment(rest).trim();
             let state = if !parent_active {
                 BranchState::Inactive
@@ -305,21 +569,28 @@ pub fn prune_inactive_branches(
                 BranchState::UnknownKeep
             };
             let strip_directives = !matches!(state, BranchState::UnknownKeep) || paren_depth > 0;
+            let mut stripped_directive_lines = Vec::new();
+            for li in idx..span_end {
+                if strip_directives {
+                    stripped_directive_lines.push((out_lines.len(), raw_lines[li].to_string()));
+                    out_lines.push(String::new());
+                } else {
+                    out_lines.push(raw_lines[li].to_string());
+                }
+            }
             stack.push(PpFrame {
                 parent_active,
                 current: state,
                 taken_any: matches!(state, BranchState::Active),
                 strip_directives,
+                stripped_directive_lines,
             });
-            out_lines.push(if strip_directives {
-                String::new()
-            } else {
-                raw_line.to_string()
-            });
+            sync_directive_block_comment(idx, span_end, &mut in_block_comment);
+            idx = span_end;
             continue;
         }
 
-        if let Some(rest) = strip_pp_directive_expr(trimmed, "if") {
+        if let Some(rest) = strip_pp_directive_expr(logical_trimmed, "if") {
             let eval = if !parent_active {
                 Some(false)
             } else {
@@ -332,22 +603,28 @@ pub fn prune_inactive_branches(
                 None => BranchState::UnknownKeep,
             };
             let strip_directives = !matches!(state, BranchState::UnknownKeep) || paren_depth > 0;
+            let mut stripped_directive_lines = Vec::new();
+            for li in idx..span_end {
+                if strip_directives {
+                    stripped_directive_lines.push((out_lines.len(), raw_lines[li].to_string()));
+                    out_lines.push(String::new());
+                } else {
+                    out_lines.push(raw_lines[li].to_string());
+                }
+            }
             stack.push(PpFrame {
                 parent_active,
                 current: state,
                 taken_any: matches!(state, BranchState::Active),
                 strip_directives,
+                stripped_directive_lines,
             });
-            out_lines.push(if strip_directives {
-                String::new()
-            } else {
-                raw_line.to_string()
-            });
+            sync_directive_block_comment(idx, span_end, &mut in_block_comment);
+            idx = span_end;
             continue;
         }
 
-        if let Some(rest) = strip_pp_directive_expr(trimmed, "elif") {
-            let mut strip = false;
+        if let Some(rest) = strip_pp_directive_expr(logical_trimmed, "elif") {
             if let Some(top) = stack.last_mut() {
                 if !top.parent_active || top.taken_any {
                     top.current = BranchState::Inactive;
@@ -362,21 +639,45 @@ pub fn prune_inactive_branches(
                             top.current = BranchState::Active;
                             top.taken_any = true;
                         }
-                        None => top.current = BranchState::UnknownKeep,
+                        None => {
+                            // Restore previously stripped `#if`/`#elif` directive lines so
+                            // tree-sitter receives balanced `#if/#elif/#else/#endif` instead
+                            // of emitting both `#elif` and `#else` bodies bare.
+                            if top.strip_directives {
+                                for (line_i, orig) in top.stripped_directive_lines.drain(..) {
+                                    if line_i < out_lines.len() {
+                                        out_lines[line_i] = orig;
+                                    }
+                                }
+                                top.strip_directives = false;
+                            }
+                            top.current = BranchState::UnknownKeep;
+                        }
                     }
                 }
-                strip = top.strip_directives;
-            }
-            out_lines.push(if strip {
-                String::new()
+                let strip = top.strip_directives;
+                if strip {
+                    for li in idx..span_end {
+                        top.stripped_directive_lines
+                            .push((out_lines.len(), raw_lines[li].to_string()));
+                        out_lines.push(String::new());
+                    }
+                } else {
+                    for li in idx..span_end {
+                        out_lines.push(raw_lines[li].to_string());
+                    }
+                }
             } else {
-                raw_line.to_string()
-            });
+                for li in idx..span_end {
+                    out_lines.push(raw_lines[li].to_string());
+                }
+            }
+            sync_directive_block_comment(idx, span_end, &mut in_block_comment);
+            idx = span_end;
             continue;
         }
 
-        if is_pp_directive(trimmed, "else") {
-            let mut strip = false;
+        if is_pp_directive(logical_trimmed, "else") {
             if let Some(top) = stack.last_mut() {
                 if !top.parent_active || top.taken_any {
                     top.current = BranchState::Inactive;
@@ -384,25 +685,45 @@ pub fn prune_inactive_branches(
                     top.current = BranchState::Active;
                     top.taken_any = true;
                 } else {
+                    if top.strip_directives {
+                        for (line_i, orig) in top.stripped_directive_lines.drain(..) {
+                            if line_i < out_lines.len() {
+                                out_lines[line_i] = orig;
+                            }
+                        }
+                        top.strip_directives = false;
+                    }
                     top.current = BranchState::UnknownKeep;
                 }
-                strip = top.strip_directives;
-            }
-            out_lines.push(if strip {
-                String::new()
+                let strip = top.strip_directives;
+                for li in idx..span_end {
+                    out_lines.push(if strip {
+                        String::new()
+                    } else {
+                        raw_lines[li].to_string()
+                    });
+                }
             } else {
-                raw_line.to_string()
-            });
+                for li in idx..span_end {
+                    out_lines.push(raw_lines[li].to_string());
+                }
+            }
+            sync_directive_block_comment(idx, span_end, &mut in_block_comment);
+            idx = span_end;
             continue;
         }
 
-        if is_pp_directive(trimmed, "endif") {
+        if is_pp_directive(logical_trimmed, "endif") {
             let strip = stack.pop().map(|f| f.strip_directives).unwrap_or(false);
-            out_lines.push(if strip {
-                String::new()
-            } else {
-                raw_line.to_string()
-            });
+            for li in idx..span_end {
+                out_lines.push(if strip {
+                    String::new()
+                } else {
+                    raw_lines[li].to_string()
+                });
+            }
+            sync_directive_block_comment(idx, span_end, &mut in_block_comment);
+            idx = span_end;
             continue;
         }
 
@@ -413,7 +734,7 @@ pub fn prune_inactive_branches(
 
         if cur_active {
             if !in_block_comment {
-                if let Some(rest) = strip_pp_directive(trimmed, "define") {
+                if let Some(rest) = strip_pp_directive(logical_trimmed, "define") {
                     let body = strip_inline_comment(rest).trim();
                     if !body.is_empty() {
                         let name_end = body
@@ -436,7 +757,7 @@ pub fn prune_inactive_branches(
                             undefs.remove(name);
                         }
                     }
-                } else if let Some(rest) = strip_pp_directive(trimmed, "undef") {
+                } else if let Some(rest) = strip_pp_directive(logical_trimmed, "undef") {
                     let ident = strip_inline_comment(rest).trim();
                     if is_ident(ident) {
                         live_defines.remove(ident);
@@ -444,12 +765,19 @@ pub fn prune_inactive_branches(
                     }
                 }
             }
-            update_paren_depth_safe(raw_line, &mut paren_depth, &mut in_block_comment);
-            out_lines.push(raw_line.to_string());
+            for li in idx..span_end {
+                update_paren_depth_safe(raw_lines[li], &mut paren_depth, &mut in_block_comment);
+                out_lines.push(raw_lines[li].to_string());
+            }
         } else {
-            pruned_lines += 1;
-            out_lines.push(String::new());
+            for li in idx..span_end {
+                let mut dummy = paren_depth;
+                update_paren_depth_safe(raw_lines[li], &mut dummy, &mut in_block_comment);
+                pruned_lines += 1;
+                out_lines.push(String::new());
+            }
         }
+        idx = span_end;
     }
 
     PruneResult {
@@ -502,6 +830,26 @@ fn update_paren_depth_safe(line: &str, paren_depth: &mut i32, in_block_comment: 
             *in_block_comment = true;
             i += 2;
             continue;
+        }
+        // Skip C++11 single-line raw string literals `R"delim(...)delim"`
+        if bytes[i] == b'R' && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+            if let Some(open_p) = line[i + 2..].find('(') {
+                let delim = &line[i + 2..i + 2 + open_p];
+                if delim.len() <= 16
+                    && !delim.contains(char::is_whitespace)
+                    && !delim.contains(')')
+                    && !delim.contains('\\')
+                {
+                    let end_pat = format!("){}\"", delim);
+                    let body_start = i + 2 + open_p + 1;
+                    if let Some(rel_end) = line[body_start..].find(&end_pat) {
+                        i = body_start + rel_end + end_pat.len();
+                        continue;
+                    } else {
+                        break;
+                    }
+                }
+            }
         }
         match bytes[i] {
             b'"' => in_str = true,
@@ -594,6 +942,74 @@ fn split_top_level<'a>(s: &'a str, op: &str) -> Option<(&'a str, &'a str)> {
             _ => {}
         }
         i += 1;
+    }
+    None
+}
+
+fn ends_with_line_cont(line: &str) -> bool {
+    line.trim_end_matches('\r').ends_with('\\')
+}
+
+fn strip_line_cont(line: &str) -> &str {
+    let s = line.trim_end_matches('\r');
+    s.strip_suffix('\\').unwrap_or(s)
+}
+
+fn split_top_level_single<'a>(s: &'a str, op: u8) -> Option<(&'a str, &'a str)> {
+    let bytes = s.as_bytes();
+    let mut depth = 0i32;
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b')' => depth += 1,
+            b'(' => depth = (depth - 1).max(0),
+            b if depth == 0 && b == op => {
+                // Skip `&&` or `||`
+                let prev_same = i > 0 && bytes[i - 1] == op;
+                let next_same = i + 1 < bytes.len() && bytes[i + 1] == op;
+                if !prev_same && !next_same {
+                    let lhs = s[..i].trim();
+                    let rhs = s[i + 1..].trim();
+                    if !lhs.is_empty() && !rhs.is_empty() {
+                        return Some((lhs, rhs));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_top_level_add_sub<'a>(s: &'a str, op: u8) -> Option<(&'a str, &'a str)> {
+    let bytes = s.as_bytes();
+    let mut depth = 0i32;
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b')' => depth += 1,
+            b'(' => depth = (depth - 1).max(0),
+            b if depth == 0 && b == op => {
+                let lhs = s[..i].trim();
+                let rhs = s[i + 1..].trim();
+                if lhs.is_empty() || rhs.is_empty() {
+                    continue;
+                }
+                // Do not split unary `+`/`-` after another operator (e.g. `10 + -5`)
+                let last_ch = lhs.as_bytes()[lhs.len() - 1];
+                if matches!(
+                    last_ch,
+                    b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'&' | b'|' | b'^' | b'~'
+                        | b'!' | b'=' | b'(' | b'?' | b':'
+                ) {
+                    continue;
+                }
+                return Some((lhs, rhs));
+            }
+            _ => {}
+        }
     }
     None
 }
@@ -776,5 +1192,49 @@ int after = 3;";
         assert!(res.pruned_source.contains("#elif 1"));
         assert!(res.pruned_source.contains("#endif"));
         assert!(res.pruned_source.contains("int after = 3;"));
+    }
+
+    #[test]
+    fn test_cyclic_macro_no_stack_overflow_and_rich_exprs() {
+        let mut defines = HashMap::new();
+        defines.insert("A".to_string(), Some("B".to_string()));
+        defines.insert("B".to_string(), Some("A".to_string()));
+        defines.insert("VER".to_string(), Some("0x0205".to_string()));
+        defines.insert("CONFIG_OFF".to_string(), Some("0".to_string()));
+        // Must terminate safely instead of overflowing stack
+        assert_eq!(eval_pp_int("A", &defines), None);
+        assert_eq!(eval_pp_expr("defined(MISSING) == 0", &defines, true), Some(true));
+        assert_eq!(eval_pp_expr("!IS_ENABLED(CONFIG_OFF)", &defines, true), Some(true));
+        assert_eq!(eval_pp_expr("(VER >> 8) >= 2", &defines, false), Some(true));
+
+        let consts = HashMap::new();
+        assert_eq!(eval_const_expr("10 + -5", &consts), Some(5));
+        assert_eq!(eval_const_expr("0b1010 | 0x05", &consts), Some(15));
+        assert_eq!(eval_const_expr("17 % 5", &consts), Some(2));
+    }
+
+    #[test]
+    fn test_if0_elif_unknown_else_and_line_continuations() {
+        let src = "\
+#if 0
+int dead_branch = 1;
+#elif UNKNOWN_PLAT
+int plat_branch = 2;
+#else
+int fallback_branch = 3;
+#endif
+#if 1 && \\
+    1
+int cont_ok = 4;
+#endif";
+        let defines = HashMap::new();
+        let res = prune_inactive_branches(src, &defines, false);
+        assert_eq!(res.pruned_source.split('\n').count(), src.split('\n').count());
+        assert!(!res.pruned_source.contains("dead_branch"));
+        assert!(res.pruned_source.contains("#if 0"), "Restored #if keeps directives balanced");
+        assert!(res.pruned_source.contains("#elif UNKNOWN_PLAT"));
+        assert!(res.pruned_source.contains("#else"));
+        assert!(res.pruned_source.contains("#endif"));
+        assert!(res.pruned_source.contains("int cont_ok = 4;"));
     }
 }

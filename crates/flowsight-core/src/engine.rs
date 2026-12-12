@@ -60,6 +60,12 @@ impl WorkspaceEngine {
         arch_bits_override: Option<u8>,
     ) -> (WorkspaceProjectModel, PathBuf, WorkspaceInitSummary) {
         let mut model = discover_project_model(workspace_root);
+        // Apply preferred_target BEFORE merging extra_roots so extra_roots augment the selected target
+        if let Some(pref) = preferred_target {
+            if let Some(idx) = model.targets.iter().position(|t| t.name == pref) {
+                model.active_target_index = idx;
+            }
+        }
         for extra in extra_roots {
             if !extra.is_dir() {
                 continue;
@@ -91,11 +97,6 @@ impl WorkspaceEngine {
             }
             model.all_source_files.extend(extra_model.all_source_files);
             model.all_header_files.extend(extra_model.all_header_files);
-        }
-        if let Some(pref) = preferred_target {
-            if let Some(idx) = model.targets.iter().position(|t| t.name == pref) {
-                model.active_target_index = idx;
-            }
         }
         if let Some(bits) = arch_bits_override {
             for t in &mut model.targets {
@@ -434,44 +435,42 @@ impl WorkspaceEngine {
                 indexed_files: cache_hit_count + to_parse_headers.len(),
                 total_files,
             });
-            let parsed_srcs: Vec<FileSymbolSummary> = if let Some(ref p) = pool {
-                p.install(|| {
-                    to_parse_sources
-                        .par_iter()
-                        .map(|(rel, abs, text, mt, sz, ch)| {
-                            parse_file_summary(
-                                rel,
-                                abs,
-                                text,
-                                *mt,
-                                *sz,
-                                *ch,
-                                &bfs_defines,
-                                strict_macros,
-                                &ext_consts,
-                                &ext_var_types,
-                            )
-                        })
+            let per_file_flags_by_key: HashMap<String, Vec<String>> = model
+                .active_target()
+                .map(|t| {
+                    t.per_file_flags
+                        .iter()
+                        .map(|(p, flags)| (path_dedup_key(p), flags.clone()))
                         .collect()
                 })
+                .unwrap_or_default();
+            let parse_one_source = |(rel, abs, text, mt, sz, ch): &(
+                String,
+                PathBuf,
+                String,
+                u128,
+                u64,
+                [u8; 32],
+            )| {
+                let tu_defs_owned = apply_per_file_flags(&bfs_defines, abs, &per_file_flags_by_key);
+                let eff_defs = tu_defs_owned.as_ref().unwrap_or(&bfs_defines);
+                parse_file_summary(
+                    rel,
+                    abs,
+                    text,
+                    *mt,
+                    *sz,
+                    *ch,
+                    eff_defs,
+                    strict_macros,
+                    &ext_consts,
+                    &ext_var_types,
+                )
+            };
+            let parsed_srcs: Vec<FileSymbolSummary> = if let Some(ref p) = pool {
+                p.install(|| to_parse_sources.par_iter().map(parse_one_source).collect())
             } else {
-                to_parse_sources
-                    .iter()
-                    .map(|(rel, abs, text, mt, sz, ch)| {
-                        parse_file_summary(
-                            rel,
-                            abs,
-                            text,
-                            *mt,
-                            *sz,
-                            *ch,
-                            &bfs_defines,
-                            strict_macros,
-                            &ext_consts,
-                            &ext_var_types,
-                        )
-                    })
-                    .collect()
+                to_parse_sources.iter().map(parse_one_source).collect()
             };
             for s in parsed_srcs {
                 summaries.insert(s.rel_file.clone(), s);
@@ -702,6 +701,19 @@ impl WorkspaceEngine {
             newly_indexed_headers.push((h_rel, h_sum));
         }
 
+        let per_file_flags_by_key: HashMap<String, Vec<String>> = self
+            .model
+            .active_target()
+            .map(|t| {
+                t.per_file_flags
+                    .iter()
+                    .map(|(p, flags)| (path_dedup_key(p), flags.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let tu_defs_owned = apply_per_file_flags(&effective_defines, &abs, &per_file_flags_by_key);
+        let parse_defs = tu_defs_owned.as_ref().unwrap_or(&effective_defines);
+
         let sum = parse_file_summary(
             &rel,
             &abs,
@@ -709,7 +721,7 @@ impl WorkspaceEngine {
             mtime_ns,
             file_size,
             chash,
-            &effective_defines,
+            parse_defs,
             strict_macros,
             &extra_consts,
             &extra_var_types,
@@ -717,7 +729,56 @@ impl WorkspaceEngine {
         let updated_symbols = sum.functions.len();
         let old_sum = self.summaries.insert(rel.clone(), sum.clone());
 
-        let patched = if newly_indexed_headers.is_empty() {
+        // When a header changes, re-parse dependent TUs/headers that include it (bounded to 128)
+        // so updated macros, structs, typedefs, and virtual methods propagate immediately!
+        let mut reparsed_dependents: Vec<(String, FileSymbolSummary)> = Vec::new();
+        if is_header_path(&rel) {
+            if is_config_header_name(&rel) {
+                merge_non_guard_defines(&mut effective_defines, &sum.all_defines);
+            }
+            for (k, v) in &sum.const_macros {
+                extra_consts.insert(k.clone(), *v);
+            }
+            for g in &sum.globals {
+                if !g.base_type.is_empty() {
+                    extra_var_types.insert(g.name.clone(), g.base_type.clone());
+                }
+            }
+            let dependents = collect_reverse_include_dependents(
+                &rel,
+                &self.graph.file_includes_resolved,
+                128,
+            );
+            for dep_rel in dependents {
+                let Some(dep_abs) = self.summaries.get(&dep_rel).map(|s| s.abs_path.clone()) else {
+                    continue;
+                };
+                let Some(dep_text) = read_text_auto(&dep_abs) else {
+                    continue;
+                };
+                let (dep_mt, dep_sz) = file_mtime_and_size(&dep_abs);
+                let dep_chash = blake3_bytes(dep_text.as_bytes());
+                let dep_tu_defs =
+                    apply_per_file_flags(&effective_defines, &dep_abs, &per_file_flags_by_key);
+                let dep_defs = dep_tu_defs.as_ref().unwrap_or(&effective_defines);
+                let dep_sum = parse_file_summary(
+                    &dep_rel,
+                    &dep_abs,
+                    &dep_text,
+                    dep_mt,
+                    dep_sz,
+                    dep_chash,
+                    dep_defs,
+                    strict_macros,
+                    &extra_consts,
+                    &extra_var_types,
+                );
+                self.summaries.insert(dep_rel.clone(), dep_sum.clone());
+                reparsed_dependents.push((dep_rel, dep_sum));
+            }
+        }
+
+        let patched = if newly_indexed_headers.is_empty() && reparsed_dependents.is_empty() {
             if let Some(ref prev) = old_sum {
                 self.graph
                     .try_patch_single_file(&rel, prev, &sum, &self.su_stacks, &self.summaries)
@@ -738,6 +799,10 @@ impl WorkspaceEngine {
             for (h_rel, h_sum) in newly_indexed_headers {
                 self.cache_writer
                     .schedule_dirty(&self.cache_dir, def_hash, h_rel, h_sum);
+            }
+            for (d_rel, d_sum) in reparsed_dependents {
+                self.cache_writer
+                    .schedule_dirty(&self.cache_dir, def_hash, d_rel, d_sum);
             }
             self.cache_writer
                 .schedule_dirty(&self.cache_dir, def_hash, rel, sum);
@@ -761,7 +826,11 @@ impl WorkspaceEngine {
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let is_hdr = matches!(ext.as_str(), "h" | "hpp" | "hh" | "hxx");
+        let is_hdr = crate::project_db::is_header_ext(&ext);
+        let is_src = crate::project_db::is_source_ext(&ext);
+        if !is_hdr && !is_src {
+            return Ok((0, 0));
+        }
         if let Some(target) = self.model.targets.get_mut(self.model.active_target_index) {
             if is_hdr {
                 if !target.headers.contains(&abs) {
@@ -816,6 +885,14 @@ impl WorkspaceEngine {
             .retain(|p| p != &abs && path_dedup_key(p) != del_key && to_workspace_rel(&self.model.root_dir, p) != rel);
         self.graph = SymbolGraph::build(&self.model, &self.summaries, &self.su_stacks);
         self.last_change_fast_patched = false;
+        let active_defines: Vec<(String, Option<String>)> = self
+            .model
+            .active_target()
+            .map(|t| t.defines.clone())
+            .unwrap_or_default();
+        let def_hash = hash_defines(&active_defines);
+        self.cache_writer
+            .schedule_delete(&self.cache_dir, def_hash, rel);
         Ok((self.graph.nodes.len(), started.elapsed().as_millis() as u64))
     }
 
@@ -1006,13 +1083,16 @@ impl WorkspaceEngine {
             .filter(|n| !n.is_external)
             .filter_map(|n| {
                 let low_name = n.name.to_ascii_lowercase();
+                let low_qual = n.qualified_name.to_ascii_lowercase();
                 if q.is_empty() {
                     Some((n, 0))
-                } else if low_name == q {
+                } else if low_name == q || low_qual == q {
                     Some((n, 100))
-                } else if low_name.starts_with(&q) {
+                } else if low_name.starts_with(&q) || low_qual.starts_with(&q) {
                     Some((n, 80))
-                } else if low_name.contains(&q) || n.file.to_ascii_lowercase().contains(&q) {
+                } else if low_qual.contains(&q) || low_name.contains(&q) {
+                    Some((n, 60))
+                } else if n.file.to_ascii_lowercase().contains(&q) {
                     Some((n, 40))
                 } else {
                     None
@@ -1038,18 +1118,35 @@ fn path_dedup_key(p: &Path) -> String {
 
 fn to_workspace_rel(root_dir: &Path, abs: &Path) -> String {
     if let Ok(sub) = abs.strip_prefix(root_dir) {
-        normalize_slash(sub)
-    } else {
-        normalize_slash(abs)
+        return normalize_slash(sub);
     }
+    let norm_root = normalize_slash(root_dir);
+    let norm_abs = normalize_slash(abs);
+    let prefix = format!("{}/", norm_root.trim_end_matches('/'));
+    #[cfg(windows)]
+    {
+        if norm_abs
+            .to_ascii_lowercase()
+            .starts_with(&prefix.to_ascii_lowercase())
+        {
+            return norm_abs[prefix.len()..].to_string();
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(rest) = norm_abs.strip_prefix(&prefix) {
+            return rest.to_string();
+        }
+    }
+    norm_abs
 }
 
 fn is_header_path(rel: &str) -> bool {
-    let low = rel.to_ascii_lowercase();
-    low.ends_with(".h")
-        || low.ends_with(".hpp")
-        || low.ends_with(".hh")
-        || low.ends_with(".hxx")
+    Path::new(rel)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(crate::project_db::is_header_ext)
+        .unwrap_or(false)
 }
 
 fn is_config_header_name(rel: &str) -> bool {
@@ -1058,7 +1155,78 @@ fn is_config_header_name(rel: &str) -> bool {
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    fname.contains("conf") || fname.contains("cfg")
+    fname.contains("conf")
+        || fname.contains("cfg")
+        || matches!(
+            fname.as_str(),
+            "lwipopts.h" | "board.h" | "platform.h" | "defs.h" | "features.h" | "version.h" | "autoconf.h"
+        )
+}
+
+fn apply_per_file_flags(
+    base_defines: &HashMap<String, Option<String>>,
+    abs_path: &Path,
+    per_file_flags_by_key: &HashMap<String, Vec<String>>,
+) -> Option<HashMap<String, Option<String>>> {
+    let flags = per_file_flags_by_key.get(&path_dedup_key(abs_path))?;
+    if flags.is_empty() {
+        return None;
+    }
+    let mut merged = base_defines.clone();
+    let mut changed = false;
+    for flag in flags {
+        if let Some(rest) = flag.strip_prefix("-D") {
+            changed = true;
+            if let Some((k, v)) = rest.split_once('=') {
+                merged.insert(k.trim().to_string(), Some(v.trim().to_string()));
+            } else {
+                merged.insert(rest.trim().to_string(), None);
+            }
+        } else if let Some(rest) = flag.strip_prefix("-U") {
+            changed = true;
+            merged.remove(rest.trim());
+        } else if let Some(inc_path) = flag.strip_prefix("-include=") {
+            if let Some(txt) = read_text_auto(Path::new(inc_path)) {
+                let (_, defs) = extract_active_includes(&txt, &merged, false, true);
+                merge_non_guard_defines(&mut merged, &defs);
+                changed = true;
+            }
+        }
+    }
+    if changed { Some(merged) } else { None }
+}
+
+fn collect_reverse_include_dependents(
+    changed_header_rel: &str,
+    inc_graph: &HashMap<String, Vec<String>>,
+    limit: usize,
+) -> Vec<String> {
+    let mut rev: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (file, incs) in inc_graph {
+        for inc in incs {
+            rev.entry(inc.as_str()).or_default().push(file.as_str());
+        }
+    }
+    let mut out = Vec::new();
+    let mut visited: HashSet<String> = HashSet::from([changed_header_rel.to_string()]);
+    let mut q: VecDeque<String> = VecDeque::from([changed_header_rel.to_string()]);
+    while let Some(cur) = q.pop_front() {
+        if out.len() >= limit {
+            break;
+        }
+        if let Some(parents) = rev.get(cur.as_str()) {
+            for &p in parents {
+                if visited.insert(p.to_string()) {
+                    out.push(p.to_string());
+                    q.push_back(p.to_string());
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 fn merge_non_guard_defines(
@@ -2714,5 +2882,190 @@ void dispatch_grand(core::GrandBase *g) {
             .edges
             .values()
             .any(|e| e.source == beta_boot && e.target == alpha_init));
+    }
+
+    #[test]
+    fn test_header_edit_invalidates_dependents_cpp_semantics_and_async_stack_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+
+        let cfg_h = root.join("src/my_cfg.h");
+        let app_cpp = root.join("src/app.cpp");
+
+        fs::write(&cfg_h, "#pragma once\n#define USE_FAST_PATH 1\n").unwrap();
+        fs::write(
+            &app_cpp,
+            r#"
+#include "my_cfg.h"
+
+namespace outer {
+namespace inner {
+template <typename T>
+void tmpl_helper(T x) {}
+
+struct Functor {
+    int operator()(int v) {
+        tmpl_helper<int>(v);
+        return v;
+    }
+};
+
+struct Worker {
+    int val;
+    Worker() : val(init_val()) {}
+    int init_val() { return 1; }
+};
+
+void fast_impl() {}
+void slow_impl() {}
+
+void task_worker(void *arg) {
+    char huge_task_buf[1024];
+    huge_task_buf[0] = 0;
+}
+
+void xTaskCreate(void (*fn)(void*), const char *name, int stk, void *arg, int prio, void *h) {}
+
+int connect(int fd, const void *addr, int len) { return 0; }
+
+void entry_boot() {
+#if USE_FAST_PATH
+    fast_impl();
+#else
+    slow_impl();
+#endif
+    tmpl_helper<int>(1);
+    xTaskCreate(task_worker, "w", 512, nullptr, 1, nullptr);
+    int fd = 0;
+    connect(fd, nullptr, 16);
+}
+}
+}
+"#,
+        )
+        .unwrap();
+
+        let storage = dir.path().join(".storage");
+        let (model, cache_dir, _) =
+            WorkspaceEngine::prepare_model(root, Some(&storage), None, None);
+        let (mut engine, _) = WorkspaceEngine::build_from_model(model, cache_dir, |_| {});
+
+        // 1. Nested namespace `outer::inner::entry_boot` + template call `tmpl_helper<int>` + operator() + ctor init list
+        let entry_id = engine
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.qualified_name == "outer::inner::entry_boot")
+            .expect("Nested namespace must be joined as outer::inner::entry_boot")
+            .id
+            .clone();
+        let tmpl_id = engine
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.name == "tmpl_helper")
+            .expect("tmpl_helper parsed")
+            .id
+            .clone();
+        let fast_id = engine
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.name == "fast_impl")
+            .unwrap()
+            .id
+            .clone();
+        let slow_id = engine
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.name == "slow_impl")
+            .unwrap()
+            .id
+            .clone();
+        assert!(engine
+            .graph
+            .edges
+            .values()
+            .any(|e| e.source == entry_id && e.target == tmpl_id));
+        assert!(engine
+            .graph
+            .edges
+            .values()
+            .any(|e| e.source == entry_id && e.target == fast_id));
+        assert!(!engine
+            .graph
+            .edges
+            .values()
+            .any(|e| e.source == entry_id && e.target == slow_id));
+
+        // operator() parsed and calls tmpl_helper
+        let op_node = engine
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.name.contains("operator"))
+            .expect("operator() must be parsed");
+        assert!(engine
+            .graph
+            .edges
+            .values()
+            .any(|e| e.source == op_node.id && e.target == tmpl_id));
+
+        // Constructor initializer list `Worker() : val(init_val()) {}` calls init_val
+        let ctor_node = engine
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.name == "Worker")
+            .expect("Worker ctor parsed");
+        let init_val_node = engine
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.name == "init_val")
+            .expect("init_val parsed");
+        assert!(engine
+            .graph
+            .edges
+            .values()
+            .any(|e| e.source == ctor_node.id && e.target == init_val_node.id));
+
+        // 3-arg POSIX connect() must NOT synthesize fake Qt signal nodes
+        assert!(
+            !engine.graph.nodes.keys().any(|k| k.starts_with("virt:qt_sig:")),
+            "POSIX 3-arg connect() must not be misclassified as Qt connect()"
+        );
+
+        // 2. Async task stack isolation: entry_boot WCS must NOT include task_worker's 1024B stack
+        let chain = engine
+            .get_feature_chain(&entry_id, 5, &HashMap::new(), None)
+            .expect("feature chain built");
+        assert!(
+            chain.stack_metrics.max_stack_bytes < 512,
+            "Spawned xTaskCreate worker stack (1024B) must not be summed onto caller stack; got {}B",
+            chain.stack_metrics.max_stack_bytes
+        );
+
+        // 3. Header edit invalidation: flip USE_FAST_PATH 1 -> 0 in my_cfg.h and verify app.cpp reparses!
+        fs::write(&cfg_h, "#pragma once\n#define USE_FAST_PATH 0\n").unwrap();
+        engine.did_change_file(&cfg_h.to_string_lossy(), None).unwrap();
+        assert!(
+            engine
+                .graph
+                .edges
+                .values()
+                .any(|e| e.source == entry_id && e.target == slow_id),
+            "Editing my_cfg.h must reparse dependent app.cpp so entry_boot now calls slow_impl()"
+        );
+        assert!(
+            !engine
+                .graph
+                .edges
+                .values()
+                .any(|e| e.source == entry_id && e.target == fast_id),
+            "Old fast_impl() branch must be pruned after my_cfg.h edit"
+        );
     }
 }

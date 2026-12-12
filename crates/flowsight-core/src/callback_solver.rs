@@ -465,7 +465,10 @@ where
     // ------------------------------------------------------------------------
     // 4. Trigger Stitching: Resolve indirect / function-pointer call sites
     // ------------------------------------------------------------------------
-    for (caller_id, func) in func_map {
+    let mut sorted_func_entries: Vec<(&String, &&FuncSummary)> = func_map.iter().collect();
+    sorted_func_entries.sort_by(|a, b| a.0.cmp(b.0));
+
+    for (caller_id, func) in sorted_func_entries {
         for ic in &func.indirect_calls {
             let mut bindings: Vec<CallbackBinding> = Vec::new();
             if let Some(p_idx) = ic.callee_param_index {
@@ -477,8 +480,14 @@ where
                 for slot in &ic.slot_keys {
                     if let Some(bs) = slot_values.get(slot) {
                         if !bs.is_empty() {
-                            if matches!(slot, SlotKey::FieldOnly(_)) && bs.len() > 6 {
-                                continue;
+                            if let SlotKey::FieldOnly(ref fname) = slot {
+                                let is_generic = matches!(
+                                    fname.as_str(),
+                                    "init" | "deinit" | "open" | "close" | "read" | "write" | "run" | "start" | "stop" | "reset"
+                                );
+                                if bs.len() > 6 || (is_generic && bs.len() > 3) {
+                                    continue;
+                                }
                             }
                             bindings.extend(bs.iter().cloned());
                             break;
@@ -904,29 +913,66 @@ fn handle_async_registration_primitive<F, V, E>(
         return;
     }
 
-    // Linux tasklet / kthread / pthread / RTOS thread tasks
+    // Linux tasklet / kthread / pthread / RTOS thread & timer tasks
     let task_spec: Option<(usize, Option<usize>, usize, &str)> = match cname {
         // (fn_arg_idx, stack_arg_idx, stack_multiplier_bytes, label)
         "xTaskCreate" | "xTaskCreateStatic" => Some((0, Some(2), 4, "FreeRTOS Task")),
         "xTaskCreatePinnedToCore" => Some((0, Some(2), 1, "ESP-IDF Task")),
+        "xTimerCreate" => Some((4, None, 1, "FreeRTOS Timer")),
         "rt_thread_create" => Some((1, Some(3), 1, "RT-Thread")),
         "rt_thread_init" => Some((2, Some(4), 1, "RT-Thread Static")),
+        "rt_timer_create" | "rt_timer_init" => Some((1, None, 1, "RT-Thread Timer")),
         "usb_osal_thread_create" => Some((1, Some(2), 1, "OSAL Thread")),
         "tx_thread_create" => Some((2, Some(5), 1, "ThreadX Task")),
         "osThreadNew" => Some((0, None, 1, "CMSIS-RTOS2 Task")),
+        "osTimerNew" => Some((0, None, 1, "CMSIS-RTOS2 Timer")),
         "k_thread_create" => Some((3, Some(2), 1, "Zephyr Thread")),
+        "k_work_init" | "k_work_init_delayable" => Some((1, None, 1, "Zephyr Work")),
         "kthread_run" | "kthread_create" => Some((0, None, 1, "Linux kthread")),
         "tasklet_init" => Some((1, None, 1, "Linux Tasklet")),
         "pthread_create" => Some((2, None, 1, "POSIX Thread")),
+        "CreateThread" => Some((2, Some(1), 1, "Win32 Thread")),
+        "signal" => Some((1, None, 1, "POSIX Signal")),
+        "qsort" => Some((3, None, 1, "qsort Comparator")),
+        "async" | "thread" | "jthread" => Some((0, None, 1, "C++ Async/Thread")),
         _ => None,
     };
 
     if let Some((fn_idx, stk_idx, mul, kind_lbl)) = task_spec {
+        // Support C++ lambda passed to `std::async` / `std::thread`
+        if let Some(arg) = call.args.get(fn_idx) {
+            if arg.is_lambda && !arg.lambda_calls.is_empty() {
+                for lc in &arg.lambda_calls {
+                    if let Some(tid) = resolve_callee(
+                        &func.rel_file,
+                        &lc.callee,
+                        lc.qualifier.as_deref(),
+                        func.class_name.as_deref(),
+                    ) {
+                        push_edge(SolvedCallbackEdge {
+                            source_id: caller_id.to_string(),
+                            target_id: tid,
+                            kind: EdgeKind::AsyncCallback,
+                            relation_type: EdgeRelationType::InvokeCb,
+                            label: format!("异步 Lambda [{}]", kind_lbl),
+                            registered_at: Some(format!("{}:{} ({})", func.rel_file, call.line, cname)),
+                            call_site_line: Some(lc.line),
+                            call_site_file: Some(func.rel_file.clone()),
+                            call_site_expr: Some(call.expr.clone()),
+                            conditions: call.conditions.clone(),
+                        });
+                    }
+                }
+            }
+        }
         if let Some(fn_name) = call.args.get(fn_idx).and_then(|a| a.ident.as_deref()) {
             if let Some(tid) = resolve_callee(&func.rel_file, fn_name, None, None) {
                 if let Some(si) = stk_idx {
                     if let Some(stk_raw) = call.args.get(si).map(|a| a.raw_text.trim()) {
-                        if let Ok(val) = stk_raw.parse::<u32>() {
+                        let empty_consts = HashMap::new();
+                        if let Some(val) = crate::preprocessor::eval_const_expr(stk_raw, &empty_consts)
+                            .and_then(|v| u32::try_from(v).ok())
+                        {
                             rtos_task_stacks.insert(tid.clone(), val.saturating_mul(mul as u32));
                         }
                     }
@@ -963,16 +1009,31 @@ pub fn is_known_async_primitive(name: &str) -> bool {
             | "xTaskCreate"
             | "xTaskCreateStatic"
             | "xTaskCreatePinnedToCore"
+            | "xTimerCreate"
             | "rt_thread_create"
             | "rt_thread_init"
+            | "rt_timer_create"
+            | "rt_timer_init"
             | "usb_osal_thread_create"
             | "tx_thread_create"
             | "osThreadNew"
+            | "osTimerNew"
             | "k_thread_create"
+            | "k_work_init"
+            | "k_work_init_delayable"
             | "kthread_run"
             | "kthread_create"
             | "tasklet_init"
             | "pthread_create"
+            | "CreateThread"
+            | "signal"
+            | "qsort"
+            | "connect"
+            | "singleShot"
+            | "invokeMethod"
+            | "async"
+            | "thread"
+            | "jthread"
     )
 }
 
@@ -1056,11 +1117,19 @@ fn parse_qt4_macro_method(raw: &str, macro_name: &str) -> Option<String> {
 }
 
 fn parse_qt5_member_ptr(raw: &str) -> Option<(String, String)> {
-    let stripped = raw.trim().strip_prefix('&')?.trim();
-    let (cls_part, method_part) = stripped.rsplit_once("::")?;
+    let t = raw.trim();
+    // Support `&Cls::method`, `QOverload<int>::of(&Cls::method)`, `qOverload<int>(&Cls::method)`,
+    // `static_cast<void(Cls::*)(int)>(&Cls::method)`
+    let amp_idx = t.rfind('&')?;
+    let after = t[amp_idx + 1..].trim();
+    let end = after
+        .find(|c: char| c == ')' || c == ',' || c.is_whitespace())
+        .unwrap_or(after.len());
+    let candidate = after[..end].trim();
+    let (cls_part, method_part) = candidate.rsplit_once("::")?;
     let cls = cls_part.trim();
     let m = method_part.trim();
-    if !cls.is_empty() && !m.is_empty() {
+    if !cls.is_empty() && !m.is_empty() && m.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         Some((cls.to_string(), m.to_string()))
     } else {
         None
@@ -1110,6 +1179,85 @@ fn solve_qt_signal_slots<F, V, E>(
 
     for (caller_id, func) in sorted_funcs {
         for call in &func.direct_calls {
+            // Handle `QTimer::singleShot(ms, receiver, &R::slot / lambda)` and `QMetaObject::invokeMethod(obj, "slot" / lambda)`
+            if matches!(call.callee.as_str(), "singleShot" | "invokeMethod") && call.args.len() >= 2 {
+                for arg in &call.args {
+                    if arg.is_lambda {
+                        for lc in &arg.lambda_calls {
+                            let eff_q = lc.qualifier.clone().or_else(|| {
+                                lc.receiver_var.as_deref().and_then(|rv| {
+                                    infer_expr_var_type(rv, func, type_map, all_bases)
+                                })
+                            });
+                            if let Some(tid) = resolve_callee(
+                                &func.rel_file,
+                                &lc.callee,
+                                eff_q.as_deref(),
+                                func.class_name.as_deref(),
+                            ) {
+                                push_edge(SolvedCallbackEdge {
+                                    source_id: caller_id.clone(),
+                                    target_id: tid,
+                                    kind: EdgeKind::AsyncCallback,
+                                    relation_type: EdgeRelationType::InvokeCb,
+                                    label: format!("Qt {} -> lambda ({})", call.callee, lc.callee),
+                                    registered_at: Some(format!("{}:{} ({})", func.rel_file, call.line, func.name)),
+                                    call_site_line: Some(lc.line),
+                                    call_site_file: Some(func.rel_file.clone()),
+                                    call_site_expr: Some(call.expr.clone()),
+                                    conditions: call.conditions.clone(),
+                                });
+                            }
+                        }
+                    } else if let Some((cls, m)) = parse_qt5_member_ptr(&arg.raw_text) {
+                        if let Some(tid) = resolve_callee(
+                            &func.rel_file,
+                            &m,
+                            Some(cls.as_str()),
+                            func.class_name.as_deref(),
+                        ) {
+                            push_edge(SolvedCallbackEdge {
+                                source_id: caller_id.clone(),
+                                target_id: tid,
+                                kind: EdgeKind::AsyncCallback,
+                                relation_type: EdgeRelationType::InvokeCb,
+                                label: format!("Qt {} -> {}::{}", call.callee, cls, m),
+                                registered_at: Some(format!("{}:{} ({})", func.rel_file, call.line, func.name)),
+                                call_site_line: Some(call.line),
+                                call_site_file: Some(func.rel_file.clone()),
+                                call_site_expr: Some(call.expr.clone()),
+                                conditions: call.conditions.clone(),
+                            });
+                        }
+                    } else if call.callee == "invokeMethod" && arg.index == 1 && arg.raw_text.starts_with('"') && arg.raw_text.ends_with('"') {
+                        let slot_name = arg.raw_text.trim_matches('"').trim();
+                        let obj_ty = infer_expr_var_type(&call.args[0].raw_text, func, type_map, all_bases);
+                        if !slot_name.is_empty() {
+                            if let Some(tid) = resolve_callee(
+                                &func.rel_file,
+                                slot_name,
+                                obj_ty.as_deref(),
+                                func.class_name.as_deref(),
+                            ) {
+                                push_edge(SolvedCallbackEdge {
+                                    source_id: caller_id.clone(),
+                                    target_id: tid,
+                                    kind: EdgeKind::AsyncCallback,
+                                    relation_type: EdgeRelationType::InvokeCb,
+                                    label: format!("QMetaObject::invokeMethod({})", slot_name),
+                                    registered_at: Some(format!("{}:{} ({})", func.rel_file, call.line, func.name)),
+                                    call_site_line: Some(call.line),
+                                    call_site_file: Some(func.rel_file.clone()),
+                                    call_site_expr: Some(call.expr.clone()),
+                                    conditions: call.conditions.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
             if call.callee != "connect" || call.args.len() < 3 {
                 continue;
             }
@@ -1120,6 +1268,13 @@ fn solve_qt_signal_slots<F, V, E>(
             } else {
                 (None, &call.args[2])
             };
+
+            // Guard against 3-arg POSIX socket `connect(fd, (struct sockaddr *)&addr, sizeof(addr))`
+            let sig_looks_qt = parse_qt5_member_ptr(&signal_arg.raw_text).is_some()
+                || parse_qt4_macro_method(&signal_arg.raw_text, "SIGNAL").is_some();
+            if call.args.len() == 3 && !sig_looks_qt && !slot_arg.is_lambda {
+                continue;
+            }
 
             let inferred_sender_ty = infer_expr_var_type(
                 &sender_arg.raw_text,

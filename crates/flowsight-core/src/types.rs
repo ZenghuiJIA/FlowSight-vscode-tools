@@ -273,6 +273,8 @@ pub struct TypeFieldSummary {
     pub is_ptr: bool,
     pub is_fn_ptr: bool,
     pub array_dims: Vec<String>,
+    #[serde(default)]
+    pub bitfield_bits: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -317,6 +319,14 @@ pub struct TypeDefSummary {
     pub methods: Vec<MethodDeclSummary>,
     pub base_classes: Vec<String>,
     pub is_ptr_alias: bool,
+    #[serde(default)]
+    pub rel_file: String,
+    #[serde(default)]
+    pub line_start: usize,
+    #[serde(default)]
+    pub is_packed: bool,
+    #[serde(default)]
+    pub pack_align: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -555,6 +565,14 @@ pub struct TypeLayoutDto {
     pub align_bytes: u32,
     pub tail_padding_bytes: u32,
     pub arch_bits: u8,
+    #[serde(default)]
+    pub file: String,
+    #[serde(default)]
+    pub abs_path: String,
+    #[serde(default)]
+    pub line: usize,
+    #[serde(default)]
+    pub is_packed: bool,
     pub base_classes: Vec<String>,
     pub derived_classes: Vec<String>,
     pub fields: Vec<TypeFieldLayoutDto>,

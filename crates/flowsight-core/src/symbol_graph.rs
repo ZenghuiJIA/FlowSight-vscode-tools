@@ -255,7 +255,17 @@ impl SymbolGraph {
         let transitive_cache: std::cell::RefCell<HashMap<String, HashSet<String>>> =
             std::cell::RefCell::new(HashMap::new());
         let resolve_cache: std::cell::RefCell<
-            HashMap<(String, String, Option<String>, Option<String>), Option<String>>,
+            HashMap<
+                (
+                    String,
+                    String,
+                    Option<String>,
+                    Option<String>,
+                    Option<usize>,
+                    Vec<Option<String>>,
+                ),
+                Option<String>,
+            >,
         > = std::cell::RefCell::new(HashMap::new());
 
         let resolve_callee_ctx = |caller_file: &str,
@@ -358,11 +368,11 @@ impl SymbolGraph {
                 callee_name.to_string(),
                 qualifier.map(|s| s.to_string()),
                 caller_class.map(|s| s.to_string()),
+                call_arity,
+                arg_types.to_vec(),
             );
-            if call_arity.is_none() {
-                if let Some(cached) = resolve_cache.borrow().get(&cache_key) {
-                    return cached.clone();
-                }
+            if let Some(cached) = resolve_cache.borrow().get(&cache_key) {
+                return cached.clone();
             }
 
             let computed = (|| -> Option<String> {
@@ -517,21 +527,25 @@ impl SymbolGraph {
                             .file_stem()
                             .and_then(|s| s.to_str())
                             .unwrap_or("");
+                        let mut stem_bonus = 0i32;
+                        let mut decl_stem_bonus = 0i32;
                         for inc_h in included_headers.iter() {
-                            if let Some(decls) = header_decls.get(inc_h) {
-                                if decls.contains(callee_name) {
-                                    score += 60;
-                                    break;
-                                }
-                            }
                             let h_stem = Path::new(inc_h)
                                 .file_stem()
                                 .and_then(|s| s.to_str())
                                 .unwrap_or("");
-                            if !cand_stem.is_empty() && h_stem == cand_stem {
-                                score += 45;
+                            let same_stem = !cand_stem.is_empty()
+                                && h_stem.eq_ignore_ascii_case(cand_stem);
+                            if same_stem || *inc_h == fm.rel_file {
+                                stem_bonus = stem_bonus.max(45);
+                                if let Some(decls) = header_decls.get(inc_h) {
+                                    if decls.contains(callee_name) {
+                                        decl_stem_bonus = 60;
+                                    }
+                                }
                             }
                         }
+                        score += stem_bonus + decl_stem_bonus;
                         score += (dir_lcp_depth(caller_file, &fm.rel_file) as i32) * 15;
                         (sid, score)
                     })
@@ -541,9 +555,7 @@ impl SymbolGraph {
                 scored.first().map(|(id, _)| (*id).clone())
             })();
 
-            if call_arity.is_none() {
-                resolve_cache.borrow_mut().insert(cache_key, computed.clone());
-            }
+            resolve_cache.borrow_mut().insert(cache_key, computed.clone());
             computed
         };
 
@@ -1055,6 +1067,7 @@ impl SymbolGraph {
             return false;
         }
         if old_sum.includes != new_sum.includes
+            || old_sum.using_namespaces != new_sum.using_namespaces
             || old_sum.const_macros != new_sum.const_macros
             || old_sum.macro_call_bodies != new_sum.macro_call_bodies
             || old_sum.type_defs != new_sum.type_defs
@@ -1103,6 +1116,7 @@ impl SymbolGraph {
             if old_f.name != new_f.name
                 || old_f.qualified_name != new_f.qualified_name
                 || old_f.class_name != new_f.class_name
+                || old_f.return_type != new_f.return_type
                 || old_f.is_static != new_f.is_static
                 || old_f.is_weak != new_f.is_weak
                 || old_f.is_isr != new_f.is_isr
@@ -1110,6 +1124,8 @@ impl SymbolGraph {
                 || old_f.is_override != new_f.is_override
                 || old_f.is_final != new_f.is_final
                 || old_f.is_const_method != new_f.is_const_method
+                || old_f.is_signal != new_f.is_signal
+                || old_f.is_slot != new_f.is_slot
                 || old_f.param_type_sig != new_f.param_type_sig
                 || old_f.initcall_kind != new_f.initcall_kind
                 || old_f.params != new_f.params
@@ -1117,7 +1133,19 @@ impl SymbolGraph {
                 || old_f.slot_writes != new_f.slot_writes
                 || old_f.slot_copies != new_f.slot_copies
                 || old_f.param_forwards != new_f.param_forwards
+                || old_f.direct_calls.iter().any(|c| c.is_emit || c.receiver_call.is_some())
+                || new_f.direct_calls.iter().any(|c| c.is_emit || c.receiver_call.is_some())
             {
+                return false;
+            }
+            // Fall back to full build if any direct call involves overloaded/virtual/macro-expanded targets
+            // so overload scoring, virtual dispatch, and macro penetration stay 100% consistent.
+            if new_f.direct_calls.iter().any(|c| {
+                self.name_to_ids
+                    .get(&c.callee)
+                    .map(|ids| ids.len() > 1)
+                    .unwrap_or(false)
+            }) {
                 return false;
             }
             if extract_callback_relevant_calls(&old_f.direct_calls, &self.name_to_ids)
@@ -1141,7 +1169,52 @@ impl SymbolGraph {
 
         for sid in &sorted_sids {
             let f = new_fns[sid];
-            self.func_meta.insert(sid.clone(), f.clone());
+            let mut merged_f = f.clone();
+            // Preserve header/base-class backfilled C++/Qt attributes
+            if let Some(prev_f) = self.func_meta.get(sid) {
+                merged_f.is_virtual |= prev_f.is_virtual;
+                merged_f.is_override |= prev_f.is_override;
+                merged_f.is_final |= prev_f.is_final;
+                merged_f.is_signal |= prev_f.is_signal;
+                merged_f.is_slot |= prev_f.is_slot;
+                // Update global_readers / global_writers indexes incrementally
+                for old_r in &prev_f.reads_globals {
+                    if let Some(list) = self.global_readers.get_mut(old_r) {
+                        list.retain(|x| x != sid);
+                    }
+                }
+                for old_w in &prev_f.writes_globals {
+                    if let Some(list) = self.global_writers.get_mut(old_w) {
+                        list.retain(|x| x != sid);
+                    }
+                }
+                for old_l in &prev_f.local_decls {
+                    if let Some(list) = self.type_users.get_mut(&old_l.base_type) {
+                        list.retain(|x| x != sid);
+                    }
+                }
+            }
+            for new_r in &merged_f.reads_globals {
+                let list = self.global_readers.entry(new_r.clone()).or_default();
+                if !list.contains(sid) {
+                    list.push(sid.clone());
+                }
+            }
+            for new_w in &merged_f.writes_globals {
+                let list = self.global_writers.entry(new_w.clone()).or_default();
+                if !list.contains(sid) {
+                    list.push(sid.clone());
+                }
+            }
+            for new_l in &merged_f.local_decls {
+                if self.type_map.contains_key(&new_l.base_type) {
+                    let list = self.type_users.entry(new_l.base_type.clone()).or_default();
+                    if !list.contains(sid) {
+                        list.push(sid.clone());
+                    }
+                }
+            }
+            self.func_meta.insert(sid.clone(), merged_f);
 
             let (local_vars, mut stack_bytes, stack_warnings) = compute_func_stack(
                 f,
@@ -1543,21 +1616,25 @@ impl SymbolGraph {
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or("");
+                let mut stem_bonus = 0i32;
+                let mut decl_stem_bonus = 0i32;
                 for inc_h in included_headers.iter() {
-                    if let Some(decls) = self.header_decls.get(inc_h) {
-                        if decls.contains(callee_name) {
-                            score += 60;
-                            break;
-                        }
-                    }
                     let h_stem = Path::new(inc_h)
                         .file_stem()
                         .and_then(|s| s.to_str())
                         .unwrap_or("");
-                    if !cand_stem.is_empty() && h_stem == cand_stem {
-                        score += 45;
+                    let same_stem =
+                        !cand_stem.is_empty() && h_stem.eq_ignore_ascii_case(cand_stem);
+                    if same_stem || *inc_h == fm.rel_file {
+                        stem_bonus = stem_bonus.max(45);
+                        if let Some(decls) = self.header_decls.get(inc_h) {
+                            if decls.contains(callee_name) {
+                                decl_stem_bonus = 60;
+                            }
+                        }
                     }
                 }
+                score += stem_bonus + decl_stem_bonus;
                 score += (dir_lcp_depth(caller_file, &fm.rel_file) as i32) * 15;
                 (sid, score)
             })
@@ -1610,12 +1687,17 @@ impl SymbolGraph {
         readers.sort_by(|a, b| a.name.cmp(&b.name));
         readers.dedup_by(|a, b| a.id == b.id);
 
+        let is_atomic_type = g.type_str.contains("atomic")
+            || g.type_str.contains("_Atomic")
+            || g.base_type.starts_with("atomic_");
         let isr_writer = writers.iter().find(|w| w.is_isr || w.is_callback);
         let normal_writer = writers.iter().find(|w| !w.is_isr && !w.is_callback);
         let isr_reader = readers.iter().find(|r| r.is_isr || r.is_callback);
         let normal_reader = readers.iter().find(|r| !r.is_isr && !r.is_callback);
 
-        let (has_cross_context_race, race_summary) = if let (Some(iw), Some(nr)) = (isr_writer, normal_reader) {
+        let (has_cross_context_race, race_summary) = if is_atomic_type {
+            (false, None)
+        } else if let (Some(iw), Some(nr)) = (isr_writer, normal_reader) {
             (
                 true,
                 Some(format!(
@@ -1637,6 +1719,16 @@ impl SymbolGraph {
                 Some(format!(
                     "中断/回调 {}() 与 {}() 同时写入，存在竞态写覆盖风险",
                     iw.name, nw.name
+                )),
+            )
+        } else if writers.len() >= 2 && writers.iter().any(|w| w.file != writers[0].file) {
+            (
+                true,
+                Some(format!(
+                    "跨模块多处写入（{}() / {}() 等 {} 处），多线程/任务场景请确认互斥锁保护",
+                    writers[0].name,
+                    writers[1].name,
+                    writers.len()
                 )),
             )
         } else {
@@ -1661,6 +1753,9 @@ impl SymbolGraph {
 
     pub fn inspect_type_layout(&self, name: &str) -> Option<TypeLayoutDto> {
         let mut layout = compute_struct_layout(name, self.arch_bits, &self.type_map, &self.const_map)?;
+        if !layout.file.is_empty() {
+            layout.abs_path = normalize_slash(&self.root_dir.join(&layout.file));
+        }
         if let Some(derived) = self.derived_classes_map.get(&layout.name) {
             layout.derived_classes = derived.clone();
         }
@@ -2430,14 +2525,37 @@ impl SymbolGraph {
 
     pub fn to_rel_path(&self, abs_or_rel: &str) -> String {
         let p = Path::new(abs_or_rel);
-        if let Ok(canon) = std::fs::canonicalize(p) {
-            if let Ok(sub) = canon.strip_prefix(&self.root_dir) {
-                return normalize_slash(sub);
+        let abs_candidate = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            self.root_dir.join(p)
+        };
+        let norm_root = normalize_slash(&self.root_dir);
+        let root_prefix = format!("{}/", norm_root.trim_end_matches('/'));
+        let strip_norm = |path: &Path| -> Option<String> {
+            let ns = normalize_slash(path);
+            #[cfg(windows)]
+            {
+                if ns.to_ascii_lowercase().starts_with(&root_prefix.to_ascii_lowercase()) {
+                    return Some(ns[root_prefix.len()..].to_string());
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                if let Some(rest) = ns.strip_prefix(&root_prefix) {
+                    return Some(rest.to_string());
+                }
+            }
+            None
+        };
+        if let Ok(canon) = std::fs::canonicalize(&abs_candidate) {
+            if let Some(rel) = strip_norm(&canon) {
+                return rel;
             }
             return normalize_slash(&canon);
         }
-        if let Ok(sub) = p.strip_prefix(&self.root_dir) {
-            return normalize_slash(sub);
+        if let Some(rel) = strip_norm(&abs_candidate) {
+            return rel;
         }
         normalize_slash(p)
     }
@@ -2721,12 +2839,21 @@ fn extract_callback_relevant_calls<'a>(
     calls
         .iter()
         .filter(|c| {
-            is_known_async_primitive(&c.callee)
+            c.is_emit
+                || is_known_async_primitive(&c.callee)
                 || is_async_trigger_primitive(&c.callee)
+                || matches!(
+                    c.callee.as_str(),
+                    "connect" | "singleShot" | "invokeMethod" | "bind" | "thread" | "jthread" | "async"
+                )
                 || c.args.iter().any(|arg| {
-                    let cand = arg.ident.as_deref().or(arg.address_of_ident.as_deref());
-                    cand.map(|ident| ident != c.callee && name_to_ids.contains_key(ident))
-                        .unwrap_or(false)
+                    arg.is_lambda
+                        || arg
+                            .ident
+                            .as_deref()
+                            .or(arg.address_of_ident.as_deref())
+                            .map(|ident| ident != c.callee && name_to_ids.contains_key(ident))
+                            .unwrap_or(false)
                 })
         })
         .collect()
@@ -2752,6 +2879,17 @@ fn lexical_join_norm(base: &Path, rel: &str) -> String {
     }
 }
 
+fn path_lookup_key(s: &str) -> String {
+    #[cfg(windows)]
+    {
+        s.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        s.to_string()
+    }
+}
+
 fn resolve_include_graph(
     model: &WorkspaceProjectModel,
     summaries: &HashMap<String, FileSymbolSummary>,
@@ -2759,11 +2897,11 @@ fn resolve_include_graph(
     let mut header_by_base: HashMap<String, Vec<String>> = HashMap::new();
     let mut abs_str_to_rel: HashMap<String, String> = HashMap::with_capacity(summaries.len());
     for (rel, sum) in summaries {
-        abs_str_to_rel.insert(normalize_slash(&sum.abs_path), rel.clone());
+        abs_str_to_rel.insert(path_lookup_key(&normalize_slash(&sum.abs_path)), rel.clone());
         if sum.is_header {
             if let Some(base) = Path::new(rel).file_name().and_then(|s| s.to_str()) {
                 header_by_base
-                    .entry(base.to_string())
+                    .entry(path_lookup_key(base))
                     .or_default()
                     .push(rel.clone());
             }
@@ -2782,14 +2920,14 @@ fn resolve_include_graph(
         for inc in &sum.includes {
             let mut found: Option<String> = None;
             if let Some(cd) = cur_dir {
-                let key = lexical_join_norm(cd, inc);
+                let key = path_lookup_key(&lexical_join_norm(cd, inc));
                 if let Some(r) = abs_str_to_rel.get(&key) {
                     found = Some(r.clone());
                 }
             }
             if found.is_none() {
                 for idir in &inc_dirs {
-                    let key = lexical_join_norm(idir, inc);
+                    let key = path_lookup_key(&lexical_join_norm(idir, inc));
                     if let Some(r) = abs_str_to_rel.get(&key) {
                         found = Some(r.clone());
                         break;
@@ -2800,7 +2938,7 @@ fn resolve_include_graph(
                 if summaries.contains_key(inc) {
                     found = Some(inc.clone());
                 } else if let Some(base) = Path::new(inc).file_name().and_then(|s| s.to_str()) {
-                    if let Some(cands) = header_by_base.get(base) {
+                    if let Some(cands) = header_by_base.get(&path_lookup_key(base)) {
                         if let Some(best) = cands
                             .iter()
                             .max_by_key(|c| dir_lcp_depth(rel, c))
@@ -2828,7 +2966,7 @@ fn collect_transitive_headers(
     let mut visited = HashSet::new();
     let mut q = VecDeque::from([start_file.to_string()]);
     while let Some(curr) = q.pop_front() {
-        if visited.len() >= 64 {
+        if visited.len() >= 256 {
             break;
         }
         if let Some(children) = inc_graph.get(&curr) {
@@ -3083,6 +3221,14 @@ fn is_boundary_external_api(name: &str, domain: DomainProfile) -> bool {
                 || low.starts_with("nvic_")
                 || low.starts_with("usb_dc_")
                 || low.starts_with("usb_hc_")
+                || low.starts_with("esp_")
+                || low.starts_with("nrfx_")
+                || low.starts_with("nrf_")
+                || low.starts_with("k_")
+                || low.starts_with("gpio_")
+                || low.starts_with("spi_")
+                || low.starts_with("i2c_")
+                || low.starts_with("uart_")
         }
         DomainProfile::LinuxKernel => {
             low.starts_with("i2c_")
@@ -3100,7 +3246,12 @@ fn is_boundary_external_api(name: &str, domain: DomainProfile) -> bool {
                 || low.starts_with("copy_from_user")
         }
         DomainProfile::GeneralCcpp => {
-            low.starts_with("pthread_") || low.starts_with("dlopen") || low.starts_with("socket")
+            low.starts_with("pthread_")
+                || low.starts_with("dlopen")
+                || low.starts_with("socket")
+                || low.starts_with("epoll_")
+                || low.starts_with("createthread")
+                || low.starts_with("ioctl")
         }
     }
 }
