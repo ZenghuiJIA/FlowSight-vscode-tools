@@ -30,11 +30,18 @@ function edgeArrow(kind: RelationEdgeDto["kind"]): string {
   }
 }
 
-export function buildButterflyMermaid(slice: ButterflySliceResponse): string {
+export function buildButterflyMermaid(
+  slice: ButterflySliceResponse,
+  visibleNodeIds?: Set<string>
+): string {
   const allNodes = new Map<string, SymbolNodeDto>();
   allNodes.set(slice.center.id, slice.center);
-  for (const n of slice.upstreamNodes) allNodes.set(n.id, n);
-  for (const n of slice.downstreamNodes) allNodes.set(n.id, n);
+  for (const n of slice.upstreamNodes) {
+    if (!visibleNodeIds || visibleNodeIds.has(n.id)) allNodes.set(n.id, n);
+  }
+  for (const n of slice.downstreamNodes) {
+    if (!visibleNodeIds || visibleNodeIds.has(n.id)) allNodes.set(n.id, n);
+  }
 
   const lines: string[] = [
     `# FlowSight Call Graph — \`${slice.center.name}()\``,
@@ -62,6 +69,108 @@ export function buildButterflyMermaid(slice: ButterflySliceResponse): string {
 
   lines.push("```");
   return lines.join("\n");
+}
+
+export function buildPathMermaid(
+  nodes: SymbolNodeDto[],
+  edges: RelationEdgeDto[],
+  pathNodeIds: string[],
+  pathEdgeIds: string[],
+  title: string
+): string {
+  const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+  const edgeMap = new Map(edges.map((e) => [e.id, e]));
+  const lines: string[] = [
+    `# FlowSight Call Path — ${title}`,
+    "",
+    "```mermaid",
+    "flowchart LR",
+  ];
+  for (const nid of pathNodeIds) {
+    const n = nodeMap.get(nid);
+    if (!n) continue;
+    lines.push(`    ${safeId(n.id)}["${escapeMermaid(`${n.qualifiedName || n.name}() (${n.stackBytes}B)`)}"]`);
+  }
+  for (const eid of pathEdgeIds) {
+    const e = edgeMap.get(eid);
+    if (!e) continue;
+    const lbl = e.label ? `|"${escapeMermaid(e.label)}"|` : "";
+    lines.push(`    ${safeId(e.source)} ${edgeArrow(e.kind)}${lbl} ${safeId(e.target)}`);
+  }
+  lines.push("```");
+  return lines.join("\n");
+}
+
+export function buildStudioSequenceMermaid(chain: FeatureChainResponse): string {
+  const nodeMap = new Map(chain.nodes.map((n) => [n.id, n]));
+  const layers: ArchLayer[] = ["APP", "CORE", "CALLBACK", "HAL"];
+  const lines: string[] = [
+    `# FlowSight Sequence Diagram — \`${chain.entryName}()\``,
+    "",
+    "```mermaid",
+    "sequenceDiagram",
+  ];
+  for (const ly of layers) {
+    if (chain.nodes.some((n) => n.layer === ly)) {
+      lines.push(`    participant ${ly} as ${ly} Layer`);
+    }
+  }
+  const seen = new Set<string>();
+  const adj = new Map<string, RelationEdgeDto[]>();
+  for (const e of chain.edges) {
+    const arr = adj.get(e.source) ?? [];
+    arr.push(e);
+    adj.set(e.source, arr);
+  }
+  let steps = 0;
+  const walk = (id: string, depth: number) => {
+    if (depth > 8 || steps >= 120) return;
+    const src = nodeMap.get(id);
+    if (!src) return;
+    for (const e of adj.get(id) ?? []) {
+      if (steps >= 120) return;
+      const dst = nodeMap.get(e.target);
+      if (!dst) continue;
+      const arrow = e.kind === "DIRECT" ? "->>" : "-->>";
+      const lbl = escapeMermaid(e.label ? `${dst.name}() [${e.label}]` : `${dst.name}()`);
+      lines.push(`    ${src.layer}${arrow}${dst.layer}: ${lbl}`);
+      steps += 1;
+      const key = `${id}->${e.target}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        walk(e.target, depth + 1);
+      }
+    }
+  };
+  walk(chain.rootSymbolId, 0);
+  lines.push("```");
+  return lines.join("\n");
+}
+
+export async function renderSvgToPngDataUrl(svgString: string, scale = 2): Promise<string> {
+  const blob = new Blob([svgString], { type: "image/svg+xml;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  try {
+    const img = new Image();
+    const loaded = new Promise<HTMLImageElement>((resolve, reject) => {
+      img.onload = () => resolve(img);
+      img.onerror = (e) => reject(e);
+    });
+    img.src = url;
+    await loaded;
+    const w = Math.max(200, img.naturalWidth || 800);
+    const h = Math.max(120, img.naturalHeight || 400);
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.min(8192, Math.round(w * scale));
+    canvas.height = Math.min(8192, Math.round(h * scale));
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("Canvas 2D context unavailable");
+    ctx.scale(canvas.width / w, canvas.height / h);
+    ctx.drawImage(img, 0, 0, w, h);
+    return canvas.toDataURL("image/png");
+  } finally {
+    URL.revokeObjectURL(url);
+  }
 }
 
 export function buildStudioMermaid(chain: FeatureChainResponse): string {
@@ -172,12 +281,28 @@ export function buildStandaloneSvg(
   const dir = options?.direction ?? "LR";
 
   const byId = new Map(nodes.map((n) => [n.id, n]));
+  const markerIds = new Map<string, string>();
+  const markerDefs: string[] = [];
+  const getMarkerId = (color: string) => {
+    const key = color || mutedFg;
+    const existing = markerIds.get(key);
+    if (existing) return existing;
+    const mid = `fs-arrow-${markerIds.size}`;
+    markerIds.set(key, mid);
+    markerDefs.push(
+      `<marker id="${mid}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="${escapeXml(
+        key
+      )}" /></marker>`
+    );
+    return mid;
+  };
+  for (const e of edges) {
+    getMarkerId(e.color);
+  }
   const parts: string[] = [
     `<svg xmlns="http://www.w3.org/2000/svg" width="${vbW}" height="${vbH}" viewBox="0 0 ${vbW} ${vbH}">`,
     `<defs>`,
-    `<marker id="fs-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">`,
-    `<path d="M 0 1 L 10 5 L 0 9 z" fill="${mutedFg}" />`,
-    `</marker>`,
+    ...markerDefs,
     `</defs>`,
     `<rect width="100%" height="100%" fill="${bg}" />`,
     `<text x="${pad}" y="26" fill="${titleFg}" font-family="ui-monospace, Consolas, monospace" font-size="14" font-weight="700">${escapeXml(title)}</text>`,
@@ -209,15 +334,16 @@ export function buildStandaloneSvg(
       lx = midX;
       ly = (y1 + y2) / 2 - 4;
     }
+    const mid = getMarkerId(e.color);
     parts.push(
       `<path d="${d}" fill="none" stroke="${e.color}" stroke-width="1.6" ${
         e.dashed ? 'stroke-dasharray="5 4"' : ""
-      } marker-end="url(#fs-arrow)" />`
+      } marker-end="url(#${mid})" />`
     );
     if (e.label) {
       parts.push(
         `<text x="${lx}" y="${ly}" text-anchor="middle" fill="${labelFg}" font-family="ui-monospace, Consolas, monospace" font-size="9">${escapeXml(
-          e.label.slice(0, 28)
+          e.label.slice(0, 36)
         )}</text>`
       );
     }
@@ -227,6 +353,8 @@ export function buildStandaloneSvg(
     const rx = n.x + offX;
     const ry = n.y + offY;
     const stroke = n.isCenter ? titleFg : nodeStroke;
+    const maxTitleChars = Math.max(24, Math.floor((n.width - 20) / 6.8));
+    const maxSubChars = Math.max(28, Math.floor((n.width - 20) / 5.6));
     parts.push(
       `<g>`,
       `<rect x="${rx}" y="${ry}" width="${n.width}" height="${n.height}" rx="6" fill="${nodeBg}" stroke="${stroke}" stroke-width="${
@@ -236,13 +364,13 @@ export function buildStandaloneSvg(
       `<text x="${rx + 12}" y="${ry + (n.subtitle ? 17 : n.height / 2 + 4)}" fill="${
         n.isCenter ? centerFg : textFg
       }" font-family="ui-monospace, Consolas, monospace" font-size="11" font-weight="600">${escapeXml(
-        n.title.slice(0, 26)
+        n.title.slice(0, maxTitleChars)
       )}</text>`
     );
     if (n.subtitle) {
       parts.push(
         `<text x="${rx + 12}" y="${ry + 31}" fill="${mutedFg}" font-family="ui-monospace, Consolas, monospace" font-size="9">${escapeXml(
-          n.subtitle.slice(0, 32)
+          n.subtitle.slice(0, maxSubChars)
         )}</text>`
       );
     }

@@ -32,6 +32,9 @@ export interface SymbolNodeDto {
   hasStateMachine: boolean;
   stackBytes: number;
   frameOverheadBytes: number;
+  stackIsSu?: boolean;
+  stackIsDynamic?: boolean;
+  paramTypeSig?: string[];
   localVars: LocalVarDto[];
   stackWarnings: string[];
   readsGlobals: string[];
@@ -213,6 +216,7 @@ export interface SymbolRefDto {
   isIsr: boolean;
   isCallback: boolean;
   layer: ArchLayer;
+  accessLines?: number[];
 }
 
 export interface GlobalVarInspectionDto {
@@ -232,6 +236,7 @@ export interface GlobalVarInspectionDto {
 export interface TypeFieldLayoutDto {
   name: string;
   typeStr: string;
+  baseType?: string;
   offsetBytes: number;
   sizeBytes: number;
   alignBytes: number;
@@ -239,6 +244,8 @@ export interface TypeFieldLayoutDto {
   isPtr: boolean;
   isFnPtr: boolean;
   arrayDims: string[];
+  bitfieldBits?: number | null;
+  bitOffset?: number | null;
 }
 
 export interface MethodDeclSummaryDto {
@@ -268,15 +275,24 @@ export interface TypeLayoutDto {
   alignBytes: number;
   tailPaddingBytes: number;
   archBits: number;
+  abiLabel?: string;
   file?: string;
   absPath?: string;
   line?: number;
   isPacked?: boolean;
+  optimizedTotalBytes?: number | null;
   baseClasses: string[];
   derivedClasses: string[];
   fields: TypeFieldLayoutDto[];
   methods: MethodDeclSummaryDto[];
   usedBy: SymbolRefDto[];
+  usedByTotal?: number;
+}
+
+export interface HistoryEntryItem {
+  kind: "FUNCTION" | "GLOBAL_VAR" | "TYPE_DEF";
+  id: string;
+  label: string;
 }
 
 export interface HostStatePayload {
@@ -284,6 +300,9 @@ export interface HostStatePayload {
   locked: boolean;
   canGoBack: boolean;
   canGoForward: boolean;
+  historyEntries?: HistoryEntryItem[];
+  historyIndex?: number;
+  returnUiModeAfterInspect?: "LIVE_BUTTERFLY" | "STUDIO" | null;
   includeBindEdges: boolean;
   upstreamDepth?: number;
   downstreamDepth?: number;
@@ -295,6 +314,8 @@ export interface HostStatePayload {
   butterfly: ButterflySliceResponse | null;
   studio: FeatureChainResponse | null;
   studioSuText?: string;
+  studioBudgetOverride?: number | null;
+  studioManualPositions?: Record<string, { x: number; y: number }>;
   readyInfo: IndexReadyPayload | null;
   progressInfo?: IndexProgressPayload | null;
   errorMessage?: string | null;
@@ -309,6 +330,8 @@ export interface HostStatePayload {
   expandedDownstreamIds?: string[];
   noisePatterns?: string[];
   hideNoiseByDefault?: boolean;
+  excludeExternal?: boolean;
+  excludedDirs?: string[];
 }
 
 export interface LspHintItem {

@@ -8,6 +8,9 @@ export interface ButterflyNodeData extends Record<string, unknown> {
   role: "UPSTREAM" | "CENTER" | "DOWNSTREAM" | "STUDIO";
   showStack: boolean;
   compact?: boolean;
+  nodeWidth?: number;
+  accentHex?: string;
+  showParamSig?: boolean;
   isCriticalPath?: boolean;
   isRecursion?: boolean;
   isSearchMatch?: boolean;
@@ -94,31 +97,47 @@ export const ButterflyNode: React.FC<{ data: ButterflyNodeData; selected?: boole
         : symbol.layer === "CALLBACK"
         ? "bg-amber-500"
         : "bg-emerald-500";
+    const paramSummary =
+      data.showParamSig && symbol.paramTypeSig && symbol.paramTypeSig.length > 0
+        ? symbol.paramTypeSig.join(", ")
+        : "";
+    const widthPx = data.nodeWidth ?? (isCenter ? 236 : 206);
 
     return (
       <div
         title={tooltipText}
-        className={`group relative flex h-[34px] items-center justify-between gap-1.5 overflow-hidden rounded-md border bg-[var(--fs-panel)] pl-2.5 pr-1.5 text-left transition-all ${borderCls} ${
-          isDimmed ? "opacity-20" : ""
-        } ${isCenter ? "w-[220px]" : "w-[192px]"}`}
+        style={{ width: `${widthPx}px` }}
+        className={`group relative flex items-center justify-between gap-1.5 overflow-hidden rounded-md border bg-[var(--fs-panel)] pl-2.5 pr-1.5 text-left transition-all ${
+          paramSummary ? "h-[44px]" : "h-[34px]"
+        } ${borderCls} ${isDimmed ? "opacity-20" : ""}`}
       >
-        <div className={`absolute inset-y-0 left-0 w-1 ${layerStrip}`} />
+        <div
+          className={`absolute inset-y-0 left-0 w-1 ${data.accentHex ? "" : layerStrip}`}
+          style={data.accentHex ? { backgroundColor: data.accentHex } : undefined}
+        />
         <Handle type="target" position={Position.Left} className="!h-1.5 !w-1.5 !bg-cyan-500" />
         <Handle type="source" position={Position.Right} className="!h-1.5 !w-1.5 !bg-amber-500" />
 
-        <div className="flex min-w-0 items-center gap-1">
-          {symbol.isIsr && <Zap className="h-3 w-3 shrink-0 text-amber-500" />}
-          {symbol.isExternal && <Cpu className="h-3 w-3 shrink-0 text-rose-500" />}
-          <span
-            className={`truncate font-mono text-[11px] font-semibold ${
-              isCenter ? "text-[var(--fs-accent-text)]" : "text-[var(--fs-fg)]"
-            }`}
-          >
-            {qualifierPrefix && (
-              <span className="font-normal text-[var(--fs-muted)]">{qualifierPrefix}</span>
-            )}
-            {shortName}()
-          </span>
+        <div className="flex min-w-0 flex-col justify-center">
+          <div className="flex min-w-0 items-center gap-1">
+            {symbol.isIsr && <Zap className="h-3 w-3 shrink-0 text-amber-500" />}
+            {symbol.isExternal && <Cpu className="h-3 w-3 shrink-0 text-rose-500" />}
+            <span
+              className={`truncate font-mono text-[11px] font-semibold ${
+                isCenter ? "text-[var(--fs-accent-text)]" : "text-[var(--fs-fg)]"
+              }`}
+            >
+              {qualifierPrefix && (
+                <span className="font-normal text-[var(--fs-muted)]">{qualifierPrefix}</span>
+              )}
+              {shortName}()
+            </span>
+          </div>
+          {paramSummary && (
+            <div className="truncate font-mono text-[9px] text-[var(--fs-muted)]">
+              ({paramSummary})
+            </div>
+          )}
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
@@ -143,9 +162,13 @@ export const ButterflyNode: React.FC<{ data: ButterflyNodeData; selected?: boole
               className={`rounded px-1 font-mono text-[9px] ${
                 hasStackWarn
                   ? "bg-red-500/20 text-[var(--fs-danger-fg)] font-semibold"
+                  : symbol.stackIsSu
+                  ? "bg-emerald-500/15 text-[var(--fs-emerald-fg)]"
                   : "bg-[var(--fs-chip-bg)] text-[var(--fs-muted)]"
               }`}
+              title={symbol.stackIsSu ? "经 .su/.htm 编译器栈报告精确校准" : "静态 AST 估算栈帧"}
             >
+              {symbol.stackIsSu ? "SU " : ""}
               {symbol.stackBytes}B
             </span>
           )}

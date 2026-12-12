@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import "@xyflow/react/dist/style.css";
-import { AlertTriangle, RefreshCw } from "lucide-react";
+import { AlertTriangle, RefreshCw, Terminal } from "lucide-react";
 import {
   HostStatePayload,
   LspHintItem,
@@ -105,6 +105,20 @@ export function App() {
     return () => window.removeEventListener("message", onMsg);
   }, []);
 
+  useEffect(() => {
+    const onGlobalKey = (e: KeyboardEvent) => {
+      if (e.altKey && e.key === "ArrowLeft") {
+        e.preventDefault();
+        postToHost({ type: "HISTORY_BACK" });
+      } else if (e.altKey && e.key === "ArrowRight") {
+        e.preventDefault();
+        postToHost({ type: "HISTORY_FORWARD" });
+      }
+    };
+    window.addEventListener("keydown", onGlobalKey);
+    return () => window.removeEventListener("keydown", onGlobalKey);
+  }, []);
+
   const showStudio = state.uiMode === "STUDIO";
   const showGlobal = !showStudio && state.activeEntityKind === "GLOBAL_VAR" && Boolean(state.globalVarInfo);
   const showType = !showStudio && state.activeEntityKind === "TYPE_DEF" && Boolean(state.typeLayoutInfo);
@@ -125,6 +139,11 @@ export function App() {
                 : ""}
             </span>
           </div>
+          {state.progressInfo.detail && (
+            <div className="mt-0.5 truncate font-mono text-[9px] text-[var(--fs-muted)]">
+              {state.progressInfo.detail}
+            </div>
+          )}
           <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-[var(--fs-chip-bg)]">
             <div
               className="h-full rounded-full bg-sky-500 transition-all duration-200"
@@ -142,14 +161,25 @@ export function App() {
               FlowSight 后台服务异常: {state.errorMessage}
             </span>
           </div>
-          <button
-            type="button"
-            onClick={() => postToHost({ type: "REQUEST_REINDEX" })}
-            className="flex shrink-0 items-center gap-1 rounded border border-red-400/40 bg-red-500/20 px-2 py-0.5 text-[10px] font-semibold hover:bg-red-500/30"
-          >
-            <RefreshCw className="h-3 w-3" />
-            重试
-          </button>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => postToHost({ type: "SHOW_OUTPUT" })}
+              className="flex items-center gap-1 rounded border border-red-400/30 bg-[var(--fs-panel)] px-2 py-0.5 text-[10px] hover:bg-red-500/15"
+              title="查看 FlowSight Rust 后台日志"
+            >
+              <Terminal className="h-3 w-3" />
+              日志
+            </button>
+            <button
+              type="button"
+              onClick={() => postToHost({ type: "REQUEST_REINDEX" })}
+              className="flex items-center gap-1 rounded border border-red-400/40 bg-red-500/20 px-2 py-0.5 text-[10px] font-semibold hover:bg-red-500/30"
+            >
+              <RefreshCw className="h-3 w-3" />
+              重试
+            </button>
+          </div>
         </div>
       )}
 
@@ -169,7 +199,12 @@ export function App() {
         />
       </div>
 
-      {showStudio && (
+      {state.studio && (
+        <div className={showStudio ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+          <StudioView state={state} />
+        </div>
+      )}
+      {showStudio && !state.studio && (
         <div className="flex min-h-0 flex-1 flex-col">
           <StudioView state={state} />
         </div>
@@ -180,7 +215,10 @@ export function App() {
           <GlobalVarPanel
             info={state.globalVarInfo}
             locked={state.locked}
-            canReturnToFunction={Boolean(state.butterfly || state.enclosingSymbolId)}
+            canGoBack={state.canGoBack}
+            canGoForward={state.canGoForward}
+            returnLabel={state.returnUiModeAfterInspect === "STUDIO" ? "返回全景 Studio" : "返回函数调用图"}
+            canReturnToFunction={Boolean(state.butterfly || state.enclosingSymbolId || state.studio)}
           />
         </div>
       )}
@@ -190,7 +228,10 @@ export function App() {
           <TypeLayoutPanel
             info={state.typeLayoutInfo}
             locked={state.locked}
-            canReturnToFunction={Boolean(state.butterfly || state.enclosingSymbolId)}
+            canGoBack={state.canGoBack}
+            canGoForward={state.canGoForward}
+            returnLabel={state.returnUiModeAfterInspect === "STUDIO" ? "返回全景 Studio" : "返回函数调用图"}
+            canReturnToFunction={Boolean(state.butterfly || state.enclosingSymbolId || state.studio)}
           />
         </div>
       )}

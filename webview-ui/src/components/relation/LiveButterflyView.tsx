@@ -18,18 +18,24 @@ import {
   ChevronDown,
   ChevronRight,
   Compass,
+  Copy,
   CornerUpLeft,
   Download,
   EyeOff,
   FileCode,
+  FolderX,
   GitBranch,
+  HelpCircle,
+  Image as ImageIcon,
   ListTree,
   Lock,
   Minus,
+  Palette,
   PanelBottom,
   PanelRight,
   Pin,
   Plus,
+  RefreshCw,
   RotateCcw,
   Route,
   Search,
@@ -52,12 +58,18 @@ import {
 import { loadWebviewState, postToHost, saveWebviewState } from "../../vscodeApi";
 import { ButterflyNode, ButterflyNodeData } from "../shared/ButterflyNode";
 import { RelationEdge, RelationEdgeCustomData } from "../shared/RelationEdge";
-import { buildButterflyMermaid, buildStandaloneSvg } from "../../utils/exportGraph";
+import {
+  buildButterflyMermaid,
+  buildPathMermaid,
+  buildStandaloneSvg,
+  renderSvgToPngDataUrl,
+} from "../../utils/exportGraph";
 
 const nodeTypes = { butterflyNode: ButterflyNode };
 const edgeTypes = { relationEdge: RelationEdge };
 
 type ViewStyle = "TREE" | "GRAPH";
+type ColorMode = "LAYER" | "MODULE";
 
 interface PersistedPrefs extends Record<string, unknown> {
   viewStyle: ViewStyle;
@@ -65,6 +77,36 @@ interface PersistedPrefs extends Record<string, unknown> {
   hideNoise?: boolean;
   hideNoiseUserSet?: boolean;
   fuseLsp: boolean;
+  colorMode?: ColorMode;
+}
+
+const MODULE_PALETTE = [
+  "#38bdf8",
+  "#34d399",
+  "#fbbf24",
+  "#a78bfa",
+  "#fb7185",
+  "#2dd4bf",
+  "#f97316",
+  "#818cf8",
+];
+
+function moduleColorHex(file: string): string {
+  const norm = (file || "external").replace(/\\/g, "/");
+  const idx = norm.lastIndexOf("/");
+  const key = idx > 0 ? norm.slice(0, idx) : norm;
+  let h = 2166136261;
+  for (let i = 0; i < key.length; i++) {
+    h ^= key.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return MODULE_PALETTE[(h >>> 0) % MODULE_PALETTE.length];
+}
+
+function dirOfFile(file: string): string {
+  const norm = (file || "").replace(/\\/g, "/");
+  const idx = norm.lastIndexOf("/");
+  return idx > 0 ? norm.slice(0, idx + 1) : norm;
 }
 
 const AutoFitOnFocus: React.FC<{ focusKey: string }> = ({ focusKey }) => {
@@ -91,7 +133,13 @@ interface Props {
     seq: number;
   } | null;
   onClearPathResult: () => void;
-  extraTopBanner?: React.ReactNode;
+}
+
+interface NodeContextMenuState {
+  x: number;
+  y: number;
+  symbol: SymbolNodeDto;
+  isLsp?: boolean;
 }
 
 interface EdgeDetailPopover {
@@ -217,7 +265,9 @@ function makeSyntheticLspSymbol(h: LspHintItem, idx: number, dir: "in" | "out"):
 function computeConnectedSubgraph(
   hoveredNodeId: string | null,
   hoveredEdgeId: string | null,
-  edges: RelationEdgeDto[]
+  inAdj: Map<string, RelationEdgeDto[]>,
+  outAdj: Map<string, RelationEdgeDto[]>,
+  edgeById: Map<string, RelationEdgeDto>
 ): { nodeIds: Set<string>; edgeIds: Set<string> } | null {
   if (!hoveredNodeId && !hoveredEdgeId) return null;
 
@@ -225,7 +275,7 @@ function computeConnectedSubgraph(
   const edgeIds = new Set<string>();
 
   if (hoveredEdgeId) {
-    const e = edges.find((x) => x.id === hoveredEdgeId);
+    const e = edgeById.get(hoveredEdgeId);
     if (e) {
       edgeIds.add(e.id);
       nodeIds.add(e.source);
@@ -238,25 +288,27 @@ function computeConnectedSubgraph(
     nodeIds.add(hoveredNodeId);
     const upSeen = new Set<string>([hoveredNodeId]);
     const upQ = [hoveredNodeId];
-    while (upQ.length > 0) {
-      const cur = upQ.shift()!;
-      for (const e of edges) {
-        if (e.target === cur) {
-          edgeIds.add(e.id);
-          nodeIds.add(e.source);
-          if (upSeen.add(e.source)) upQ.push(e.source);
+    for (let head = 0; head < upQ.length; head++) {
+      const cur = upQ[head];
+      for (const e of inAdj.get(cur) ?? []) {
+        edgeIds.add(e.id);
+        nodeIds.add(e.source);
+        if (!upSeen.has(e.source)) {
+          upSeen.add(e.source);
+          upQ.push(e.source);
         }
       }
     }
     const downSeen = new Set<string>([hoveredNodeId]);
     const downQ = [hoveredNodeId];
-    while (downQ.length > 0) {
-      const cur = downQ.shift()!;
-      for (const e of edges) {
-        if (e.source === cur) {
-          edgeIds.add(e.id);
-          nodeIds.add(e.target);
-          if (downSeen.add(e.target)) downQ.push(e.target);
+    for (let head = 0; head < downQ.length; head++) {
+      const cur = downQ[head];
+      for (const e of outAdj.get(cur) ?? []) {
+        edgeIds.add(e.id);
+        nodeIds.add(e.target);
+        if (!downSeen.has(e.target)) {
+          downSeen.add(e.target);
+          downQ.push(e.target);
         }
       }
     }
@@ -343,14 +395,29 @@ interface BaseLayoutResult {
     role: "UPSTREAM" | "CENTER" | "DOWNSTREAM";
     x: number;
     y: number;
+    width: number;
+    height: number;
+    showParamSig: boolean;
     isExpanded: boolean;
   }>;
   visibleEdgesRaw: RelationEdgeDto[];
+  inAdj: Map<string, RelationEdgeDto[]>;
+  outAdj: Map<string, RelationEdgeDto[]>;
+  edgeById: Map<string, RelationEdgeDto>;
+  isPathSubgraph: boolean;
+}
+
+function calcNodeWidth(sym: SymbolNodeDto, isCenter: boolean): number {
+  const lbl = formatShortQualified(sym);
+  const base = Math.max(isCenter ? 228 : 196, Math.min(278, lbl.length * 7.2 + 76));
+  return Math.round(base);
 }
 
 /**
  * Pure Dagre layout computation decoupled from hover/search styling so hovering
  * never triggers expensive full-graph Dagre re-layouts.
+ * When a Path Finder route is highlighted, renders that complete multi-hop route
+ * as a dedicated subgraph so 3~12 hop paths are always visible instead of dimming the canvas.
  */
 function computeButterflyBaseLayout(
   slice: HostStatePayload["butterfly"],
@@ -359,12 +426,103 @@ function computeButterflyBaseLayout(
   fuseLsp: boolean,
   lspIncomingHints: LspHintItem[],
   lspOutgoingHints: LspHintItem[],
-  isNoisy: (sym: SymbolNodeDto) => boolean
+  isNoisy: (sym: SymbolNodeDto) => boolean,
+  activePathSubgraph?: {
+    nodes: SymbolNodeDto[];
+    edges: RelationEdgeDto[];
+    pathNodeIds: string[];
+    pathEdgeIds: string[];
+  } | null
 ): BaseLayoutResult {
-  if (!slice) return { positionedSymbols: [], visibleEdgesRaw: [] };
+  const emptyAdj = (): BaseLayoutResult => ({
+    positionedSymbols: [],
+    visibleEdgesRaw: [],
+    inAdj: new Map(),
+    outAdj: new Map(),
+    edgeById: new Map(),
+    isPathSubgraph: false,
+  });
+
+  if (activePathSubgraph && activePathSubgraph.pathNodeIds.length > 0) {
+    const nMap = new Map(activePathSubgraph.nodes.map((n) => [n.id, n]));
+    const eMap = new Map(activePathSubgraph.edges.map((e) => [e.id, e]));
+    const seen = new Set<string>();
+    const pathSyms: Array<{ sym: SymbolNodeDto; role: "UPSTREAM" | "CENTER" | "DOWNSTREAM" }> = [];
+    activePathSubgraph.pathNodeIds.forEach((nid, idx) => {
+      const sym = nMap.get(nid);
+      if (!sym || seen.has(nid)) return;
+      seen.add(nid);
+      const role =
+        idx === 0
+          ? "UPSTREAM"
+          : idx === activePathSubgraph.pathNodeIds.length - 1
+          ? "DOWNSTREAM"
+          : "CENTER";
+      pathSyms.push({ sym, role });
+    });
+    const pathEdges: RelationEdgeDto[] = [];
+    for (const eid of activePathSubgraph.pathEdgeIds) {
+      const e = eMap.get(eid);
+      if (e && seen.has(e.source) && seen.has(e.target)) {
+        pathEdges.push(e);
+      }
+    }
+
+    const g = new dagre.graphlib.Graph();
+    g.setGraph({ rankdir: "LR", nodesep: 20, ranksep: 80, marginx: 24, marginy: 24 });
+    g.setDefaultEdgeLabel(() => ({}));
+    const nameCounts = new Map<string, number>();
+    for (const { sym } of pathSyms) nameCounts.set(sym.name, (nameCounts.get(sym.name) ?? 0) + 1);
+    for (const { sym, role } of pathSyms) {
+      const showParamSig =
+        Boolean(sym.paramTypeSig && sym.paramTypeSig.length > 0) &&
+        ((nameCounts.get(sym.name) ?? 0) > 1 || (sym.candidates?.length ?? 0) > 1);
+      g.setNode(sym.id, {
+        width: calcNodeWidth(sym, role === "CENTER"),
+        height: showParamSig ? 44 : 34,
+      });
+    }
+    for (const e of pathEdges) g.setEdge(e.source, e.target);
+    dagre.layout(g);
+
+    const inAdj = new Map<string, RelationEdgeDto[]>();
+    const outAdj = new Map<string, RelationEdgeDto[]>();
+    const edgeById = new Map<string, RelationEdgeDto>();
+    for (const e of pathEdges) {
+      edgeById.set(e.id, e);
+      const outArr = outAdj.get(e.source) ?? [];
+      outArr.push(e);
+      outAdj.set(e.source, outArr);
+      const inArr = inAdj.get(e.target) ?? [];
+      inArr.push(e);
+      inAdj.set(e.target, inArr);
+    }
+
+    const positionedSymbols = pathSyms.map(({ sym, role }) => {
+      const showParamSig =
+        Boolean(sym.paramTypeSig && sym.paramTypeSig.length > 0) &&
+        ((nameCounts.get(sym.name) ?? 0) > 1 || (sym.candidates?.length ?? 0) > 1);
+      const width = calcNodeWidth(sym, role === "CENTER");
+      const height = showParamSig ? 44 : 34;
+      const pos = g.node(sym.id) ?? { x: 0, y: 0 };
+      return {
+        sym,
+        role,
+        x: pos.x - width / 2,
+        y: pos.y - height / 2,
+        width,
+        height,
+        showParamSig,
+        isExpanded: false,
+      };
+    });
+    return { positionedSymbols, visibleEdgesRaw: pathEdges, inAdj, outAdj, edgeById, isPathSubgraph: true };
+  }
+
+  if (!slice) return emptyAdj();
 
   const g = new dagre.graphlib.Graph();
-  g.setGraph({ rankdir: "LR", nodesep: 14, ranksep: 72, marginx: 20, marginy: 20 });
+  g.setGraph({ rankdir: "LR", nodesep: 14, ranksep: 76, marginx: 20, marginy: 20 });
   g.setDefaultEdgeLabel(() => ({}));
 
   const minCallLine = new Map<string, number>();
@@ -385,7 +543,6 @@ function computeButterflyBaseLayout(
     });
   const filteredUpstream = slice.upstreamNodes.filter((n) => !isNoisy(n));
 
-  // Pair synthetic LSP nodes with their originating hint BEFORE noise filtering so indices never shift!
   const lspInPairs = fuseLsp
     ? lspIncomingHints
         .slice(0, 8)
@@ -414,10 +571,18 @@ function computeButterflyBaseLayout(
     return true;
   });
 
+  const nameCounts = new Map<string, number>();
+  for (const { sym } of uniqueSymbols) {
+    nameCounts.set(sym.name, (nameCounts.get(sym.name) ?? 0) + 1);
+  }
+
   for (const { sym, role } of uniqueSymbols) {
+    const showParamSig =
+      Boolean(sym.paramTypeSig && sym.paramTypeSig.length > 0) &&
+      ((nameCounts.get(sym.name) ?? 0) > 1 || (sym.candidates?.length ?? 0) > 1);
     g.setNode(sym.id, {
-      width: role === "CENTER" ? 220 : 192,
-      height: 34,
+      width: calcNodeWidth(sym, role === "CENTER"),
+      height: showParamSig ? 44 : 34,
     });
   }
 
@@ -459,8 +624,18 @@ function computeButterflyBaseLayout(
     (e) => seenIds.has(e.source) && seenIds.has(e.target)
   );
 
+  const inAdj = new Map<string, RelationEdgeDto[]>();
+  const outAdj = new Map<string, RelationEdgeDto[]>();
+  const edgeById = new Map<string, RelationEdgeDto>();
   for (const e of visibleEdgesRaw) {
     g.setEdge(e.source, e.target);
+    edgeById.set(e.id, e);
+    const outArr = outAdj.get(e.source) ?? [];
+    outArr.push(e);
+    outAdj.set(e.source, outArr);
+    const inArr = inAdj.get(e.target) ?? [];
+    inArr.push(e);
+    inAdj.set(e.target, inArr);
   }
 
   dagre.layout(g);
@@ -470,7 +645,11 @@ function computeButterflyBaseLayout(
 
   const positionedSymbols = uniqueSymbols.map(({ sym, role }) => {
     const pos = g.node(sym.id) ?? { x: 0, y: 0 };
-    const w = role === "CENTER" ? 220 : 192;
+    const showParamSig =
+      Boolean(sym.paramTypeSig && sym.paramTypeSig.length > 0) &&
+      ((nameCounts.get(sym.name) ?? 0) > 1 || (sym.candidates?.length ?? 0) > 1);
+    const width = calcNodeWidth(sym, role === "CENTER");
+    const height = showParamSig ? 44 : 34;
     const isExpanded =
       role === "UPSTREAM"
         ? expandedUpSet.has(sym.id)
@@ -480,13 +659,16 @@ function computeButterflyBaseLayout(
     return {
       sym,
       role,
-      x: pos.x - w / 2,
-      y: pos.y - 17,
+      x: pos.x - width / 2,
+      y: pos.y - height / 2,
+      width,
+      height,
+      showParamSig,
       isExpanded,
     };
   });
 
-  return { positionedSymbols, visibleEdgesRaw };
+  return { positionedSymbols, visibleEdgesRaw, inAdj, outAdj, edgeById, isPathSubgraph: false };
 }
 
 export const LiveButterflyView: React.FC<Props> = ({
@@ -498,7 +680,6 @@ export const LiveButterflyView: React.FC<Props> = ({
   symbolSearchResults,
   presetPathEndpoint,
   onClearPathResult,
-  extraTopBanner,
 }) => {
   const initialPrefs = useMemo(
     () =>
@@ -507,12 +688,14 @@ export const LiveButterflyView: React.FC<Props> = ({
         showStack: true,
         hideNoiseUserSet: false,
         fuseLsp: true,
+        colorMode: "LAYER",
       }),
     []
   );
 
   const [viewStyle, setViewStyle] = useState<ViewStyle>(initialPrefs.viewStyle);
   const [showStack, setShowStack] = useState<boolean>(initialPrefs.showStack);
+  const [colorMode, setColorMode] = useState<ColorMode>(initialPrefs.colorMode ?? "LAYER");
   const [hideNoiseUserSet, setHideNoiseUserSet] = useState<boolean>(
     Boolean(initialPrefs.hideNoiseUserSet)
   );
@@ -523,6 +706,10 @@ export const LiveButterflyView: React.FC<Props> = ({
   );
   const [fuseLsp, setFuseLsp] = useState<boolean>(initialPrefs.fuseLsp);
   const [optionsOpen, setOptionsOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [contextMenu, setContextMenu] = useState<NodeContextMenuState | null>(null);
+  const optionsRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedEdgeDetail, setSelectedEdgeDetail] = useState<EdgeDetailPopover | null>(null);
@@ -593,6 +780,43 @@ export const LiveButterflyView: React.FC<Props> = ({
     return cnt;
   }, [slice, hideNoise, isNoisy]);
 
+  // Close options popover, help modal, or context menu on Escape / outside click
+  useEffect(() => {
+    const onDocClick = (e: MouseEvent) => {
+      if (optionsOpen && optionsRef.current && !optionsRef.current.contains(e.target as globalThis.Node)) {
+        setOptionsOpen(false);
+      }
+      if (contextMenu) {
+        setContextMenu(null);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setOptionsOpen(false);
+        setHelpOpen(false);
+        setContextMenu(null);
+      } else if (
+        e.key === "/" &&
+        !(e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement)
+      ) {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+      } else if (
+        e.key === "?" &&
+        !(e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement)
+      ) {
+        e.preventDefault();
+        setHelpOpen((v) => !v);
+      }
+    };
+    window.addEventListener("mousedown", onDocClick);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDocClick);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [optionsOpen, contextMenu]);
+
   useEffect(() => {
     saveWebviewState<PersistedPrefs>({
       viewStyle,
@@ -600,8 +824,9 @@ export const LiveButterflyView: React.FC<Props> = ({
       hideNoise,
       hideNoiseUserSet,
       fuseLsp,
+      colorMode,
     });
-  }, [viewStyle, showStack, hideNoise, hideNoiseUserSet, fuseLsp]);
+  }, [viewStyle, showStack, hideNoise, hideNoiseUserSet, fuseLsp, colorMode]);
 
   useEffect(() => {
     if (presetPathEndpoint) {
@@ -631,7 +856,19 @@ export const LiveButterflyView: React.FC<Props> = ({
     []
   );
 
-  // Stage 1: expensive Dagre layout (runs ONLY when graph topology/filters change, NEVER on hover)
+  const activePathSubgraph = useMemo(() => {
+    if (highlightedPathIdx == null || !pathFinderResult) return null;
+    const p = pathFinderResult.paths[highlightedPathIdx];
+    if (!p) return null;
+    return {
+      nodes: pathFinderResult.nodes,
+      edges: pathFinderResult.edges,
+      pathNodeIds: p.nodeIds,
+      pathEdgeIds: p.edgeIds,
+    };
+  }, [highlightedPathIdx, pathFinderResult]);
+
+  // Stage 1: expensive Dagre layout (runs ONLY when graph topology/filters/path change, NEVER on hover)
   const baseLayout = useMemo(
     () =>
       computeButterflyBaseLayout(
@@ -641,7 +878,8 @@ export const LiveButterflyView: React.FC<Props> = ({
         fuseLsp,
         lspIncomingHints,
         lspOutgoingHints,
-        isNoisy
+        isNoisy,
+        activePathSubgraph
       ),
     [
       slice,
@@ -651,38 +889,33 @@ export const LiveButterflyView: React.FC<Props> = ({
       lspIncomingHints,
       lspOutgoingHints,
       isNoisy,
+      activePathSubgraph,
     ]
   );
 
-  // Stage 2: cheap highlight/dimming overlay on hover, search, or selected Path Finder route
+  // Stage 2: cheap O(V+E) highlight/dimming overlay on hover or search
   const { nodes, edges } = useMemo(() => {
     const spotlight = computeConnectedSubgraph(
       hoveredNodeId,
       hoveredEdgeId,
-      baseLayout.visibleEdgesRaw
+      baseLayout.inAdj,
+      baseLayout.outAdj,
+      baseLayout.edgeById
     );
-    const activePath =
-      highlightedPathIdx != null ? pathFinderResult?.paths[highlightedPathIdx] : null;
-    const pathNodeSet = activePath ? new Set(activePath.nodeIds) : null;
-    const pathEdgeSet = activePath ? new Set(activePath.edgeIds) : null;
     const q = searchQuery.trim().toLowerCase();
 
     const styledNodes: Node<ButterflyNodeData>[] = baseLayout.positionedSymbols.map(
-      ({ sym, role, x, y, isExpanded }) => {
+      ({ sym, role, x, y, width, showParamSig, isExpanded }) => {
         const isMatch =
           q.length > 0 &&
           (sym.name.toLowerCase().includes(q) ||
             (sym.qualifiedName || "").toLowerCase().includes(q) ||
             sym.file.toLowerCase().includes(q));
         const dimmedBySearch = q.length > 0 && !isMatch;
-        const isPathHit = Boolean(pathNodeSet && pathNodeSet.has(sym.id));
-        const isHoveredPath = Boolean(
-          (spotlight && spotlight.nodeIds.has(sym.id)) || isPathHit
-        );
-        const dimmedByHover = Boolean(
-          (spotlight && !spotlight.nodeIds.has(sym.id)) ||
-            (pathNodeSet && !pathNodeSet.has(sym.id))
-        );
+        const isHoveredPath = Boolean(spotlight && spotlight.nodeIds.has(sym.id));
+        const dimmedByHover = Boolean(spotlight && !spotlight.nodeIds.has(sym.id));
+        const accentHex =
+          colorMode === "MODULE" ? moduleColorHex(sym.file) : undefined;
         return {
           id: sym.id,
           type: "butterflyNode",
@@ -692,7 +925,10 @@ export const LiveButterflyView: React.FC<Props> = ({
             role,
             showStack,
             compact: true,
-            isSearchMatch: isMatch || isPathHit,
+            nodeWidth: width,
+            accentHex,
+            showParamSig,
+            isSearchMatch: isMatch || baseLayout.isPathSubgraph,
             isHoveredPath,
             isDimmed: dimmedBySearch || dimmedByHover,
             isExpanded,
@@ -704,19 +940,22 @@ export const LiveButterflyView: React.FC<Props> = ({
       }
     );
 
-    // Offset adjacent edge labels vertically to avoid overlap on clustered outgoing edges
+    // Offset edge labels using both fan-out and fan-in counters to reduce label collisions
     const outIdxBySource = new Map<string, number>();
+    const inIdxByTarget = new Map<string, number>();
     const styledEdges: Edge<RelationEdgeCustomData>[] = baseLayout.visibleEdgesRaw.map((e) => {
       const color = edgeColorForKind(e.kind);
       const isHighlighted = Boolean(
-        (spotlight && spotlight.edgeIds.has(e.id)) || (pathEdgeSet && pathEdgeSet.has(e.id))
+        baseLayout.isPathSubgraph || (spotlight && spotlight.edgeIds.has(e.id))
       );
-      const isDimmed = Boolean(
-        (spotlight && !spotlight.edgeIds.has(e.id)) || (pathEdgeSet && !pathEdgeSet.has(e.id))
-      );
-      const seq = outIdxBySource.get(e.source) ?? 0;
-      outIdxBySource.set(e.source, seq + 1);
-      const labelOffsetY = seq === 0 ? 0 : (seq % 2 === 1 ? -1 : 1) * Math.min(20, Math.ceil(seq / 2) * 10);
+      const isDimmed = Boolean(spotlight && !spotlight.edgeIds.has(e.id));
+      const outSeq = outIdxBySource.get(e.source) ?? 0;
+      outIdxBySource.set(e.source, outSeq + 1);
+      const inSeq = inIdxByTarget.get(e.target) ?? 0;
+      inIdxByTarget.set(e.target, inSeq + 1);
+      const seq = Math.max(outSeq, inSeq);
+      const labelOffsetY =
+        seq === 0 ? 0 : (seq % 2 === 1 ? -1 : 1) * Math.min(24, Math.ceil(seq / 2) * 11);
       return {
         id: e.id,
         source: e.source,
@@ -748,8 +987,7 @@ export const LiveButterflyView: React.FC<Props> = ({
     hoveredEdgeId,
     searchQuery,
     showStack,
-    highlightedPathIdx,
-    pathFinderResult,
+    colorMode,
     onExpandNode,
     onCollapseNode,
     onSwitchCandidate,
@@ -927,17 +1165,8 @@ export const LiveButterflyView: React.FC<Props> = ({
     }, 180);
   };
 
-  const handleExportMermaid = () => {
-    if (!slice) return;
-    postToHost({
-      type: "EXPORT_MERMAID",
-      title: slice.center.name,
-      content: buildButterflyMermaid(slice),
-    });
-  };
-
-  const handleExportSvg = () => {
-    if (!slice) return;
+  const buildCurrentSvgString = (): string | null => {
+    if (!slice) return null;
     const svgNodes = nodes.map((n) => {
       const sym = n.data.symbol;
       const isCenter = n.data.role === "CENTER";
@@ -945,12 +1174,13 @@ export const LiveButterflyView: React.FC<Props> = ({
         id: n.id,
         x: n.position.x,
         y: n.position.y,
-        width: isCenter ? 210 : 180,
-        height: 34,
-        title: `${sym.name}()`,
+        width: n.data.nodeWidth ?? (isCenter ? 228 : 196),
+        height: n.data.showParamSig ? 44 : 34,
+        title: `${formatShortQualified(sym)}()`,
         subtitle: `${sym.file}:${sym.lineStart}`,
         isCenter,
-        accentColor: layerColorHex(sym.layer),
+        accentColor:
+          colorMode === "MODULE" ? moduleColorHex(sym.file) : layerColorHex(sym.layer),
       };
     });
     const svgEdges = edges.map((e) => ({
@@ -960,16 +1190,62 @@ export const LiveButterflyView: React.FC<Props> = ({
       dashed: (e.data?.kind ?? "DIRECT") !== "DIRECT",
       label: e.data?.kind !== "DIRECT" ? e.data?.label : null,
     }));
-    const svgContent = buildStandaloneSvg(
-      svgNodes,
-      svgEdges,
-      `FlowSight — ${slice.center.name}()`
-    );
+    const title =
+      baseLayout.isPathSubgraph && pathStart && pathEnd
+        ? `FlowSight Path — ${pathStart.name}() -> ${pathEnd.name}()`
+        : `FlowSight — ${slice.center.name}()`;
+    return buildStandaloneSvg(svgNodes, svgEdges, title);
+  };
+
+  const handleExportMermaid = () => {
+    if (!slice) return;
+    if (activePathSubgraph && pathStart && pathEnd) {
+      postToHost({
+        type: "EXPORT_MERMAID",
+        title: `${pathStart.name}_to_${pathEnd.name}`,
+        content: buildPathMermaid(
+          activePathSubgraph.nodes,
+          activePathSubgraph.edges,
+          activePathSubgraph.pathNodeIds,
+          activePathSubgraph.pathEdgeIds,
+          `${pathStart.name}() -> ${pathEnd.name}()`
+        ),
+      });
+      return;
+    }
+    const visibleIds = new Set(baseLayout.positionedSymbols.map((p) => p.sym.id));
+    postToHost({
+      type: "EXPORT_MERMAID",
+      title: slice.center.name,
+      content: buildButterflyMermaid(slice, visibleIds),
+    });
+  };
+
+  const handleExportSvg = () => {
+    if (!slice) return;
+    const svgContent = buildCurrentSvgString();
+    if (!svgContent) return;
     postToHost({
       type: "EXPORT_SVG",
       fileName: `flowsight-${slice.center.name}.svg`,
       svgContent,
     });
+  };
+
+  const handleExportPng = async () => {
+    if (!slice) return;
+    const svgContent = buildCurrentSvgString();
+    if (!svgContent) return;
+    try {
+      const dataUrl = await renderSvgToPngDataUrl(svgContent, 2);
+      postToHost({
+        type: "EXPORT_PNG",
+        fileName: `flowsight-${slice.center.name}.png`,
+        dataUrl,
+      });
+    } catch {
+      handleExportSvg();
+    }
   };
 
   const renderTreeRows = (items: TreeBranchItem[]) => {
@@ -1001,6 +1277,10 @@ export const LiveButterflyView: React.FC<Props> = ({
               if (!item.isLsp) {
                 postToHost({ type: "FOCUS_SYMBOL", symbolId: item.node.id });
               }
+            }}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              setContextMenu({ x: e.clientX, y: e.clientY, symbol: item.node, isLsp: item.isLsp });
             }}
             style={{ paddingLeft: `${8 + item.depth * 16}px` }}
             title={`${item.node.qualifiedName || item.node.name}\n${item.node.file}:${item.node.lineStart}${
@@ -1231,7 +1511,16 @@ export const LiveButterflyView: React.FC<Props> = ({
         </div>
 
         <div className="flex items-center gap-1.5">
-          <div className="relative">
+          <button
+            type="button"
+            onClick={() => setHelpOpen((v) => !v)}
+            className="rounded border border-[var(--fs-border)] p-1 text-[var(--fs-muted)] hover:border-cyan-500 hover:text-[var(--fs-fg)]"
+            title="快捷键与操控速查 (?)"
+            aria-label="快捷键速查"
+          >
+            <HelpCircle className="h-3.5 w-3.5" />
+          </button>
+          <div ref={optionsRef} className="relative">
             <button
               type="button"
               onClick={() => setOptionsOpen((v) => !v)}
@@ -1253,7 +1542,7 @@ export const LiveButterflyView: React.FC<Props> = ({
             </button>
 
             {optionsOpen && (
-              <div className="absolute right-0 top-full z-40 mt-1 w-64 space-y-2 rounded-lg border border-[var(--fs-border)] bg-[var(--fs-panel)] p-2.5 text-[11px] shadow-xl">
+              <div className="absolute right-0 top-full z-40 mt-1 max-w-[calc(100vw-24px)] w-72 space-y-2 rounded-lg border border-[var(--fs-border)] bg-[var(--fs-panel)] p-2.5 text-[11px] shadow-xl">
                 <div className="flex items-center justify-between border-b border-[var(--fs-border)] pb-1.5">
                   <span className="font-semibold text-[var(--fs-fg)]">显示与深度选项</span>
                   <button
@@ -1270,8 +1559,10 @@ export const LiveButterflyView: React.FC<Props> = ({
                   <button
                     type="button"
                     onClick={() => {
+                      const next = !hideNoise;
                       setHideNoiseUserSet(true);
-                      setHideNoise((v) => !v);
+                      setHideNoise(next);
+                      postToHost({ type: "SET_SLICE_FILTERS", hideNoise: next });
                     }}
                     className={`flex items-center gap-1 rounded border px-2 py-1 text-[10px] ${
                       hideNoise
@@ -1280,6 +1571,31 @@ export const LiveButterflyView: React.FC<Props> = ({
                     }`}
                   >
                     <EyeOff className="h-3 w-3" /> 噪点过滤
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      postToHost({
+                        type: "SET_SLICE_FILTERS",
+                        excludeExternal: !state.excludeExternal,
+                      })
+                    }
+                    className={`rounded border px-2 py-1 text-[10px] ${
+                      state.excludeExternal
+                        ? "border-rose-500/50 bg-rose-500/15 text-[var(--fs-rose-fg)]"
+                        : "border-[var(--fs-border)] text-[var(--fs-muted)]"
+                    }`}
+                    title="隐藏未定义在源码内的外部库/SDK桩节点"
+                  >
+                    隐藏外部库
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setColorMode((m) => (m === "LAYER" ? "MODULE" : "LAYER"))}
+                    className="flex items-center gap-1 rounded border border-[var(--fs-border)] px-2 py-1 text-[10px] text-[var(--fs-fg)] hover:border-cyan-500"
+                    title="切换节点与 MiniMap 着色模式：架构分层 vs 目录子系统"
+                  >
+                    <Palette className="h-3 w-3" /> {colorMode === "LAYER" ? "按架构层配色" : "按目录模块配色"}
                   </button>
                   <button
                     type="button"
@@ -1389,7 +1705,17 @@ export const LiveButterflyView: React.FC<Props> = ({
                         }}
                         className="flex items-center gap-1 rounded border border-[var(--fs-border)] px-2 py-1 text-[10px] hover:border-cyan-500"
                       >
-                        <Download className="h-3 w-3" /> 导出 SVG
+                        <Download className="h-3 w-3" /> SVG
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOptionsOpen(false);
+                          void handleExportPng();
+                        }}
+                        className="flex items-center gap-1 rounded border border-[var(--fs-border)] px-2 py-1 text-[10px] hover:border-cyan-500"
+                      >
+                        <ImageIcon className="h-3 w-3" /> PNG (2x)
                       </button>
                     </>
                   )}
@@ -1415,6 +1741,37 @@ export const LiveButterflyView: React.FC<Props> = ({
                     )}
                   </button>
                 </div>
+
+                {/* Manage excluded directories */}
+                {(state.excludedDirs?.length ?? 0) > 0 && (
+                  <div className="border-t border-[var(--fs-border)] pt-2">
+                    <div className="mb-1 text-[10px] text-[var(--fs-muted)]">
+                      已屏蔽目录 ({state.excludedDirs!.length}，点击 × 恢复)
+                    </div>
+                    <div className="flex max-h-20 flex-wrap gap-1 overflow-y-auto">
+                      {state.excludedDirs!.map((dir) => (
+                        <span
+                          key={dir}
+                          className="inline-flex items-center gap-1 rounded bg-rose-500/15 px-1.5 py-0.5 font-mono text-[9px] text-[var(--fs-rose-fg)]"
+                        >
+                          {dir}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              postToHost({
+                                type: "SET_SLICE_FILTERS",
+                                excludedDirs: state.excludedDirs!.filter((d) => d !== dir),
+                              })
+                            }
+                            aria-label={`恢复目录 ${dir}`}
+                          >
+                            <X className="h-2.5 w-2.5" />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 {/* Manage noise filter patterns */}
                 {(state.noisePatterns?.length ?? 0) > 0 && (
@@ -1457,6 +1814,37 @@ export const LiveButterflyView: React.FC<Props> = ({
         </div>
       </div>
 
+      {/* History Breadcrumb Bar */}
+      {(state.historyEntries?.length ?? 0) > 1 && (
+        <div className="flex items-center gap-1 overflow-x-auto border-b border-[var(--fs-border)] bg-[var(--fs-bg)] px-3 py-1 text-[10px]">
+          <span className="shrink-0 text-[var(--fs-muted)]">历史:</span>
+          {state.historyEntries!.map((h, idx) => {
+            const isCur = idx === (state.historyIndex ?? -1);
+            const prefix = h.kind === "GLOBAL_VAR" ? "◆ " : h.kind === "TYPE_DEF" ? "□ " : "";
+            return (
+              <React.Fragment key={`${h.kind}_${h.id}_${idx}`}>
+                <button
+                  type="button"
+                  onClick={() => postToHost({ type: "NAVIGATE_HISTORY_INDEX", index: idx })}
+                  className={`max-w-[140px] shrink-0 truncate rounded px-1.5 py-0.5 font-mono transition ${
+                    isCur
+                      ? "bg-cyan-500/20 font-semibold text-[var(--fs-accent-text)]"
+                      : "text-[var(--fs-muted)] hover:bg-[var(--fs-chip-bg)] hover:text-[var(--fs-fg)]"
+                  }`}
+                  title={`${h.label} (${h.kind})`}
+                >
+                  {prefix}
+                  {h.label}
+                </button>
+                {idx + 1 < state.historyEntries!.length && (
+                  <span className="text-[var(--fs-muted)]/50">›</span>
+                )}
+              </React.Fragment>
+            );
+          })}
+        </div>
+      )}
+
       {/* Pinned Focus Tabs Bar (persisted in Extension workspaceState across dock switches) */}
       {pinnedSymbols.length > 0 && (
         <div className="flex items-center gap-1.5 overflow-x-auto border-b border-[var(--fs-border)] bg-[var(--fs-panel)]/70 px-3 py-1 text-[10px]">
@@ -1497,9 +1885,6 @@ export const LiveButterflyView: React.FC<Props> = ({
           })}
         </div>
       )}
-
-      {/* Optional Entity Mode Switch Banner (GlobalVar / TypeLayout) */}
-      {extraTopBanner}
 
       {/* A -> B Path Finder Drawer */}
       {pathFinderOpen && (
@@ -1696,10 +2081,37 @@ export const LiveButterflyView: React.FC<Props> = ({
                           )}
                           <button
                             type="button"
-                            onClick={() => setHighlightedPathIdx(isActiveHighlight ? null : idx)}
+                            onClick={() => {
+                              if (isActiveHighlight) {
+                                setHighlightedPathIdx(null);
+                              } else {
+                                setHighlightedPathIdx(idx);
+                                setViewStyle("GRAPH");
+                              }
+                            }}
                             className="rounded border border-[var(--fs-border)] px-1 py-0 text-[9px] text-[var(--fs-accent-text)] hover:border-cyan-500"
                           >
-                            {isActiveHighlight ? "取消高亮" : "图上高亮"}
+                            {isActiveHighlight ? "退出路径图" : "查看路径图"}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              postToHost({
+                                type: "EXPORT_MERMAID",
+                                title: `path_${idx + 1}`,
+                                content: buildPathMermaid(
+                                  pathFinderResult.nodes,
+                                  pathFinderResult.edges,
+                                  p.nodeIds,
+                                  p.edgeIds,
+                                  `${pathStart?.name ?? "A"}() -> ${pathEnd?.name ?? "B"}() (路径 #${idx + 1})`
+                                ),
+                              })
+                            }
+                            className="rounded border border-[var(--fs-border)] px-1 py-0 text-[9px] text-[var(--fs-muted)] hover:border-cyan-500 hover:text-[var(--fs-fg)]"
+                            title="导出此路径为 Mermaid"
+                          >
+                            导出
                           </button>
                         </span>
                         <span className="font-mono">累计栈 ~{p.totalStackBytes}B</span>
@@ -1769,10 +2181,11 @@ export const LiveButterflyView: React.FC<Props> = ({
             <div className="relative flex items-center">
               <Search className="pointer-events-none absolute left-1.5 h-3 w-3 text-[var(--fs-muted)]" />
               <input
+                ref={searchInputRef}
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="过滤高亮节点..."
+                placeholder="过滤高亮 (/)..."
                 className="w-32 rounded border border-[var(--fs-border)] bg-[var(--fs-input-bg)] py-0.5 pl-5 pr-5 text-[10px] text-[var(--fs-fg)] outline-none focus:border-cyan-400"
               />
               {searchQuery && (
@@ -1801,12 +2214,30 @@ export const LiveButterflyView: React.FC<Props> = ({
         onKeyDown={handleTreeKeyDown}
       >
         {!slice ? (
-          <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center text-xs text-[var(--fs-muted)]">
+          <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center text-xs text-[var(--fs-muted)]">
             <p className="text-sm font-semibold text-[var(--fs-fg)]">FlowSight — 光标即焦点实时关系图</p>
-            <p>在左侧 C / C++ 编辑器中点击任意函数、全局变量或结构体，此处将实时展示关系透视：</p>
+            <p className="max-w-md">
+              在左侧 C / C++ 编辑器中点击任意函数、全局变量或结构体，此处将实时展示关系透视：
+            </p>
             <p className="font-mono text-[11px] text-[var(--fs-accent-text)]">
               ▲ Called By 上游触发 ➔ ★ 当前焦点 ➔ ▼ Calls 下游调用/回调
             </p>
+            <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+              <button
+                type="button"
+                onClick={() => postToHost({ type: "OPEN_SEARCH_PICKER" })}
+                className="flex items-center gap-1.5 rounded border border-cyan-500/50 bg-cyan-500/15 px-3 py-1.5 text-[11px] font-semibold text-[var(--fs-accent-text)] hover:bg-cyan-500/25"
+              >
+                <Search className="h-3.5 w-3.5" /> 搜索全局符号 (Alt+Shift+F)
+              </button>
+              <button
+                type="button"
+                onClick={() => postToHost({ type: "REQUEST_REINDEX" })}
+                className="flex items-center gap-1.5 rounded border border-[var(--fs-border)] bg-[var(--fs-panel)] px-3 py-1.5 text-[11px] text-[var(--fs-fg)] hover:border-cyan-500"
+              >
+                <RefreshCw className="h-3.5 w-3.5" /> 重新索引工程
+              </button>
+            </div>
           </div>
         ) : viewStyle === "TREE" ? (
           <div ref={treeContainerRef} className="h-full overflow-y-auto px-2 py-2 space-y-2">
@@ -1935,6 +2366,15 @@ export const LiveButterflyView: React.FC<Props> = ({
                   postToHost({ type: "FOCUS_SYMBOL", symbolId: node.id });
                 }
               }}
+              onNodeContextMenu={(e, node) => {
+                e.preventDefault();
+                setContextMenu({
+                  x: e.clientX,
+                  y: e.clientY,
+                  symbol: (node.data as ButterflyNodeData).symbol,
+                  isLsp: node.id.startsWith("lsp:"),
+                });
+              }}
               onEdgeClick={(_, edge) => {
                 const ed = edge.data as RelationEdgeCustomData | undefined;
                 const found = slice.edges.find((x) => x.id === edge.id);
@@ -1968,17 +2408,63 @@ export const LiveButterflyView: React.FC<Props> = ({
                 }
               }}
             >
-              <AutoFitOnFocus focusKey={`${slice.center.id}:${nodes.length}`} />
+              <AutoFitOnFocus
+                focusKey={`${baseLayout.isPathSubgraph ? `path:${highlightedPathIdx}` : slice.center.id}:${nodes.length}`}
+              />
               <Background gap={20} size={1} color="rgba(148,163,184,0.16)" />
               <Controls showInteractive={false} />
               <MiniMap
                 pannable
                 zoomable
                 style={{ background: "var(--fs-panel)", border: "1px solid var(--fs-border)" }}
-                nodeColor="#38bdf8"
+                nodeColor={(n) => {
+                  const nd = n.data as ButterflyNodeData | undefined;
+                  if (!nd) return "#38bdf8";
+                  if (nd.role === "CENTER") return "#06b6d4";
+                  return nd.accentHex || layerColorHex(nd.symbol.layer);
+                }}
                 maskColor="rgba(15, 23, 42, 0.3)"
               />
             </ReactFlow>
+            {baseLayout.isPathSubgraph && pathFinderResult && highlightedPathIdx != null && (
+              <div className="absolute left-3 top-3 z-20 flex flex-wrap items-center gap-2 rounded-lg border border-amber-500/60 bg-[var(--fs-panel)]/95 px-2.5 py-1.5 text-[11px] shadow-lg">
+                <span className="font-semibold text-[var(--fs-amber-fg)]">
+                  🛣️ 路径子图 #{highlightedPathIdx + 1}/{pathFinderResult.paths.length}
+                </span>
+                {pathFinderResult.paths.length > 1 && (
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setHighlightedPathIdx(
+                          (highlightedPathIdx - 1 + pathFinderResult.paths.length) %
+                            pathFinderResult.paths.length
+                        )
+                      }
+                      className="rounded border border-[var(--fs-border)] px-1.5 py-0.5 text-[10px] hover:border-cyan-500"
+                    >
+                      上一条
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setHighlightedPathIdx((highlightedPathIdx + 1) % pathFinderResult.paths.length)
+                      }
+                      className="rounded border border-[var(--fs-border)] px-1.5 py-0.5 text-[10px] hover:border-cyan-500"
+                    >
+                      下一条
+                    </button>
+                  </div>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setHighlightedPathIdx(null)}
+                  className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-[var(--fs-amber-fg)] hover:bg-amber-500/25"
+                >
+                  退出路径图
+                </button>
+              </div>
+            )}
             {selectedEdgeDetail && (
               <div className="absolute top-3 right-3 z-20 max-w-sm rounded-lg border border-[var(--fs-border)] bg-[var(--fs-panel)] p-2.5 text-[11px] shadow-lg">
                 <div className="flex items-center justify-between gap-2">
@@ -2010,19 +2496,174 @@ export const LiveButterflyView: React.FC<Props> = ({
         )}
       </div>
 
+      {/* Unified Right-Click Node Context Menu (Graph & Tree) */}
+      {contextMenu && (
+        <div
+          style={{
+            left: Math.min(contextMenu.x, window.innerWidth - 205),
+            top: Math.min(contextMenu.y, window.innerHeight - 250),
+          }}
+          onMouseDown={(e) => e.stopPropagation()}
+          className="fixed z-50 w-48 rounded-lg border border-[var(--fs-border)] bg-[var(--fs-panel)] py-1 text-[11px] shadow-2xl"
+        >
+          <div className="truncate border-b border-[var(--fs-border)] px-2.5 py-1 font-mono text-[10px] font-semibold text-[var(--fs-accent-text)]">
+            {formatShortQualified(contextMenu.symbol)}()
+          </div>
+          {!contextMenu.isLsp && (
+            <button
+              type="button"
+              onClick={() => {
+                postToHost({ type: "FOCUS_SYMBOL", symbolId: contextMenu.symbol.id });
+                setContextMenu(null);
+              }}
+              className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left hover:bg-[var(--fs-chip-bg)]"
+            >
+              <GitBranch className="h-3 w-3 text-cyan-400" /> 设为当前焦点
+            </button>
+          )}
+          {!contextMenu.isLsp && (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  setPathFinderOpen(true);
+                  setPathStart({ id: contextMenu.symbol.id, name: contextMenu.symbol.name });
+                  setPathStartQuery(contextMenu.symbol.name);
+                  setContextMenu(null);
+                }}
+                className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left hover:bg-[var(--fs-chip-bg)]"
+              >
+                <Route className="h-3 w-3 text-sky-400" /> 设为 A➔B 路径起点
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setPathFinderOpen(true);
+                  setPathEnd({ id: contextMenu.symbol.id, name: contextMenu.symbol.name });
+                  setPathEndQuery(contextMenu.symbol.name);
+                  setContextMenu(null);
+                }}
+                className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left hover:bg-[var(--fs-chip-bg)]"
+              >
+                <Route className="h-3 w-3 text-amber-400" /> 设为 A➔B 路径终点
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const next = [
+                    ...pinnedSymbols.filter((p) => p.id !== contextMenu.symbol.id),
+                    {
+                      id: contextMenu.symbol.id,
+                      name: contextMenu.symbol.name,
+                      qualifiedName: contextMenu.symbol.qualifiedName,
+                      file: contextMenu.symbol.file,
+                    },
+                  ].slice(-10);
+                  postToHost({ type: "UPDATE_PINS", pins: next });
+                  setContextMenu(null);
+                }}
+                className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left hover:bg-[var(--fs-chip-bg)]"
+              >
+                <Pin className="h-3 w-3 text-cyan-400" /> 钉选到顶部标签
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  postToHost({ type: "FOCUS_SYMBOL", symbolId: contextMenu.symbol.id });
+                  postToHost({ type: "SET_UI_MODE", mode: "STUDIO" });
+                  setContextMenu(null);
+                }}
+                className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left hover:bg-[var(--fs-chip-bg)]"
+              >
+                <Compass className="h-3 w-3 text-emerald-400" /> 在全景台 Studio 打开
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              postToHost({
+                type: "COPY_TEXT",
+                text: contextMenu.symbol.signature || `${contextMenu.symbol.qualifiedName}()`,
+                label: "函数签名",
+              });
+              setContextMenu(null);
+            }}
+            className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left hover:bg-[var(--fs-chip-bg)]"
+          >
+            <Copy className="h-3 w-3 text-[var(--fs-muted)]" /> 复制函数签名
+          </button>
+          <div className="my-1 border-t border-[var(--fs-border)]" />
+          <button
+            type="button"
+            onClick={() => {
+              postToHost({ type: "ADD_NOISE_FILTER", name: contextMenu.symbol.name });
+              setContextMenu(null);
+            }}
+            className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-[var(--fs-purple-fg)] hover:bg-[var(--fs-chip-bg)]"
+          >
+            <EyeOff className="h-3 w-3" /> 屏蔽此噪点函数
+          </button>
+          {contextMenu.symbol.file && !contextMenu.symbol.isExternal && (
+            <button
+              type="button"
+              onClick={() => {
+                postToHost({ type: "ADD_EXCLUDED_DIR", dir: dirOfFile(contextMenu.symbol.file) });
+                setContextMenu(null);
+              }}
+              className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-[var(--fs-rose-fg)] hover:bg-[var(--fs-chip-bg)]"
+            >
+              <FolderX className="h-3 w-3" /> 屏蔽目录 ({dirOfFile(contextMenu.symbol.file)})
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Shortcut Help Overlay (?) */}
+      {helpOpen && (
+        <div
+          onClick={() => setHelpOpen(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm rounded-lg border border-[var(--fs-border)] bg-[var(--fs-panel)] p-3 text-xs shadow-2xl space-y-2"
+          >
+            <div className="flex items-center justify-between border-b border-[var(--fs-border)] pb-1.5 font-semibold">
+              <span>FlowSight 快捷键与交互速查</span>
+              <button type="button" onClick={() => setHelpOpen(false)} aria-label="关闭速查">
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+              <span className="font-mono text-[var(--fs-accent-text)]">Alt + R</span><span>切换右侧关系图</span>
+              <span className="font-mono text-[var(--fs-accent-text)]">Alt + L</span><span>锁定 / 跟随焦点</span>
+              <span className="font-mono text-[var(--fs-accent-text)]">Alt + Shift + F</span><span>搜索全局符号</span>
+              <span className="font-mono text-[var(--fs-accent-text)]">Alt + ← / →</span><span>历史后退 / 前进</span>
+              <span className="font-mono text-[var(--fs-accent-text)]">/</span><span>聚焦节点过滤框</span>
+              <span className="font-mono text-[var(--fs-accent-text)]">↑↓←→ / Enter</span><span>大纲树键盘遍历</span>
+              <span className="font-mono text-[var(--fs-accent-text)]">右键节点</span><span>上下文菜单 / 屏蔽</span>
+              <span className="font-mono text-[var(--fs-accent-text)]">滚轮 / +/-控件</span><span>画布平移 / 缩放</span>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Legend */}
-      <div className="flex flex-wrap items-center gap-3 border-t border-[var(--fs-border)] bg-[var(--fs-panel)] px-3 py-1 text-[10px] text-[var(--fs-muted)]">
-        <span>单击: 跳转源码</span>
-        <span>双击: 设为焦点</span>
+      <div className="flex flex-wrap items-center gap-2.5 border-t border-[var(--fs-border)] bg-[var(--fs-panel)] px-3 py-1 text-[10px] text-[var(--fs-muted)]">
+        <span>单击: 跳源码</span>
+        <span>双击: 设焦点</span>
+        <span>右键: 菜单</span>
         {viewStyle === "TREE" ? (
-          <span>↑↓←→ / Enter: 键盘导航</span>
+          <span>↑↓←→ / Enter: 导航</span>
         ) : (
-          <span>滚轮: 平移 · 悬停: 高亮整条链</span>
+          <span>滚轮平移 · 左下角控件缩放</span>
         )}
-        <span className="text-[var(--fs-fg)]">━━▶ 直接调用</span>
+        <span className="text-[var(--fs-fg)]">━━▶ 直接</span>
         <span className="text-cyan-400">╌╌▶ .ops表</span>
         <span className="text-amber-400">╌╌▶ 回调/IRQ</span>
-        <span className="text-emerald-400">╌╌▶ C++虚分派</span>
+        <span className="text-emerald-400">╌╌▶ 虚分派</span>
+        <span className="text-purple-400">╌╌▶ __weak</span>
       </div>
     </div>
   );

@@ -1,11 +1,27 @@
 import React, { useMemo, useState } from "react";
-import { ArrowLeft, Box, Code2, ExternalLink, GitFork, Layers, Lock, Search, Unlock } from "lucide-react";
-import { TypeLayoutDto } from "../../types";
+import {
+  ArrowLeft,
+  Box,
+  ChevronLeft,
+  ChevronRight,
+  Code2,
+  ExternalLink,
+  GitFork,
+  Layers,
+  Lock,
+  Search,
+  Sparkles,
+  Unlock,
+} from "lucide-react";
+import { TypeFieldLayoutDto, TypeLayoutDto } from "../../types";
 import { postToHost } from "../../vscodeApi";
 
 interface Props {
   info: TypeLayoutDto;
   locked?: boolean;
+  canGoBack?: boolean;
+  canGoForward?: boolean;
+  returnLabel?: string;
   canReturnToFunction: boolean;
 }
 
@@ -18,21 +34,100 @@ const FIELD_COLORS = [
   "bg-rose-500/80",
 ];
 
-export const TypeLayoutPanel: React.FC<Props> = ({ info, locked = false, canReturnToFunction }) => {
+const PRIMITIVE_TYPES = new Set([
+  "void",
+  "char",
+  "unsigned char",
+  "signed char",
+  "short",
+  "unsigned short",
+  "int",
+  "unsigned int",
+  "unsigned",
+  "long",
+  "unsigned long",
+  "long long",
+  "unsigned long long",
+  "float",
+  "double",
+  "long double",
+  "bool",
+  "_Bool",
+  "wchar_t",
+  "uint8_t",
+  "int8_t",
+  "uint16_t",
+  "int16_t",
+  "uint32_t",
+  "int32_t",
+  "uint64_t",
+  "int64_t",
+  "size_t",
+  "ssize_t",
+  "uintptr_t",
+  "intptr_t",
+  "ptrdiff_t",
+  "u8",
+  "u16",
+  "u32",
+  "u64",
+  "s8",
+  "s16",
+  "s32",
+  "s64",
+  "BYTE",
+  "WORD",
+  "DWORD",
+  "QWORD",
+]);
+
+function drillableFieldType(f: TypeFieldLayoutDto): string | null {
+  const base = (f.baseType || f.typeStr.replace(/[*[\]:].*$/, "")).trim();
+  if (!base || PRIMITIVE_TYPES.has(base)) return null;
+  return base;
+}
+
+export const TypeLayoutPanel: React.FC<Props> = ({
+  info,
+  locked = false,
+  canGoBack = false,
+  canGoForward = false,
+  returnLabel = "返回函数调用图",
+  canReturnToFunction,
+}) => {
   const [filter, setFilter] = useState("");
+  const [hoveredFieldIdx, setHoveredFieldIdx] = useState<number | null>(null);
   const q = filter.trim().toLowerCase();
 
   const fieldPad = info.fields.reduce((acc, f) => acc + f.paddingBeforeBytes, 0);
   const totalPad = fieldPad + info.tailPaddingBytes;
   const totalBytes = Math.max(1, info.totalBytes);
+  const savableBytes =
+    info.optimizedTotalBytes && info.optimizedTotalBytes < info.totalBytes
+      ? info.totalBytes - info.optimizedTotalBytes
+      : 0;
+
+  // Group packed bitfields sharing the same storage unit for clear visual bar tooltips
+  const bitfieldGroupsByOffset = useMemo(() => {
+    const map = new Map<number, TypeFieldLayoutDto[]>();
+    for (const f of info.fields) {
+      if (f.bitfieldBits !== undefined && f.bitfieldBits !== null) {
+        const arr = map.get(f.offsetBytes) ?? [];
+        arr.push(f);
+        map.set(f.offsetBytes, arr);
+      }
+    }
+    return map;
+  }, [info.fields]);
 
   const filteredFields = useMemo(
     () =>
-      q
-        ? info.fields.filter(
-            (f) => f.name.toLowerCase().includes(q) || f.typeStr.toLowerCase().includes(q)
-          )
-        : info.fields,
+      info.fields
+        .map((f, origIdx) => ({ f, origIdx }))
+        .filter(
+          ({ f }) =>
+            !q || f.name.toLowerCase().includes(q) || f.typeStr.toLowerCase().includes(q)
+        ),
     [info.fields, q]
   );
 
@@ -56,10 +151,34 @@ export const TypeLayoutPanel: React.FC<Props> = ({ info, locked = false, canRetu
     [info.usedBy, q]
   );
 
+  const usedByTotal = info.usedByTotal && info.usedByTotal > info.usedBy.length ? info.usedByTotal : info.usedBy.length;
+
   return (
     <div className="flex h-full w-full flex-col bg-[var(--fs-bg)] text-[var(--fs-fg)]">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--fs-border)] bg-[var(--fs-panel)] px-3 py-2 text-xs">
-        <div className="flex items-center gap-2 min-w-0">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <div className="flex items-center gap-0.5 mr-1">
+            <button
+              type="button"
+              disabled={!canGoBack}
+              onClick={() => postToHost({ type: "HISTORY_BACK" })}
+              className="rounded border border-[var(--fs-border)] p-0.5 text-[var(--fs-muted)] hover:border-cyan-500 disabled:opacity-30"
+              title="后退 (Alt+Left)"
+              aria-label="后退"
+            >
+              <ChevronLeft className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              disabled={!canGoForward}
+              onClick={() => postToHost({ type: "HISTORY_FORWARD" })}
+              className="rounded border border-[var(--fs-border)] p-0.5 text-[var(--fs-muted)] hover:border-cyan-500 disabled:opacity-30"
+              title="前进 (Alt+Right)"
+              aria-label="前进"
+            >
+              <ChevronRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
           <Box className="h-4 w-4 shrink-0 text-[var(--fs-accent-text)]" />
           <span className="rounded bg-[var(--fs-chip-bg)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--fs-muted)]">
             {info.kind}
@@ -76,7 +195,27 @@ export const TypeLayoutPanel: React.FC<Props> = ({ info, locked = false, canRetu
             </span>
           )}
         </div>
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {/* Live 32-bit / 64-bit ABI switcher */}
+          <div
+            className="flex items-center rounded border border-[var(--fs-border)] bg-[var(--fs-bg)] p-0.5 text-[10px]"
+            title="实时对比 32-bit (AAPCS32) 与 64-bit (LP64) 结构体对齐与填充"
+          >
+            {[32, 64].map((bits) => (
+              <button
+                key={bits}
+                type="button"
+                onClick={() => postToHost({ type: "INSPECT_TYPE", name: info.name, archBits: bits })}
+                className={`rounded px-1.5 py-0.5 font-mono ${
+                  info.archBits === bits
+                    ? "bg-cyan-500/25 font-bold text-[var(--fs-accent-text)]"
+                    : "text-[var(--fs-muted)] hover:text-[var(--fs-fg)]"
+                }`}
+              >
+                {bits}b
+              </button>
+            ))}
+          </div>
           {info.absPath && (
             <button
               type="button"
@@ -112,7 +251,7 @@ export const TypeLayoutPanel: React.FC<Props> = ({ info, locked = false, canRetu
               onClick={() => postToHost({ type: "RETURN_TO_FUNCTION" })}
               className="flex items-center gap-1 rounded border border-cyan-500/40 bg-cyan-500/15 px-2 py-1 text-[11px] text-[var(--fs-accent-text)] hover:bg-cyan-500/25"
             >
-              <ArrowLeft className="h-3 w-3" /> 返回函数调用图
+              <ArrowLeft className="h-3 w-3" /> {returnLabel}
             </button>
           )}
         </div>
@@ -124,13 +263,20 @@ export const TypeLayoutPanel: React.FC<Props> = ({ info, locked = false, canRetu
             <span>
               定义位置: {info.file}:{info.line || 1}
             </span>
+            {info.abiLabel && (
+              <span className="rounded bg-[var(--fs-chip-bg)] px-1.5 py-0.5 text-[9px]">
+                ABI: {info.abiLabel}
+              </span>
+            )}
           </div>
         )}
 
         {/* Summary Metrics */}
         <div className="grid grid-cols-3 gap-2">
           <div className="rounded border border-[var(--fs-border)] bg-[var(--fs-panel)] p-2">
-            <div className="text-[10px] text-[var(--fs-muted)]">总大小 ({info.archBits}-bit)</div>
+            <div className="text-[10px] text-[var(--fs-muted)]">
+              总大小 ({info.archBits}-bit{info.abiLabel ? ` · ${info.abiLabel}` : ""})
+            </div>
             <div className="font-mono text-sm font-bold text-[var(--fs-accent-text)]">
               {info.totalBytes} Bytes
             </div>
@@ -151,6 +297,17 @@ export const TypeLayoutPanel: React.FC<Props> = ({ info, locked = false, canRetu
           </div>
         </div>
 
+        {/* Padding optimization hint */}
+        {savableBytes > 0 && info.optimizedTotalBytes && (
+          <div className="flex items-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] text-[var(--fs-emerald-fg)]">
+            <Sparkles className="h-3.5 w-3.5 shrink-0" />
+            <span>
+              内存优化建议：按字段对齐降序重排可将结构体从 <b>{info.totalBytes}B</b> 缩减至{" "}
+              <b>{info.optimizedTotalBytes}B</b>（节省 <b>{savableBytes} Bytes</b> 填充）。
+            </span>
+          </div>
+        )}
+
         {(info.fields.length + (info.methods?.length ?? 0) + info.usedBy.length > 6 || filter) && (
           <div className="relative">
             <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[var(--fs-muted)]" />
@@ -164,14 +321,16 @@ export const TypeLayoutPanel: React.FC<Props> = ({ info, locked = false, canRetu
           </div>
         )}
 
-        {/* Visual Byte Layout Bar (strict proportional widths — no clipping on 35+ fields) */}
+        {/* Visual Byte Layout Bar with Hover Sync + Bitfield unit breakdown */}
         {info.fields.length > 0 && info.kind !== "union" && (
           <div className="rounded-lg border border-[var(--fs-border)] bg-[var(--fs-panel)] p-2.5">
             <div className="mb-1.5 flex items-center justify-between text-[11px] font-semibold">
               <span className="flex items-center gap-1">
                 <Layers className="h-3.5 w-3.5 text-[var(--fs-accent-text)]" /> 内存字节分布条 (0 ~ {info.totalBytes}B)
               </span>
-              <span className="text-[10px] font-normal text-[var(--fs-muted)]">灰色段为对齐填充</span>
+              <span className="text-[10px] font-normal text-[var(--fs-muted)]">
+                悬停联动字段 · 灰色为对齐填充
+              </span>
             </div>
             <div className="overflow-x-auto">
               <div
@@ -180,28 +339,51 @@ export const TypeLayoutPanel: React.FC<Props> = ({ info, locked = false, canRetu
                   minWidth: info.fields.length > 24 ? `${info.fields.length * 14}px` : "100%",
                 }}
               >
-                {info.fields.map((f, idx) => (
-                  <React.Fragment key={`${f.name}_${idx}`}>
-                    {f.paddingBeforeBytes > 0 && (
-                      <div
-                        style={{ flexGrow: f.paddingBeforeBytes, flexBasis: 0 }}
-                        title={`对齐填充: ${f.paddingBeforeBytes}B (位于 ${f.name} 之前)`}
-                        className="h-full min-w-[2px] border-r border-black/20 bg-slate-500/40"
-                      />
-                    )}
-                    {f.sizeBytes > 0 && (
-                      <div
-                        style={{ flexGrow: f.sizeBytes, flexBasis: 0 }}
-                        title={`+${f.offsetBytes}..+${f.offsetBytes + f.sizeBytes} (${f.sizeBytes}B): ${f.typeStr} ${f.name}`}
-                        className={`flex h-full min-w-[3px] items-center justify-center truncate border-r border-black/20 px-0.5 font-mono text-[9px] font-semibold text-white ${
-                          FIELD_COLORS[idx % FIELD_COLORS.length]
-                        }`}
-                      >
-                        {f.sizeBytes / totalBytes >= 0.1 ? f.name : ""}
-                      </div>
-                    )}
-                  </React.Fragment>
-                ))}
+                {info.fields.map((f, idx) => {
+                  const bfGroup =
+                    f.bitfieldBits !== undefined && f.bitfieldBits !== null
+                      ? bitfieldGroupsByOffset.get(f.offsetBytes)
+                      : undefined;
+                  const isHighlighted =
+                    hoveredFieldIdx === idx ||
+                    (hoveredFieldIdx !== null &&
+                      info.fields[hoveredFieldIdx]?.offsetBytes === f.offsetBytes &&
+                      info.fields[hoveredFieldIdx]?.bitfieldBits != null);
+                  const bfTitle = bfGroup
+                    ? `位域存储单元 +${f.offsetBytes}..+${f.offsetBytes + f.sizeBytes} (${f.sizeBytes}B): ` +
+                      bfGroup
+                        .map((b) => `${b.name}:${b.bitfieldBits}b@${b.bitOffset ?? 0}`)
+                        .join(", ")
+                    : `+${f.offsetBytes}..+${f.offsetBytes + f.sizeBytes} (${f.sizeBytes}B): ${f.typeStr} ${f.name}`;
+                  return (
+                    <React.Fragment key={`${f.name}_${idx}`}>
+                      {f.paddingBeforeBytes > 0 && (
+                        <div
+                          style={{ flexGrow: f.paddingBeforeBytes, flexBasis: 0 }}
+                          title={`对齐填充: ${f.paddingBeforeBytes}B (位于 ${f.name} 之前)`}
+                          className="h-full min-w-[2px] border-r border-black/20 bg-slate-500/40"
+                        />
+                      )}
+                      {f.sizeBytes > 0 && (
+                        <div
+                          onMouseEnter={() => setHoveredFieldIdx(idx)}
+                          onMouseLeave={() => setHoveredFieldIdx(null)}
+                          style={{ flexGrow: f.sizeBytes, flexBasis: 0 }}
+                          title={bfTitle}
+                          className={`flex h-full min-w-[3px] cursor-pointer items-center justify-center truncate border-r border-black/20 px-0.5 font-mono text-[9px] font-semibold text-white transition-all ${
+                            FIELD_COLORS[idx % FIELD_COLORS.length]
+                          } ${isHighlighted ? "ring-2 ring-inset ring-white brightness-110" : ""}`}
+                        >
+                          {f.sizeBytes / totalBytes >= 0.09
+                            ? bfGroup && bfGroup.length > 1
+                              ? `bits(${bfGroup.length})`
+                              : f.name
+                            : ""}
+                        </div>
+                      )}
+                    </React.Fragment>
+                  );
+                })}
                 {info.tailPaddingBytes > 0 && (
                   <div
                     style={{ flexGrow: info.tailPaddingBytes, flexBasis: 0 }}
@@ -226,31 +408,65 @@ export const TypeLayoutPanel: React.FC<Props> = ({ info, locked = false, canRetu
                 <thead>
                   <tr className="border-b border-[var(--fs-border)] text-[var(--fs-muted)]">
                     <th className="py-1 pr-2">Offset</th>
-                    <th className="py-1 pr-2">Size</th>
+                    <th className="py-1 pr-2">Size / Bits</th>
                     <th className="py-1 pr-2">Pad</th>
                     <th className="py-1 pr-2">Type</th>
                     <th className="py-1">Field</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredFields.map((f, idx) => (
-                    <tr key={`${f.name}_${idx}`} className="border-b border-[var(--fs-border)]/50">
-                      <td className="py-1 pr-2 text-[var(--fs-accent-text)]">+{f.offsetBytes}</td>
-                      <td className="py-1 pr-2">{f.sizeBytes > 0 ? `${f.sizeBytes}B` : "bit"}</td>
-                      <td className="py-1 pr-2 text-[var(--fs-amber-fg)]">
-                        {f.paddingBeforeBytes > 0 ? `+${f.paddingBeforeBytes}B` : "-"}
-                      </td>
-                      <td className="py-1 pr-2 text-[var(--fs-muted)]">{f.typeStr}</td>
-                      <td className="py-1 font-semibold">
-                        {f.name}
-                        {f.isFnPtr && (
-                          <span className="ml-1 rounded bg-amber-500/20 px-1 text-[9px] text-[var(--fs-amber-fg)]">
-                            fn*
-                          </span>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
+                  {filteredFields.map(({ f, origIdx }) => {
+                    const drillType = drillableFieldType(f);
+                    const isRowHovered = hoveredFieldIdx === origIdx;
+                    const bitLabel =
+                      f.bitfieldBits !== undefined && f.bitfieldBits !== null
+                        ? `${f.bitfieldBits}b [${f.bitOffset ?? 0}..${(f.bitOffset ?? 0) + f.bitfieldBits - 1}]`
+                        : `${f.sizeBytes}B`;
+                    return (
+                      <tr
+                        key={`${f.name}_${origIdx}`}
+                        onMouseEnter={() => setHoveredFieldIdx(origIdx)}
+                        onMouseLeave={() => setHoveredFieldIdx(null)}
+                        className={`border-b border-[var(--fs-border)]/50 transition-colors ${
+                          isRowHovered ? "bg-cyan-500/15" : ""
+                        }`}
+                      >
+                        <td className="py-1 pr-2 text-[var(--fs-accent-text)]">+{f.offsetBytes}</td>
+                        <td className="py-1 pr-2 whitespace-nowrap">{bitLabel}</td>
+                        <td className="py-1 pr-2 text-[var(--fs-amber-fg)]">
+                          {f.paddingBeforeBytes > 0 ? `+${f.paddingBeforeBytes}B` : "-"}
+                        </td>
+                        <td className="py-1 pr-2">
+                          {drillType ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                postToHost({
+                                  type: "INSPECT_TYPE",
+                                  name: drillType,
+                                  archBits: info.archBits,
+                                })
+                              }
+                              className="text-left text-[var(--fs-accent-text)] underline decoration-dotted hover:opacity-80"
+                              title={`点击下钻查看 ${drillType} 结构体布局`}
+                            >
+                              {f.typeStr}
+                            </button>
+                          ) : (
+                            <span className="text-[var(--fs-muted)]">{f.typeStr}</span>
+                          )}
+                        </td>
+                        <td className="py-1 font-semibold">
+                          {f.name}
+                          {f.isFnPtr && (
+                            <span className="ml-1 rounded bg-amber-500/20 px-1 text-[9px] text-[var(--fs-amber-fg)]">
+                              fn*
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -274,10 +490,18 @@ export const TypeLayoutPanel: React.FC<Props> = ({ info, locked = false, canRetu
                       postToHost({ type: "JUMP_TO_SOURCE", absPath: info.absPath, line: m.lineStart });
                     }
                   }}
+                  onKeyDown={(e) => {
+                    if ((e.key === "Enter" || e.key === " ") && info.absPath) {
+                      e.preventDefault();
+                      postToHost({ type: "JUMP_TO_SOURCE", absPath: info.absPath, line: m.lineStart });
+                    }
+                  }}
                   className="flex cursor-pointer items-center justify-between gap-2 rounded border border-[var(--fs-border)] bg-[var(--fs-bg)] px-2 py-1 font-mono text-[10px] hover:border-cyan-500"
                   title={m.signature}
                 >
-                  <span className="truncate font-semibold">{m.name}({m.paramTypeSig.join(", ")})</span>
+                  <span className="truncate font-semibold">
+                    {m.name}({m.paramTypeSig.join(", ")})
+                  </span>
                   <div className="flex shrink-0 items-center gap-1 text-[9px]">
                     {m.isPureVirtual && (
                       <span className="rounded bg-rose-500/20 px-1 text-[var(--fs-rose-fg)]">=0</span>
@@ -315,7 +539,7 @@ export const TypeLayoutPanel: React.FC<Props> = ({ info, locked = false, canRetu
                   <button
                     key={b}
                     type="button"
-                    onClick={() => postToHost({ type: "INSPECT_TYPE", name: b })}
+                    onClick={() => postToHost({ type: "INSPECT_TYPE", name: b, archBits: info.archBits })}
                     className="rounded border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 font-mono text-[var(--fs-sky-fg)] hover:bg-sky-500/25"
                   >
                     {b}
@@ -330,7 +554,7 @@ export const TypeLayoutPanel: React.FC<Props> = ({ info, locked = false, canRetu
                   <button
                     key={d}
                     type="button"
-                    onClick={() => postToHost({ type: "INSPECT_TYPE", name: d })}
+                    onClick={() => postToHost({ type: "INSPECT_TYPE", name: d, archBits: info.archBits })}
                     className="rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[var(--fs-emerald-fg)] hover:bg-emerald-500/25"
                   >
                     {d}
@@ -344,9 +568,16 @@ export const TypeLayoutPanel: React.FC<Props> = ({ info, locked = false, canRetu
         {/* Used By Functions */}
         {info.usedBy.length > 0 && (
           <div className="rounded-lg border border-[var(--fs-border)] bg-[var(--fs-panel)] p-2.5">
-            <div className="mb-1.5 font-semibold text-[11px]">
-              引用此类型的函数 ({filteredUsedBy.length}
-              {q && filteredUsedBy.length !== info.usedBy.length ? `/${info.usedBy.length}` : ""})
+            <div className="mb-1.5 flex items-center justify-between font-semibold text-[11px]">
+              <span>
+                引用此类型的函数 ({filteredUsedBy.length}
+                {usedByTotal > filteredUsedBy.length ? ` / 共 ${usedByTotal}` : ""})
+              </span>
+              {usedByTotal > info.usedBy.length && (
+                <span className="text-[10px] font-normal text-[var(--fs-muted)]">
+                  展示前 {info.usedBy.length} 个
+                </span>
+              )}
             </div>
             <div className="flex flex-wrap gap-1.5">
               {filteredUsedBy.map((u) => (
