@@ -2,13 +2,14 @@
 """校验打包出来的 FlowSight VSIX 内容。
 
 用法：
-    python scripts/verify-vsix.py <vsix> universal        # 一个包同时装 Linux + Windows 引擎
-    python scripts/verify-vsix.py <vsix> linux-x64        # 只装单个平台引擎的包
+    python scripts/verify-vsix.py <vsix> universal        # 通用包（内置 Linux / Windows / macOS 五平台引擎）
+    python scripts/verify-vsix.py <vsix> win32-x64        # 只装单个平台引擎的包
 
 universal 模式断言：
   * 扩展宿主 out/extension.js、webview media/assets/index.js、package.json 存在；
-  * extension/bin/linux-x64/flowsightd 与 extension/bin/win32-x64/flowsightd.exe 同时存在；
-  * 没有其它平台的 bin 目录（避免把 darwin/arm64 之类的空目录带进来）；
+  * linux-x64 / linux-arm64 / win32-x64 / darwin-arm64 / darwin-x64 五套引擎同时存在且非空；
+  * POSIX 引擎具有显式 +x 可执行权限（拒绝 unix_mode == 0 或缺少 +x）；
+  * 没有其它未声明平台的 bin 目录；
   * vsixmanifest 不带 TargetPlatform（否则只能在单一平台安装）。
 
 单平台模式断言：
@@ -36,6 +37,7 @@ ENGINES = {
     "linux-x64": "extension/bin/linux-x64/flowsightd",
     "linux-arm64": "extension/bin/linux-arm64/flowsightd",
     "win32-x64": "extension/bin/win32-x64/flowsightd.exe",
+    "win32-arm64": "extension/bin/win32-arm64/flowsightd.exe",
     "darwin-arm64": "extension/bin/darwin-arm64/flowsightd",
     "darwin-x64": "extension/bin/darwin-x64/flowsightd",
 }
@@ -56,14 +58,17 @@ def read_target_platform(zf: zipfile.ZipFile) -> str | None:
 
 def main(argv: list[str]) -> int:
     if len(argv) != 3:
-        print("usage: verify-vsix.py <vsix> <universal|linux-x64|win32-x64>", file=sys.stderr)
+        print(
+            f"usage: verify-vsix.py <vsix> <universal|{'|'.join(sorted(ENGINES))}>",
+            file=sys.stderr,
+        )
         return 2
 
     vsix, mode = argv[1], argv[2]
 
     if mode == "universal":
         required = BASE_REQUIRED + tuple(ENGINES[p] for p in UNIVERSAL_PLATFORMS)
-        allowed = set(ENGINES.keys())
+        allowed = set(UNIVERSAL_PLATFORMS)
     elif mode in ENGINES:
         required = BASE_REQUIRED + (ENGINES[mode],)
         allowed = {mode}
@@ -84,7 +89,10 @@ def main(argv: list[str]) -> int:
     foreign = sorted(
         name
         for name in names
-        if name.startswith("extension/bin/") and name.split("/")[2] not in allowed
+        if name.startswith("extension/bin/")
+        and len(name.split("/")) >= 3
+        and name.split("/")[2]
+        and name.split("/")[2] not in allowed
     )
 
     print(f"VSIX: {vsix}")
@@ -105,8 +113,10 @@ def main(argv: list[str]) -> int:
                 problems.append(f"daemon binary is empty (0 bytes): {eng_path}")
             if not eng_path.endswith(".exe"):
                 unix_mode = (info.external_attr >> 16) & 0o777
-                if unix_mode != 0 and (unix_mode & 0o111) == 0:
-                    problems.append(f"Unix daemon binary missing +x permission ({oct(unix_mode)}): {eng_path}")
+                if unix_mode == 0 or (unix_mode & 0o111) == 0:
+                    problems.append(
+                        f"Unix daemon binary missing +x permission ({oct(unix_mode)}): {eng_path}"
+                    )
 
     if target_platform is None:
         problems.append("extension.vsixmanifest not found in the package")

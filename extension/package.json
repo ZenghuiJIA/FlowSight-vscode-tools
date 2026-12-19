@@ -2,7 +2,7 @@
   "name": "flowsight",
   "displayName": "FlowSight — C/C++ Live Call & Callback Lens",
   "description": "Source Insight-style cursor-driven call graph, zero-build MCU/Linux/C++ implicit callback stitching, worst-case stack (WCS) analysis, and porting boundary extractor.",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "publisher": "FlowSight",
   "license": "MIT",
   "icon": "icon.png",
@@ -34,9 +34,22 @@
   "activationEvents": [
     "onLanguage:c",
     "onLanguage:cpp",
+    "onLanguage:cuda-cpp",
+    "onLanguage:objective-c",
+    "onLanguage:objective-cpp",
     "workspaceContains:**/*.c",
+    "workspaceContains:**/*.cc",
     "workspaceContains:**/*.cpp",
+    "workspaceContains:**/*.cxx",
+    "workspaceContains:**/*.hpp",
+    "workspaceContains:**/*.hh",
+    "workspaceContains:**/*.hxx",
+    "workspaceContains:**/CMakeLists.txt",
+    "workspaceContains:**/compile_commands.json",
     "workspaceContains:**/*.uvprojx",
+    "workspaceContains:**/*.uvproj",
+    "workspaceContains:**/*.ewp",
+    "workspaceContains:**/eide.yml",
     "workspaceContains:**/Kbuild",
     "onView:flowsight.entriesView",
     "onView:flowsight.bottomRelationView"
@@ -131,8 +144,18 @@
         "icon": "$(sort-precedence)"
       },
       {
+        "command": "flowsight.selectEntry",
+        "title": "FlowSight: Jump to Source & Open Live Relation"
+      },
+      {
         "command": "flowsight.openEntryInButterfly",
-        "title": "FlowSight: Open in Live Relation Graph"
+        "title": "FlowSight: Open in Live Relation Graph",
+        "icon": "$(type-hierarchy-sub)"
+      },
+      {
+        "command": "flowsight.openEntryInStudio",
+        "title": "FlowSight: Open Entry in Architecture & Porting Studio",
+        "icon": "$(project)"
       },
       {
         "command": "flowsight.setPathStart",
@@ -164,10 +187,32 @@
       }
     ],
     "menus": {
+      "commandPalette": [
+        {
+          "command": "flowsight.selectEntry",
+          "when": "false"
+        },
+        {
+          "command": "flowsight.openEntryInButterfly",
+          "when": "false"
+        },
+        {
+          "command": "flowsight.openEntryInStudio",
+          "when": "false"
+        },
+        {
+          "command": "flowsight.jumpEntrySource",
+          "when": "false"
+        },
+        {
+          "command": "flowsight.openSymbolInGraph",
+          "when": "false"
+        }
+      ],
       "editor/title": [
         {
           "command": "flowsight.showRelationAtCursor",
-          "when": "editorLangId == c || editorLangId == cpp || editorLangId == objective-c || editorLangId == objective-cpp || resourceExtname == .h || resourceExtname == .hpp || resourceExtname == .hh || resourceExtname == .hxx || resourceExtname == .inl",
+          "when": "editorLangId == c || editorLangId == cpp || editorLangId == cuda-cpp || editorLangId == objective-c || editorLangId == objective-cpp || resourceExtname == .c || resourceExtname == .C || resourceExtname == .cc || resourceExtname == .cpp || resourceExtname == .cxx || resourceExtname == .h || resourceExtname == .H || resourceExtname == .hpp || resourceExtname == .hh || resourceExtname == .hxx || resourceExtname == .inl || resourceExtname == .ipp || resourceExtname == .tpp || resourceExtname == .inc || resourceExtname == .ixx",
           "group": "navigation"
         }
       ],
@@ -205,6 +250,11 @@
           "group": "inline@2"
         },
         {
+          "command": "flowsight.openEntryInStudio",
+          "when": "view == flowsight.entriesView && viewItem == flowsightEntry",
+          "group": "inline@3"
+        },
+        {
           "command": "flowsight.setPathStart",
           "when": "view == flowsight.entriesView && viewItem == flowsightEntry",
           "group": "flowsight_path@1"
@@ -218,22 +268,22 @@
       "editor/context": [
         {
           "command": "flowsight.showRelationAtCursor",
-          "when": "editorLangId == c || editorLangId == cpp || editorLangId == objective-c || editorLangId == objective-cpp || resourceExtname == .h || resourceExtname == .hpp || resourceExtname == .hh || resourceExtname == .hxx || resourceExtname == .inl",
+          "when": "editorLangId == c || editorLangId == cpp || editorLangId == cuda-cpp || editorLangId == objective-c || editorLangId == objective-cpp || resourceExtname == .c || resourceExtname == .C || resourceExtname == .cc || resourceExtname == .cpp || resourceExtname == .cxx || resourceExtname == .h || resourceExtname == .H || resourceExtname == .hpp || resourceExtname == .hh || resourceExtname == .hxx || resourceExtname == .inl || resourceExtname == .ipp || resourceExtname == .tpp || resourceExtname == .inc || resourceExtname == .ixx",
           "group": "navigation@1"
         },
         {
           "command": "flowsight.openStudio",
-          "when": "editorLangId == c || editorLangId == cpp || editorLangId == objective-c || editorLangId == objective-cpp || resourceExtname == .h || resourceExtname == .hpp || resourceExtname == .hh || resourceExtname == .hxx || resourceExtname == .inl",
+          "when": "editorLangId == c || editorLangId == cpp || editorLangId == cuda-cpp || editorLangId == objective-c || editorLangId == objective-cpp || resourceExtname == .c || resourceExtname == .C || resourceExtname == .cc || resourceExtname == .cpp || resourceExtname == .cxx || resourceExtname == .h || resourceExtname == .H || resourceExtname == .hpp || resourceExtname == .hh || resourceExtname == .hxx || resourceExtname == .inl || resourceExtname == .ipp || resourceExtname == .tpp || resourceExtname == .inc || resourceExtname == .ixx",
           "group": "navigation@2"
         },
         {
           "command": "flowsight.setPathStart",
-          "when": "editorLangId == c || editorLangId == cpp || editorLangId == objective-c || editorLangId == objective-cpp || resourceExtname == .h || resourceExtname == .hpp || resourceExtname == .hh || resourceExtname == .hxx || resourceExtname == .inl",
+          "when": "editorLangId == c || editorLangId == cpp || editorLangId == cuda-cpp || editorLangId == objective-c || editorLangId == objective-cpp || resourceExtname == .c || resourceExtname == .C || resourceExtname == .cc || resourceExtname == .cpp || resourceExtname == .cxx || resourceExtname == .h || resourceExtname == .H || resourceExtname == .hpp || resourceExtname == .hh || resourceExtname == .hxx || resourceExtname == .inl || resourceExtname == .ipp || resourceExtname == .tpp || resourceExtname == .inc || resourceExtname == .ixx",
           "group": "flowsight_path@1"
         },
         {
           "command": "flowsight.setPathEnd",
-          "when": "editorLangId == c || editorLangId == cpp || editorLangId == objective-c || editorLangId == objective-cpp || resourceExtname == .h || resourceExtname == .hpp || resourceExtname == .hh || resourceExtname == .hxx || resourceExtname == .inl",
+          "when": "editorLangId == c || editorLangId == cpp || editorLangId == cuda-cpp || editorLangId == objective-c || editorLangId == objective-cpp || resourceExtname == .c || resourceExtname == .C || resourceExtname == .cc || resourceExtname == .cpp || resourceExtname == .cxx || resourceExtname == .h || resourceExtname == .H || resourceExtname == .hpp || resourceExtname == .hh || resourceExtname == .hxx || resourceExtname == .inl || resourceExtname == .ipp || resourceExtname == .tpp || resourceExtname == .inc || resourceExtname == .ixx",
           "group": "flowsight_path@2"
         }
       ]
@@ -242,27 +292,32 @@
       {
         "command": "flowsight.showRelationAtCursor",
         "key": "alt+shift+r",
-        "when": "(editorLangId == c || editorLangId == cpp || editorLangId == objective-c || editorLangId == objective-cpp || resourceExtname == .h || resourceExtname == .hpp || resourceExtname == .hh || resourceExtname == .hxx || resourceExtname == .inl) && !findInputFocussed"
+        "mac": "cmd+shift+r",
+        "when": "(editorLangId == c || editorLangId == cpp || editorLangId == cuda-cpp || editorLangId == objective-c || editorLangId == objective-cpp || resourceExtname == .h || resourceExtname == .H || resourceExtname == .hpp || resourceExtname == .hh || resourceExtname == .hxx || resourceExtname == .inl || resourceExtname == .ipp || resourceExtname == .tpp || resourceExtname == .inc || resourceExtname == .ixx) && !findInputFocussed"
       },
       {
         "command": "flowsight.toggleLiveRelation",
         "key": "alt+r",
-        "when": "(editorLangId == c || editorLangId == cpp || editorLangId == objective-c || editorLangId == objective-cpp || resourceExtname == .h || resourceExtname == .hpp || activeWebviewPanelId == 'flowsight.liveRelation' || focusedView == 'flowsight.bottomRelationView') && !findInputFocussed"
+        "mac": "cmd+alt+r",
+        "when": "(editorLangId == c || editorLangId == cpp || editorLangId == cuda-cpp || editorLangId == objective-c || editorLangId == objective-cpp || resourceExtname == .h || resourceExtname == .H || resourceExtname == .hpp || resourceExtname == .hh || resourceExtname == .hxx || resourceExtname == .inl || resourceExtname == .ipp || resourceExtname == .tpp || resourceExtname == .inc || resourceExtname == .ixx || activeWebviewPanelId == 'flowsight.liveRelation' || focusedView == 'flowsight.bottomRelationView') && !findInputFocussed"
       },
       {
         "command": "flowsight.toggleLock",
         "key": "alt+l",
-        "when": "editorLangId == c || editorLangId == cpp || activeWebviewPanelId == 'flowsight.liveRelation' || focusedView == 'flowsight.bottomRelationView'"
+        "mac": "cmd+alt+l",
+        "when": "editorLangId == c || editorLangId == cpp || editorLangId == cuda-cpp || editorLangId == objective-c || editorLangId == objective-cpp || resourceExtname == .h || resourceExtname == .H || resourceExtname == .hpp || resourceExtname == .hh || resourceExtname == .hxx || resourceExtname == .inl || resourceExtname == .ipp || resourceExtname == .tpp || resourceExtname == .inc || resourceExtname == .ixx || activeWebviewPanelId == 'flowsight.liveRelation' || focusedView == 'flowsight.bottomRelationView'"
       },
       {
         "command": "flowsight.searchSymbol",
         "key": "alt+shift+f",
-        "when": "editorLangId == c || editorLangId == cpp || activeWebviewPanelId == 'flowsight.liveRelation' || focusedView == 'flowsight.bottomRelationView'"
+        "mac": "cmd+alt+f",
+        "when": "editorLangId == c || editorLangId == cpp || editorLangId == cuda-cpp || editorLangId == objective-c || editorLangId == objective-cpp || resourceExtname == .h || resourceExtname == .H || resourceExtname == .hpp || resourceExtname == .hh || resourceExtname == .hxx || resourceExtname == .inl || resourceExtname == .ipp || resourceExtname == .tpp || resourceExtname == .inc || resourceExtname == .ixx || activeWebviewPanelId == 'flowsight.liveRelation' || focusedView == 'flowsight.bottomRelationView'"
       },
       {
         "command": "flowsight.openStudio",
         "key": "alt+shift+s",
-        "when": "editorLangId == c || editorLangId == cpp || activeWebviewPanelId == 'flowsight.liveRelation' || focusedView == 'flowsight.bottomRelationView'"
+        "mac": "cmd+alt+s",
+        "when": "editorLangId == c || editorLangId == cpp || editorLangId == cuda-cpp || editorLangId == objective-c || editorLangId == objective-cpp || resourceExtname == .h || resourceExtname == .H || resourceExtname == .hpp || resourceExtname == .hh || resourceExtname == .hxx || resourceExtname == .inl || resourceExtname == .ipp || resourceExtname == .tpp || resourceExtname == .inc || resourceExtname == .ixx || activeWebviewPanelId == 'flowsight.liveRelation' || focusedView == 'flowsight.bottomRelationView'"
       }
     ],
     "configuration": {

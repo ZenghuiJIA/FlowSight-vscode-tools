@@ -466,8 +466,18 @@ pub struct FuncSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeclRef {
     pub name: String,
+    #[serde(default)]
+    pub qualified_name: String,
+    #[serde(default)]
+    pub signature: String,
+    #[serde(default)]
+    pub param_type_sig: Vec<String>,
     pub is_extern: bool,
     pub line: usize,
+    #[serde(default)]
+    pub name_line: usize,
+    #[serde(default)]
+    pub name_col: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

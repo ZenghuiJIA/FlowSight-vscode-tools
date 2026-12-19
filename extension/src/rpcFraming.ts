@@ -4,11 +4,36 @@ export interface FrameParseResult {
   errors: string[];
 }
 
+/** Maximum single JSON-RPC frame body size (64 MiB) to guard against stream corruption. */
+export const MAX_RPC_FRAME_BYTES = 64 * 1024 * 1024;
+
+function findHeaderTerminator(
+  buf: Buffer,
+  offset: number
+): { sepIdx: number; sepLen: number } | null {
+  const crlfIdx = buf.indexOf("\r\n\r\n", offset);
+  const lfIdx = buf.indexOf("\n\n", offset);
+  if (crlfIdx < 0 && lfIdx < 0) {
+    return null;
+  }
+  if (crlfIdx >= 0 && (lfIdx < 0 || crlfIdx <= lfIdx)) {
+    return { sepIdx: crlfIdx, sepLen: 4 };
+  }
+  return { sepIdx: lfIdx, sepLen: 2 };
+}
+
 /**
  * Pure incremental Content-Length JSON-RPC frame extractor shared between
  * `DaemonClient` and automated unit tests.
+ *
+ * Supports standard `\r\n\r\n` and fallback `\n\n` header terminators, bounds frame sizes,
+ * and copies trailing remainders so multi-MB concat buffers are never pinned in heap.
  */
-export function extractFramesFromChunks(chunks: Buffer[], totalLen: number): FrameParseResult {
+export function extractFramesFromChunks(
+  chunks: Buffer[],
+  totalLen: number,
+  maxBodyBytes = MAX_RPC_FRAME_BYTES
+): FrameParseResult {
   if (chunks.length === 0 || totalLen === 0) {
     return { messages: [], remainder: Buffer.alloc(0), errors: [] };
   }
@@ -18,18 +43,24 @@ export function extractFramesFromChunks(chunks: Buffer[], totalLen: number): Fra
   let offset = 0;
 
   while (offset < buf.length) {
-    const sepIdx = buf.indexOf("\r\n\r\n", offset);
-    if (sepIdx < 0) {
+    const term = findHeaderTerminator(buf, offset);
+    if (!term) {
       break;
     }
+    const { sepIdx, sepLen } = term;
     const headerStr = buf.subarray(offset, sepIdx).toString("utf8");
-    const match = /Content-Length:\s*(\d+)/i.exec(headerStr);
+    const match = /Content-Length:\s*(-?\d+)/i.exec(headerStr);
     if (!match) {
-      offset = sepIdx + 4;
+      offset = sepIdx + sepLen;
       continue;
     }
     const bodyLen = parseInt(match[1], 10);
-    const bodyStart = sepIdx + 4;
+    const bodyStart = sepIdx + sepLen;
+    if (!Number.isFinite(bodyLen) || bodyLen < 0 || bodyLen > maxBodyBytes) {
+      errors.push(`Invalid or oversized Content-Length: ${match[1]}`);
+      offset = bodyStart;
+      continue;
+    }
     const totalEnd = bodyStart + bodyLen;
     if (buf.length < totalEnd) {
       break;
@@ -44,7 +75,15 @@ export function extractFramesFromChunks(chunks: Buffer[], totalLen: number): Fra
     }
   }
 
-  const remainder = offset >= buf.length ? Buffer.alloc(0) : buf.subarray(offset);
+  let remainder: Buffer;
+  if (offset >= buf.length) {
+    remainder = Buffer.alloc(0);
+  } else if (offset === 0) {
+    remainder = buf;
+  } else {
+    // Copy slice so large consumed `buf` ArrayBuffers can be garbage-collected immediately
+    remainder = Buffer.from(buf.subarray(offset));
+  }
   return { messages, remainder, errors };
 }
 

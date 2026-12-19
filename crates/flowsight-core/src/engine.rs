@@ -1,4 +1,7 @@
-use crate::ast_parser::{extract_active_includes, parse_file_summary};
+use crate::ast_parser::{
+    extract_active_includes, extract_active_includes_with_pruned, parse_file_summary,
+    parse_file_summary_with_context,
+};
 use crate::cache_store::{
     blake3_bytes, default_cache_dir, file_mtime_and_size, hash_defines, load_cache,
     save_cache_merged, AsyncCacheWriter,
@@ -88,6 +91,7 @@ pub struct WorkspaceEngine {
     cache_writer: AsyncCacheWriter,
     last_change_fast_patched: bool,
     unsaved_buffers: HashMap<String, String>,
+    unindexable_files: HashSet<String>,
 }
 
 impl WorkspaceEngine {
@@ -274,8 +278,26 @@ impl WorkspaceEngine {
         }
 
         let mut summaries: HashMap<String, FileSymbolSummary> = HashMap::new();
-        let mut to_parse_headers: Vec<(String, PathBuf, String, u128, u64, [u8; 32])> = Vec::new();
-        let mut to_parse_sources: Vec<(String, PathBuf, String, u128, u64, [u8; 32])> = Vec::new();
+        let mut to_parse_headers: Vec<(
+            String,
+            PathBuf,
+            String,
+            u128,
+            u64,
+            [u8; 32],
+            crate::preprocessor::PruneResult,
+            usize,
+        )> = Vec::new();
+        let mut to_parse_sources: Vec<(
+            String,
+            PathBuf,
+            String,
+            u128,
+            u64,
+            [u8; 32],
+            crate::preprocessor::PruneResult,
+            usize,
+        )> = Vec::new();
         let mut cache_hit_count = 0usize;
         let mut discovered_headers = 0usize;
         let mut bfs_defines = defines_map.clone();
@@ -328,16 +350,39 @@ impl WorkspaceEngine {
                         }
                     }
                     if active_includes.is_none() {
-                        let (incs, cfg_defs) =
-                            extract_active_includes(&text, &bfs_defines, strict_macros, is_cfg_hdr);
+                        let pre_def_len = bfs_defines.len();
+                        let (pruned, incs, cfg_defs) = extract_active_includes_with_pruned(
+                            &text,
+                            &bfs_defines,
+                            strict_macros,
+                            is_cfg_hdr,
+                        );
                         if is_cfg_hdr {
                             merge_non_guard_defines(&mut bfs_defines, &cfg_defs);
                         }
                         active_includes = Some(incs);
                         if is_hdr {
-                            to_parse_headers.push((rel.clone(), abs.clone(), text, mtime_ns, file_size, chash));
+                            to_parse_headers.push((
+                                rel.clone(),
+                                abs.clone(),
+                                text,
+                                mtime_ns,
+                                file_size,
+                                chash,
+                                pruned,
+                                pre_def_len,
+                            ));
                         } else {
-                            to_parse_sources.push((rel.clone(), abs.clone(), text, mtime_ns, file_size, chash));
+                            to_parse_sources.push((
+                                rel.clone(),
+                                abs.clone(),
+                                text,
+                                mtime_ns,
+                                file_size,
+                                chash,
+                                pruned,
+                                pre_def_len,
+                            ));
                         }
                     }
                 }
@@ -372,7 +417,9 @@ impl WorkspaceEngine {
             {
                 break;
             }
-            for (rel, abs, text, _, _, _) in to_parse_sources.iter().chain(to_parse_headers.iter()) {
+            for (rel, abs, text, _, _, _, _, _) in
+                to_parse_sources.iter().chain(to_parse_headers.iter())
+            {
                 let scan_defs = if is_header_path(rel) && is_config_header_name(rel) {
                     &defines_map
                 } else {
@@ -422,6 +469,8 @@ impl WorkspaceEngine {
 
         let empty_consts = HashMap::new();
         let empty_vars = HashMap::new();
+        let empty_classes = HashMap::new();
+        let final_bfs_def_len = bfs_defines.len();
 
         if !to_parse_headers.is_empty() {
             on_progress(IndexProgressPayload {
@@ -431,61 +480,49 @@ impl WorkspaceEngine {
                 indexed_files: cache_hit_count,
                 total_files,
             });
+            let parse_one_hdr = |(rel, abs, text, mt, sz, ch, pre, pre_len): &(
+                String,
+                PathBuf,
+                String,
+                u128,
+                u64,
+                [u8; 32],
+                crate::preprocessor::PruneResult,
+                usize,
+            )| {
+                let is_cfg = is_config_header_name(rel);
+                let hdr_defs = if is_cfg { &defines_map } else { &bfs_defines };
+                let reuse_pre = if !is_cfg && *pre_len == final_bfs_def_len {
+                    Some(pre)
+                } else {
+                    None
+                };
+                parse_file_summary_with_context(
+                    rel,
+                    abs,
+                    text,
+                    *mt,
+                    *sz,
+                    *ch,
+                    hdr_defs,
+                    strict_macros,
+                    &empty_consts,
+                    &empty_vars,
+                    &empty_classes,
+                    reuse_pre,
+                )
+            };
             let parsed_hdrs: Vec<FileSymbolSummary> = if let Some(ref p) = pool {
-                p.install(|| {
-                    to_parse_headers
-                        .par_iter()
-                        .map(|(rel, abs, text, mt, sz, ch)| {
-                            let hdr_defs = if is_config_header_name(rel) {
-                                &defines_map
-                            } else {
-                                &bfs_defines
-                            };
-                            parse_file_summary(
-                                rel,
-                                abs,
-                                text,
-                                *mt,
-                                *sz,
-                                *ch,
-                                hdr_defs,
-                                strict_macros,
-                                &empty_consts,
-                                &empty_vars,
-                            )
-                        })
-                        .collect()
-                })
+                p.install(|| to_parse_headers.par_iter().map(parse_one_hdr).collect())
             } else {
-                to_parse_headers
-                    .iter()
-                    .map(|(rel, abs, text, mt, sz, ch)| {
-                        let hdr_defs = if is_config_header_name(rel) {
-                            &defines_map
-                        } else {
-                            &bfs_defines
-                        };
-                        parse_file_summary(
-                            rel,
-                            abs,
-                            text,
-                            *mt,
-                            *sz,
-                            *ch,
-                            hdr_defs,
-                            strict_macros,
-                            &empty_consts,
-                            &empty_vars,
-                        )
-                    })
-                    .collect()
+                to_parse_headers.iter().map(parse_one_hdr).collect()
             };
             for s in parsed_hdrs {
                 summaries.insert(s.rel_file.clone(), s);
             }
         }
 
-        // Gather global constants & header var types for source parsing
+        // Gather global constants, header var types, and C++ class member fields for source parsing
         let mut ext_consts: HashMap<String, i64> = HashMap::new();
         let mut ext_var_types: HashMap<String, String> = HashMap::new();
         for s in summaries.values() {
@@ -498,6 +535,7 @@ impl WorkspaceEngine {
                 }
             }
         }
+        let ext_class_fields = collect_class_fields_from_summaries(&summaries);
 
         if !to_parse_sources.is_empty() {
             on_progress(IndexProgressPayload {
@@ -516,17 +554,24 @@ impl WorkspaceEngine {
                         .collect()
                 })
                 .unwrap_or_default();
-            let parse_one_source = |(rel, abs, text, mt, sz, ch): &(
+            let parse_one_source = |(rel, abs, text, mt, sz, ch, pre, pre_len): &(
                 String,
                 PathBuf,
                 String,
                 u128,
                 u64,
                 [u8; 32],
+                crate::preprocessor::PruneResult,
+                usize,
             )| {
                 let tu_defs_owned = apply_per_file_flags(&bfs_defines, abs, &per_file_flags_by_key);
                 let eff_defs = tu_defs_owned.as_ref().unwrap_or(&bfs_defines);
-                parse_file_summary(
+                let reuse_pre = if tu_defs_owned.is_none() && *pre_len == final_bfs_def_len {
+                    Some(pre)
+                } else {
+                    None
+                };
+                parse_file_summary_with_context(
                     rel,
                     abs,
                     text,
@@ -537,6 +582,8 @@ impl WorkspaceEngine {
                     strict_macros,
                     &ext_consts,
                     &ext_var_types,
+                    &ext_class_fields,
+                    reuse_pre,
                 )
             };
             let parsed_srcs: Vec<FileSymbolSummary> = if let Some(ref p) = pool {
@@ -604,6 +651,7 @@ impl WorkspaceEngine {
             cache_writer: AsyncCacheWriter::new(Duration::from_millis(CACHE_DEBOUNCE_MS)),
             last_change_fast_patched: false,
             unsaved_buffers: HashMap::new(),
+            unindexable_files: HashSet::new(),
         };
         Some((engine, payload))
     }
@@ -614,6 +662,26 @@ impl WorkspaceEngine {
 
     pub fn last_change_fast_patched(&self) -> bool {
         self.last_change_fast_patched
+    }
+
+    pub fn can_lazy_index(&self, file_path: &str) -> bool {
+        let abs_raw = {
+            let p = Path::new(file_path);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                self.model.root_dir.join(p)
+            }
+        };
+        let key = path_dedup_key(&abs_raw);
+        if self.unindexable_files.contains(&key) {
+            return false;
+        }
+        let ext = abs_raw.extension().and_then(|s| s.to_str()).unwrap_or("");
+        if !is_source_ext(ext) && !is_header_ext(ext) {
+            return false;
+        }
+        abs_raw.is_file()
     }
 
     /// Lazily index a C/C++ source or header file (plus its missing `#include` closure)
@@ -627,11 +695,14 @@ impl WorkspaceEngine {
                 self.model.root_dir.join(p)
             }
         };
+        let dedup_key = path_dedup_key(&abs_raw);
         if !abs_raw.is_file() {
+            self.unindexable_files.insert(dedup_key);
             return false;
         }
         let ext = abs_raw.extension().and_then(|s| s.to_str()).unwrap_or("");
         if !is_source_ext(ext) && !is_header_ext(ext) {
+            self.unindexable_files.insert(dedup_key);
             return false;
         }
         let abs = fs::canonicalize(&abs_raw).unwrap_or(abs_raw);
@@ -639,7 +710,11 @@ impl WorkspaceEngine {
         if self.summaries.contains_key(&rel) {
             return false;
         }
-        self.did_change_file(file_path, None).is_ok()
+        let ok = self.did_change_file(file_path, None).is_ok();
+        if !ok {
+            self.unindexable_files.insert(dedup_key);
+        }
+        ok
     }
 
     /// Incremental single-file reparse (< 5ms) when a file is edited or saved in VS Code.
@@ -660,6 +735,7 @@ impl WorkspaceEngine {
             }
         };
         let abs = fs::canonicalize(&abs_raw).unwrap_or(abs_raw);
+        self.unindexable_files.remove(&path_dedup_key(&abs));
         let rel = to_workspace_rel(&self.model.root_dir, &abs);
         let text = match content_override {
             Some(c) => c.to_string(),
@@ -791,8 +867,9 @@ impl WorkspaceEngine {
             .unwrap_or_default();
         let tu_defs_owned = apply_per_file_flags(&effective_defines, &abs, &per_file_flags_by_key);
         let parse_defs = tu_defs_owned.as_ref().unwrap_or(&effective_defines);
+        let ext_class_fields = collect_class_fields_from_summaries(&self.summaries);
 
-        let sum = parse_file_summary(
+        let sum = parse_file_summary_with_context(
             &rel,
             &abs,
             &text,
@@ -803,6 +880,8 @@ impl WorkspaceEngine {
             strict_macros,
             &extra_consts,
             &extra_var_types,
+            &ext_class_fields,
+            None,
         );
         let updated_symbols = sum.functions.len();
         if let Some(ov) = content_override {
@@ -834,6 +913,7 @@ impl WorkspaceEngine {
                     }
                 }
             }
+            let fresh_class_fields = collect_class_fields_from_summaries(&self.summaries);
             let dependents = collect_reverse_include_dependents(
                 &rel,
                 &self.graph.file_includes_resolved,
@@ -856,7 +936,7 @@ impl WorkspaceEngine {
                 let dep_tu_defs =
                     apply_per_file_flags(&effective_defines, &dep_abs, &per_file_flags_by_key);
                 let dep_defs = dep_tu_defs.as_ref().unwrap_or(&effective_defines);
-                let dep_sum = parse_file_summary(
+                let dep_sum = parse_file_summary_with_context(
                     &dep_rel,
                     &dep_abs,
                     &dep_text,
@@ -867,6 +947,8 @@ impl WorkspaceEngine {
                     strict_macros,
                     &fresh_consts,
                     &fresh_var_types,
+                    &fresh_class_fields,
+                    None,
                 );
                 self.summaries.insert(dep_rel.clone(), dep_sum.clone());
                 reparsed_dependents.push((dep_rel, dep_sum));
@@ -1328,7 +1410,66 @@ fn path_dedup_key(p: &Path) -> String {
     }
 }
 
-fn to_workspace_rel(root_dir: &Path, abs: &Path) -> String {
+fn collect_class_fields_from_summaries(
+    summaries: &HashMap<String, FileSymbolSummary>,
+) -> HashMap<String, HashMap<String, String>> {
+    use crate::types::TypeKind;
+    let mut out: HashMap<String, HashMap<String, String>> = HashMap::new();
+    let mut base_links: Vec<(String, Vec<String>)> = Vec::new();
+    for s in summaries.values() {
+        for td in &s.type_defs {
+            if matches!(td.kind, TypeKind::Class | TypeKind::Struct) {
+                let short_cls = td.name.rsplit("::").next().unwrap_or(&td.name).to_string();
+                if !td.fields.is_empty() {
+                    for key in [td.name.as_str(), short_cls.as_str()] {
+                        let entry = out.entry(key.to_string()).or_default();
+                        for fld in &td.fields {
+                            entry
+                                .entry(fld.name.clone())
+                                .or_insert_with(|| fld.base_type.clone());
+                        }
+                    }
+                }
+                if !td.base_classes.is_empty() {
+                    base_links.push((short_cls, td.base_classes.clone()));
+                    if td.name.contains("::") {
+                        base_links.push((td.name.clone(), td.base_classes.clone()));
+                    }
+                }
+            }
+        }
+    }
+    // Propagate inherited base-class fields (up to 3 inheritance hops)
+    for _ in 0..3 {
+        let mut changed = false;
+        for (cls, bases) in &base_links {
+            let mut inherited: Vec<(String, String)> = Vec::new();
+            for b in bases {
+                let short_b = b.rsplit("::").next().unwrap_or(b);
+                if let Some(bfields) = out.get(b).or_else(|| out.get(short_b)) {
+                    for (fk, fv) in bfields {
+                        inherited.push((fk.clone(), fv.clone()));
+                    }
+                }
+            }
+            if !inherited.is_empty() {
+                let dst = out.entry(cls.clone()).or_default();
+                for (fk, fv) in inherited {
+                    if !dst.contains_key(&fk) {
+                        dst.insert(fk, fv);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    out
+}
+
+pub(crate) fn to_workspace_rel(root_dir: &Path, abs: &Path) -> String {
     if let Ok(sub) = abs.strip_prefix(root_dir) {
         return normalize_slash(sub);
     }
@@ -1502,6 +1643,21 @@ fn merge_non_guard_defines(
     }
 }
 
+fn resolve_file_candidate(cand: PathBuf) -> Option<PathBuf> {
+    if cand.is_file() {
+        return Some(fs::canonicalize(&cand).unwrap_or(cand));
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(found) = crate::project_db::resolve_case_insensitive_walk(&cand) {
+            if found.is_file() {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
 fn resolve_include_path(
     from_abs: &Path,
     inc: &str,
@@ -1522,12 +1678,7 @@ fn resolve_include_path(
                 return cached.clone();
             }
         } else {
-            let cand = parent.join(&inc_clean);
-            let res = if cand.is_file() {
-                Some(fs::canonicalize(&cand).unwrap_or(cand))
-            } else {
-                None
-            };
+            let res = resolve_file_candidate(parent.join(&inc_clean));
             cache.insert(pkey, res.clone());
             if res.is_some() {
                 return res;
@@ -1542,20 +1693,14 @@ fn resolve_include_path(
     }
 
     for idir in include_dirs {
-        let cand = idir.join(&inc_clean);
-        if cand.is_file() {
-            let res = Some(fs::canonicalize(&cand).unwrap_or(cand));
+        if let Some(found) = resolve_file_candidate(idir.join(&inc_clean)) {
+            let res = Some(found);
             cache.insert(gkey, res.clone());
             return res;
         }
     }
 
-    let root_cand = root_dir.join(&inc_clean);
-    let res = if root_cand.is_file() {
-        Some(fs::canonicalize(&root_cand).unwrap_or(root_cand))
-    } else {
-        None
-    };
+    let res = resolve_file_candidate(root_dir.join(&inc_clean));
     cache.insert(gkey, res.clone());
     res
 }
@@ -3957,5 +4102,396 @@ void uart_init(void) {
             .expect("external header word fallback should resolve workspace function");
         assert_eq!(ext_res.matched_by, "SYMBOL_REF");
         assert_eq!(ext_res.focus_symbol.as_ref().unwrap().name, "uart_init");
+    }
+
+    #[test]
+    fn test_phase2_header_protos_cpp_ctors_dtors_refs_ipp_and_win_su() {
+        use crate::stack_porting::{lookup_su_stack, parse_su_text};
+
+        // 1. Windows `.su` drive-letter colon must not collapse `a.c` and `b.c` into `"f::static_fn"`
+        let su_win = "F:\\repo\\src\\a.c:10:6:static_fn\t128\tstatic\nF:\\repo\\src\\b.c:20:6:static_fn\t16\tstatic\n";
+        let su_map = parse_su_text(su_win);
+        assert_eq!(lookup_su_stack(&su_map, "src/a.c", "static_fn", "static_fn"), Some(128));
+        assert_eq!(lookup_su_stack(&su_map, "src/b.c", "static_fn", "static_fn"), Some(16));
+
+        // 2. End-to-end workspace with:
+        //    - closed-source BLE SDK `.h` prototypes (`mssGetStateOfTask`, `hciSendGeneralCmdCmplEvt`)
+        //    - `.ipp` template implementation file (`Channel<T>::send_pkt`)
+        //    - C++ `.h` struct inheritance + `override` + `const BigBuf&` reference
+        //    - `namespace net { void Server::Impl::run() }`
+        //    - explicit constructors (`new`, stack `T x(...)`, `: Base(...)`, `: m_sub(...)`), explicit `delete`,
+        //      and NO implicit scope-exit RAII `~T()` edge when `delete` is not used!
+        //    - cross-file `.h` class fields (`this->m_tx.flush()`, `m_cb()`, `&on_pkt<int>`)
+        //    - incremental `try_patch_single_file` fast-patching overloaded C++ calls without full rebuild!
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("inc")).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+
+        fs::write(
+            root.join("inc/ble_rom.h"),
+            r#"#ifndef BLE_ROM_H
+#define BLE_ROM_H
+typedef unsigned char task_id_t;
+int mssGetStateOfTask(task_id_t id);
+void hciSendGeneralCmdCmplEvt(unsigned short opcode, int status);
+#endif
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("inc/channel.ipp"),
+            r#"namespace net {
+template<typename T>
+void Channel<T>::send_pkt(const T& pkt) {
+    (void)pkt;
+    hciSendGeneralCmdCmplEvt(0x1001, 0);
+}
+}
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("inc/codec.h"),
+            r#"extern "C" int mssGetStateOfTask(unsigned char id);
+struct BaseCodec {
+    virtual void encode(int& out) = 0;
+};
+struct SubCodec : BaseCodec {
+    void encode(int& out) override {
+        out = mssGetStateOfTask(1);
+    }
+};
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("inc/worker.hpp"),
+            r#"#pragma once
+struct BigFrame {
+    char payload[4096];
+};
+class Transport {
+public:
+    void flush();
+    void flush(int flags);
+};
+class BaseTask {
+public:
+    BaseTask(int prio);
+};
+class ChildUnit {
+public:
+    ChildUnit(int id);
+    ~ChildUnit();
+};
+class HeapJob {
+public:
+    HeapJob(int code);
+    ~HeapJob();
+};
+class StackOnlyObj {
+public:
+    StackOnlyObj(int v);
+    ~StackOnlyObj();
+};
+namespace net {
+class Server {
+public:
+    class Impl {
+    public:
+        void run();
+    };
+};
+}
+class Worker : public BaseTask {
+public:
+    Worker(int prio);
+    void set_hook();
+    void execute(const BigFrame& in_frame);
+private:
+    Transport m_tx;
+    ChildUnit m_unit;
+    void (*m_cb)(int);
+};
+"#,
+        )
+        .unwrap();
+
+        let worker_cpp_v1 = r#"#include "ble_rom.h"
+#include "codec.h"
+#include "channel.ipp"
+#include "worker.hpp"
+
+void Transport::flush() {}
+void Transport::flush(int flags) { (void)flags; }
+BaseTask::BaseTask(int prio) { (void)prio; }
+ChildUnit::ChildUnit(int id) { (void)id; }
+ChildUnit::~ChildUnit() {}
+HeapJob::HeapJob(int code) { (void)code; }
+HeapJob::~HeapJob() {}
+StackOnlyObj::StackOnlyObj(int v) { (void)v; }
+StackOnlyObj::~StackOnlyObj() {}
+
+template<typename M>
+void on_pkt(int code) {
+    (void)code;
+}
+
+namespace net {
+void Server::Impl::run() {
+    mssGetStateOfTask(2);
+}
+}
+
+Worker::Worker(int prio) : BaseTask(prio), m_unit(prio + 1) {}
+
+void Worker::set_hook() {
+    m_cb = &on_pkt<int>;
+}
+
+void Worker::execute(const BigFrame& in_frame) {
+    const BigFrame& local_ref = in_frame;
+    (void)local_ref;
+    StackOnlyObj raii_local(7);
+    HeapJob* job = new HeapJob(42);
+    this->m_tx.flush(1);
+    m_cb(9);
+    delete job;
+}
+"#;
+        let worker_cpp_path = root.join("src/worker.cpp");
+        fs::write(&worker_cpp_path, worker_cpp_v1).unwrap();
+
+        let (model, cache_dir, _) = WorkspaceEngine::prepare_model(root, None, None, Some(64));
+        let (mut engine, _) = WorkspaceEngine::build_from_model(model, cache_dir, |_| {});
+
+        // A. Header-only ROM prototypes promoted with real `.h` path, lineStart, and signature
+        let mss_node = engine
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.name == "mssGetStateOfTask")
+            .expect("Header-only prototype mssGetStateOfTask must be promoted to a navigable node");
+        assert!(mss_node.is_external);
+        assert!(mss_node.file.ends_with("ble_rom.h") || mss_node.file.ends_with("codec.h"));
+        assert!(!mss_node.abs_path.is_empty(), "Promoted header node must carry real absPath");
+        assert!(mss_node.line_start >= 1);
+        assert!(mss_node.signature.contains("mssGetStateOfTask"));
+
+        // B. `.ipp` template method & C++ `.h` struct override method & `namespace net { Server::Impl::run }`
+        assert!(
+            engine.graph.nodes.values().any(|n| n.qualified_name == "net::Channel::send_pkt"),
+            ".ipp template method must be parsed via tree-sitter-cpp"
+        );
+        assert!(
+            engine.graph.nodes.values().any(|n| n.qualified_name == "SubCodec::encode"),
+            "C++ struct inheritance .h header must be parsed via tree-sitter-cpp"
+        );
+        assert!(
+            engine.graph.nodes.values().any(|n| n.qualified_name == "net::Server::Impl::run"),
+            "Nested class out-of-line method inside namespace must keep `net::` prefix"
+        );
+
+        // C. C++ `const BigFrame& local_ref` must NOT add 4096B value size to stack_bytes
+        let exec_node = engine
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.qualified_name == "Worker::execute")
+            .cloned()
+            .expect("Worker::execute node");
+        assert!(
+            exec_node.stack_bytes < 512,
+            "Reference `const BigFrame&` must count as pointer/alias size, not 4096B (got {}B)",
+            exec_node.stack_bytes
+        );
+
+        // D. Explicit constructor / destructor edges & cross-file class fields
+        let ctor_id = engine
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.qualified_name == "Worker::Worker")
+            .expect("Worker::Worker")
+            .id
+            .clone();
+        let ctor_slice = engine.get_butterfly_slice(&ctor_id, 1, 1, 24, true).unwrap();
+        let ctor_callees: Vec<&str> = ctor_slice
+            .downstream_nodes
+            .iter()
+            .map(|n| n.qualified_name.as_str())
+            .collect();
+        assert!(ctor_callees.contains(&"BaseTask::BaseTask"), "`: BaseTask(prio)` edge missing");
+        assert!(ctor_callees.contains(&"ChildUnit::ChildUnit"), "`: m_unit(prio + 1)` edge missing");
+
+        let exec_slice = engine
+            .get_butterfly_slice(&exec_node.id, 1, 1, 24, true)
+            .unwrap();
+        let exec_callees: Vec<&str> = exec_slice
+            .downstream_nodes
+            .iter()
+            .map(|n| n.qualified_name.as_str())
+            .collect();
+        assert!(exec_callees.contains(&"StackOnlyObj::StackOnlyObj"), "stack `T x(...)` ctor missing");
+        assert!(
+            !exec_callees.contains(&"StackOnlyObj::~StackOnlyObj"),
+            "implicit scope-exit RAII dtor must be omitted"
+        );
+        assert!(exec_callees.contains(&"HeapJob::HeapJob"), "`new HeapJob(42)` ctor missing");
+        assert!(exec_callees.contains(&"HeapJob::~HeapJob"), "`delete job` dtor missing");
+        assert!(
+            exec_callees.contains(&"on_pkt"),
+            "cross-file member callback `m_cb = &on_pkt<int>` -> `m_cb(9)` must stitch"
+        );
+        // Overloaded `this->m_tx.flush(1)` must bind to 1-arg `Transport::flush(int)`
+        let flush_int_id = engine
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.qualified_name == "Transport::flush" && n.param_type_sig.len() == 1)
+            .expect("Transport::flush(int)")
+            .id
+            .clone();
+        assert!(
+            exec_slice.downstream_nodes.iter().any(|n| n.id == flush_int_id),
+            "`this->m_tx.flush(1)` must resolve cross-file member & 1-arg overload"
+        );
+
+        // E. Qualified C++ wordAtCursor resolution (`net::Server::Impl::run`)
+        let qual_cur = engine.resolve_at_cursor_with_word(
+            &worker_cpp_path.to_string_lossy(),
+            23,
+            10,
+            Some("net::Server::Impl::run"),
+        );
+        assert_eq!(
+            qual_cur.focus_symbol.as_ref().unwrap().qualified_name,
+            "net::Server::Impl::run"
+        );
+
+        // F. Incremental edit switching `this->m_tx.flush(1)` -> `this->m_tx.flush()` (0-arg overload!)
+        //    MUST take O(1-file) `try_patch_single_file` fast path instead of full workspace rebuild!
+        let worker_cpp_v2 = worker_cpp_v1.replace("this->m_tx.flush(1);", "this->m_tx.flush();");
+        engine
+            .did_change_file(&worker_cpp_path.to_string_lossy(), Some(&worker_cpp_v2))
+            .unwrap();
+        assert!(
+            engine.last_change_fast_patched(),
+            "Editing overloaded C++ calls must succeed via O(1-file) try_patch_single_file fast path"
+        );
+        let flush_void_id = engine
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.qualified_name == "Transport::flush" && n.param_type_sig.is_empty())
+            .expect("Transport::flush()")
+            .id
+            .clone();
+        let exec_slice2 = engine
+            .get_butterfly_slice(&exec_node.id, 1, 1, 24, true)
+            .unwrap();
+        assert!(
+            exec_slice2.downstream_nodes.iter().any(|n| n.id == flush_void_id),
+            "Incremental fast-patch must switch edge to 0-arg Transport::flush()"
+        );
+    }
+
+    #[test]
+    fn test_overloaded_cpp_method_header_and_qualified_global_type_const_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        fs::write(
+            root.join("net.hpp"),
+            r#"#pragma once
+#define MAX_N 64
+namespace net {
+struct BigFrame {
+    int hdr;
+    char body[MAX_N];
+};
+extern int g_var;
+class ClassB {
+public:
+    void init();
+    void init(int x);
+};
+}
+"#,
+        )
+        .unwrap();
+
+        let cpp_path = root.join("net.cpp");
+        fs::write(
+            &cpp_path,
+            r#"#include "net.hpp"
+namespace net {
+int g_var = 0;
+}
+void writer_fn() { net::g_var = 1; }
+void net::ClassB::init() {}
+void net::ClassB::init(int x) {
+    int v = net::g_var + x;
+    (void)v;
+}
+"#,
+        )
+        .unwrap();
+
+        let (model, cache_dir, _) = WorkspaceEngine::prepare_model(root, None, None, Some(64));
+        let (engine, _) = WorkspaceEngine::build_from_model(model, cache_dir, |_| {});
+        let cpp_str = cpp_path.to_string_lossy().to_string();
+
+        // 1. Overloaded out-of-line C++ method header at L7 (`void net::ClassB::init(int x)`)
+        //    with `wordAtCursor = "ClassB::init"` or `"net::ClassB::init"` MUST resolve to
+        //    `FUNCTION_HEADER` for the `(int)` overload, NOT `SYMBOL_REF` to the `()` overload!
+        for word in ["ClassB::init", "net::ClassB::init"] {
+            let res = engine.resolve_at_cursor_with_word(&cpp_str, 7, 18, Some(word));
+            assert_eq!(res.matched_by, "FUNCTION_HEADER");
+            let focus = res.focus_symbol.expect("focus symbol on L7");
+            assert_eq!(focus.qualified_name, "net::ClassB::init");
+            assert_eq!(
+                focus.param_type_sig,
+                vec!["int".to_string()],
+                "L7 header with word `{}` must resolve to 1-arg overload, got id {}",
+                word,
+                focus.id
+            );
+        }
+
+        // L6 (`void net::ClassB::init()`) resolves to the 0-arg overload
+        let res0 = engine.resolve_at_cursor_with_word(&cpp_str, 6, 18, Some("ClassB::init"));
+        assert_eq!(res0.matched_by, "FUNCTION_HEADER");
+        assert!(res0.focus_symbol.unwrap().param_type_sig.is_empty());
+
+        // 2. Qualified C++ global variable lookup (`"net::g_var"`) preserves writers & readers
+        let gv = engine
+            .inspect_global_var("net::g_var")
+            .expect("Qualified `net::g_var` must resolve global variable");
+        assert_eq!(gv.name, "g_var");
+        assert!(gv.writers.iter().any(|w| w.name == "writer_fn"));
+        assert!(gv.readers.iter().any(|r| r.qualified_name == "net::ClassB::init"));
+
+        let cur_gv = engine.resolve_at_cursor_with_word(&cpp_str, 8, 13, Some("net::g_var"));
+        assert_eq!(cur_gv.entity_kind, "GLOBAL_VAR");
+        assert_eq!(cur_gv.global_var_info.unwrap().name, "g_var");
+
+        // 3. Qualified C++ struct/class type layout lookup (`"net::BigFrame"`, `"::net::BigFrame"`)
+        let tl = engine
+            .inspect_type_layout("net::BigFrame")
+            .expect("Qualified `net::BigFrame` must resolve struct layout");
+        assert_eq!(tl.total_bytes, 68);
+        assert!(engine.inspect_type_layout("::net::BigFrame").is_some());
+
+        // 4. Qualified constant macro hover lookup (`"net::MAX_N"`)
+        let hv = engine
+            .get_hover_info(&cpp_str, 8, 1, "net::MAX_N")
+            .expect("Qualified `net::MAX_N` must fallback to macro constant hover");
+        assert_eq!(hv.kind, "MACRO_CONST");
+        assert!(hv.markdown.contains("64"));
     }
 }

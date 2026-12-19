@@ -1,6 +1,6 @@
 {
   "name": "flowsight-workspace",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "private": true,
   "scripts": {
     "build:daemon": "cargo build --release -p flowsightd",
@@ -8,6 +8,7 @@
     "build:ext": "npm --prefix extension run compile",
     "build": "npm run build:daemon && npm run build:webview && npm run build:ext",
     "test:rust": "cargo test --workspace",
-    "package": "bash scripts/build-vsix.sh"
+    "test:ext": "npm --prefix extension test",
+    "package": "node scripts/build-vsix.mjs"
   }
 }

@@ -336,8 +336,11 @@ export interface HostStatePayload {
 
 export interface LspHintItem {
   name: string;
+  qualifiedName?: string;
   filePath: string;
+  relFile?: string;
   line1Based: number;
+  callSiteLine1Based?: number;
   direction?: "incoming" | "outgoing" | "subtype";
   detail?: string;
 }

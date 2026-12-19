@@ -75,11 +75,11 @@ FlowSight/
 | [`ci.yml`](./.github/workflows/ci.yml) | push 任意分支、PR、手动 | 只跑 `build.yml`：编译打包 + 测试，**不发 Release、不上架** |
 | [`release.yml`](./.github/workflows/release.yml) | push tag `v*`、手动指定 tag | `build.yml` → 版本一致性硬校验 → GitHub Release → `vsce publish` 上架 Marketplace |
 
-**并行编译、单个产物**：`linux-x64` 与 `win32-x64` 各占一台 runner 并行编译 `flowsightd`，随后在一个 job 里把两套引擎一起打进 **同一个 VSIX**。该 VSIX 不声明 `TargetPlatform`，Windows 与 Linux 都能安装；运行时由扩展按 `process.platform` / `process.arch` 从 `extension/bin/<platform>-<arch>/` 选择对应引擎（见 `extension/src/daemonClient.ts`）。
+**并行编译、单个通用产物**：CI 在 Linux (`x64`/`arm64`)、Windows (`x64`) 与 macOS (`arm64`/`x64`) runner 上并行编译五套原生 `flowsightd`，随后组装进 **同一个通用 VSIX**。该 VSIX 不声明 `TargetPlatform`，Windows、macOS 与 Linux 都能直接安装；运行时由扩展按 `process.platform` / `process.arch` 从 `extension/bin/<platform>-<arch>/` 自动选择对应引擎（或通过 `flowsight.daemonPath` 指定自定义构建，见 `extension/src/daemonClient.ts`）。
 
 | 产物 | 说明 |
 | --- | --- |
-| `flowsight-<version>.vsix` | 内含 `extension/bin/linux-x64/flowsightd` + `extension/bin/win32-x64/flowsightd.exe` |
+| `flowsight-<version>.vsix` | 内含 `win32-x64`、`linux-x64`、`linux-arm64`、`darwin-arm64`、`darwin-x64` 五平台原生引擎 |
 | `flowsight-<version>.vsix.sha256` | 安装包 SHA-256 校验值 |
 
 ### 发一个新版本（四步）
@@ -113,13 +113,14 @@ git push origin main && git push origin v0.1.2
 
 版本号带后缀即自动按预发布处理，例如 `0.2.0-beta.1` → tag `v0.2.0-beta.1`：GitHub Release 标记为 pre-release，Marketplace 用 `--pre-release` 发布（稳定版用户不会自动升级）。
 
-打包后 `scripts/verify-vsix.py` 会校验：两套引擎都在包内、没有混入其它平台目录、`vsixmanifest` 未声明 `TargetPlatform`，任一不满足即中断流水线。
+打包后内置校验器（`scripts/build-vsix.mjs` / `scripts/verify-vsix.py`）会校验：各平台引擎都在包内且非空、POSIX 二进制具备 `+x` 权限、没有混入未声明平台目录、`vsixmanifest` 的 `TargetPlatform` 符合模式要求，任一不满足即中断流水线。
 
-本地出包（只出当前主机平台的引擎，便于快速自测）：
+本地跨平台出包（原生 Node 脚本，支持 Windows PowerShell / CMD、macOS 与 Linux，默认产出当前主机架构包以便快速自测）：
 
 ```bash
-bash scripts/build-vsix.sh                      # 自动推导平台
-VSIX_TARGET=linux-x64 bash scripts/build-vsix.sh
+npm run package                                        # 自动按当前主机推导平台并校验 VSIX
+node scripts/build-vsix.mjs --target darwin-arm64      # 指定目标平台交叉编译打包
+node scripts/build-vsix.mjs --universal                # 从已预置的多平台 extension/bin/* 组装通用包
 ```
 
-> 若要新增平台（如 `linux-arm64`），在 `build.yml` 的 `build-daemon.matrix.include` 加一行、在 `package` 的组装步骤里加一条 `cp`，并在 `scripts/verify-vsix.py` 的 `ENGINES` 里补上目录名即可。
+> 若要新增平台（如 `win32-arm64`），在 `build.yml` 的 `build-daemon.matrix.include` 与 `package` 组装步骤补充对应目标（`scripts/build-vsix.mjs` 与 `scripts/verify-vsix.py` 已内置 `win32-arm64` 支持）。

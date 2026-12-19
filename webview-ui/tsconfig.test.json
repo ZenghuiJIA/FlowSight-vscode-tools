@@ -9,5 +9,11 @@
     "outDir": "dist/test",
     "rootDir": "src"
   },
-  "include": ["src/utils/exportGraph.ts", "src/types.ts"]
+  "include": [
+    "src/utils/exportGraph.ts",
+    "src/utils/symbolId.ts",
+    "src/utils/butterflyGraph.ts",
+    "src/utils/butterflyLayout.ts",
+    "src/types.ts"
+  ]
 }

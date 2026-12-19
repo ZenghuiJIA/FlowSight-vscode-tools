@@ -33,7 +33,13 @@ const STUDIO_POSITIONS_STORAGE_KEY = "flowsight.studioManualPositions.v1";
 const STUDIO_BUDGET_STORAGE_KEY = "flowsight.studioBudgetOverride.v1";
 const EXCLUDED_DIRS_STORAGE_KEY = "flowsight.excludedDirs.v1";
 
-import { isCppFileOrLanguage, pickIdentifierFromSelection } from "./cursorHelpers";
+import {
+  extractCppTokenAtColumn,
+  isCppFileOrLanguage,
+  mergeAndDeduplicateLspHints,
+  parseCppSelection,
+  pickBestCandidateId,
+} from "./cursorHelpers";
 
 export function isCppDocument(doc: vscode.TextDocument): boolean {
   return isCppFileOrLanguage(doc.languageId, doc.fileName);
@@ -42,19 +48,35 @@ export function isCppDocument(doc: vscode.TextDocument): boolean {
 export function extractCursorTarget(editor: vscode.TextEditor): {
   pos: vscode.Position;
   wordAtCursor: string | undefined;
+  bareWord?: string;
+  qualifiedHint?: string;
 } {
   const sel = editor.selection;
   if (!sel.isEmpty && sel.start.line === sel.end.line) {
-    const selectedIdent = pickIdentifierFromSelection(editor.document.getText(sel));
-    if (selectedIdent) {
-      return { pos: sel.start, wordAtCursor: selectedIdent };
+    const parsed = parseCppSelection(editor.document.getText(sel));
+    if (parsed) {
+      return {
+        pos: new vscode.Position(sel.start.line, sel.start.character + parsed.memberOffset),
+        wordAtCursor: parsed.qualifiedName ?? parsed.word,
+        bareWord: parsed.word,
+        qualifiedHint: parsed.qualifiedName,
+      };
     }
   }
   const pos = sel.active;
-  const wordRange = editor.document.getWordRangeAtPosition(pos, /[A-Za-z_][A-Za-z0-9_]*/);
+  const lineText = pos.line < editor.document.lineCount ? editor.document.lineAt(pos.line).text : "";
+  const extracted = extractCppTokenAtColumn(lineText, pos.character);
+  if (extracted) {
+    return {
+      pos: new vscode.Position(pos.line, extracted.startCol),
+      wordAtCursor: extracted.qualifiedName ?? extracted.word,
+      bareWord: extracted.word,
+      qualifiedHint: extracted.qualifiedName,
+    };
+  }
   return {
     pos,
-    wordAtCursor: wordRange ? editor.document.getText(wordRange) : undefined,
+    wordAtCursor: undefined,
   };
 }
 
@@ -116,6 +138,10 @@ export class RelationViewController
   private searchReqSeq = 0;
   // Suppress cursor-follow right after FlowSight itself jumps to source
   private suppressFollowUntil = 0;
+  private knownSymbolMeta = new Map<
+    string,
+    Pick<SymbolNodeDto, "absPath" | "file" | "lineStart" | "nameLine" | "qualifiedName">
+  >();
 
   private debounceTimer: NodeJS.Timeout | null = null;
   private disposables: vscode.Disposable[] = [];
@@ -202,7 +228,25 @@ export class RelationViewController
     this.history = [];
     this.historyIdx = -1;
     this.lastHistoryWindowStart = 0;
+    this.knownSymbolMeta.clear();
     this.postState();
+  }
+
+  public suppressCursorFollow(durationMs = 900): void {
+    this.suppressFollowUntil = Math.max(this.suppressFollowUntil, Date.now() + durationMs);
+  }
+
+  private rememberSymbolNodes(nodes: readonly (SymbolNodeDto | null | undefined)[]): void {
+    for (const n of nodes) {
+      if (!n || !n.id) continue;
+      this.knownSymbolMeta.set(n.id, {
+        absPath: n.absPath,
+        file: n.file,
+        lineStart: n.lineStart,
+        nameLine: n.nameLine,
+        qualifiedName: n.qualifiedName,
+      });
+    }
   }
 
   public setReadyInfo(info: IndexReadyPayload): void {
@@ -307,6 +351,12 @@ export class RelationViewController
       await this.resolveEditorCursor(active, { force: true });
     } else {
       this.postState();
+      if (!this.currentSlice) {
+        vscode.window.setStatusBarMessage(
+          "FlowSight: 请先在编辑器中聚焦 C/C++ 源文件或头文件 (.c / .cpp / .h / .hpp)",
+          3500
+        );
+      }
     }
   }
 
@@ -426,6 +476,10 @@ export class RelationViewController
       await this.loadStudioChain(targetId);
     } else {
       this.postState();
+      vscode.window.setStatusBarMessage(
+        "FlowSight: 请先将光标放在 C/C++ 函数上，或从左侧特征入口选择目标",
+        3500
+      );
     }
   }
 
@@ -516,7 +570,7 @@ export class RelationViewController
     opts?: { force?: boolean }
   ): Promise<void> {
     const seq = ++this.cursorReqSeq;
-    const { pos, wordAtCursor } = extractCursorTarget(editor);
+    const { pos, wordAtCursor, qualifiedHint } = extractCursorTarget(editor);
     try {
       const res = await this.daemon.request<CursorResolveResponse>(
         "graph/resolveAtCursor",
@@ -568,22 +622,24 @@ export class RelationViewController
         return;
       }
       if (res?.focusSymbol) {
+        this.rememberSymbolNodes([res.focusSymbol, res.enclosingSymbol]);
         this.activeEntityKind = "FUNCTION";
         this.globalVarInfo = null;
         this.typeLayoutInfo = null;
         let targetId = res.focusSymbol.id;
-        if (
-          (res.matchedBy === "CALL_SITE" || res.matchedBy === "SYMBOL_REF") &&
-          res.focusSymbol.candidates &&
-          res.focusSymbol.candidates.length > 1
-        ) {
-          const defLoc = await queryLspDefinitionAtPosition(editor.document.uri, pos);
+        if (res.focusSymbol.candidates && res.focusSymbol.candidates.length > 1) {
+          const shouldQueryLsp =
+            res.matchedBy === "CALL_SITE" || res.matchedBy === "SYMBOL_REF";
+          const defLoc = shouldQueryLsp
+            ? await queryLspDefinitionAtPosition(editor.document.uri, pos)
+            : null;
           if (seq !== this.cursorReqSeq) return;
-          if (defLoc) {
-            const normDef = defLoc.filePath.replace(/\\/g, "/").toLowerCase();
-            const matchedCand = res.focusSymbol.candidates.find((cid) => {
-              const relPart = cid.split("#")[1]?.toLowerCase();
-              return relPart && normDef.endsWith(relPart);
+          if (defLoc || qualifiedHint) {
+            const matchedCand = pickBestCandidateId(res.focusSymbol.candidates, {
+              defFilePath: defLoc?.filePath,
+              defLine1Based: defLoc?.line1Based,
+              qualifiedHint,
+              knownNodes: this.knownSymbolMeta,
             });
             if (matchedCand) {
               targetId = matchedCand;
@@ -643,6 +699,11 @@ export class RelationViewController
       );
       if (seq !== this.focusReqSeq || !slice) return;
 
+      this.rememberSymbolNodes([
+        slice.center,
+        ...slice.upstreamNodes,
+        ...slice.downstreamNodes,
+      ]);
       this.activeEntityKind = "FUNCTION";
       this.globalVarInfo = null;
       this.typeLayoutInfo = null;
@@ -675,43 +736,31 @@ export class RelationViewController
       return;
     }
 
-    const normFile = (fp: string) => fp.replace(/\\/g, "/").toLowerCase();
-    const hasNearLoc = (nodes: SymbolNodeDto[], fp: string, line: number, name: string) => {
-      const nf = normFile(fp);
-      return nodes.some((n) => {
-        const nfp = normFile(n.absPath || n.file);
-        const sameFile = nfp === nf || nf.endsWith(nfp) || nfp.endsWith(nf);
-        if (!sameFile) return false;
-        const nearStart = Math.abs((n.lineStart || 0) - line) <= 3;
-        const nearName = n.nameLine ? Math.abs(n.nameLine - line) <= 3 : false;
-        return nearStart || nearName;
-      });
-    };
-
-    const dedup = (items: LspCallCandidate[], existingNodes: SymbolNodeDto[]) => {
-      const seen = new Set<string>();
-      return items.filter((c) => {
-        const key = `${normFile(c.filePath)}#${c.line1Based}#${c.name}`;
-        if (seen.has(key) || hasNearLoc(existingNodes, c.filePath, c.line1Based, c.name)) {
-          return false;
-        }
-        seen.add(key);
-        return true;
-      });
-    };
-
-    const lspOutgoingHints = dedup(
+    const wsRoots = (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath);
+    const outMerge = mergeAndDeduplicateLspHints(
+      slice.downstreamNodes,
       [...callRes.outgoing, ...subtypeCalls],
-      slice.downstreamNodes
+      wsRoots
     );
-    const lspIncomingHints = dedup(callRes.incoming, slice.upstreamNodes);
+    const inMerge = mergeAndDeduplicateLspHints(
+      slice.upstreamNodes,
+      callRes.incoming,
+      wsRoots
+    );
+
+    const lspOutgoingHints = outMerge.remainingHints as LspCallCandidate[];
+    const lspIncomingHints = inMerge.remainingHints as LspCallCandidate[];
 
     this.lastLspHints = {
       centerSymbolId: slice.center.id,
       lspOutgoingHints,
       lspIncomingHints,
     };
-    if (lspOutgoingHints.length > 0 || lspIncomingHints.length > 0) {
+
+    if (outMerge.enrichedCount > 0 || inMerge.enrichedCount > 0) {
+      // Static external/headerless nodes were enriched with real jump targets: sync full slice + remaining hints
+      this.postState();
+    } else if (lspOutgoingHints.length > 0 || lspIncomingHints.length > 0) {
       this.postMessage({
         type: "LSP_HINTS",
         centerSymbolId: slice.center.id,
@@ -848,10 +897,12 @@ export class RelationViewController
       const absPath = String(msg.absPath || "");
       const line = Number(msg.line || 1);
       const cond = typeof msg.conditionHint === "string" ? msg.conditionHint : undefined;
+      const symbolName = typeof msg.symbolName === "string" ? msg.symbolName : undefined;
       const preserveFocus = Boolean(msg.preserveFocus);
-      // Suppress cursor-follow feedback loop so single-clicking or tree ↑↓ never hijacks focus!
-      this.suppressFollowUntil = Date.now() + 700;
-      await this.editorSync.jumpAndFlash(absPath, line, cond, preserveFocus);
+      // Suppress cursor-follow feedback loop both before AND after async file open so slow opens never hijack focus!
+      this.suppressFollowUntil = Date.now() + 900;
+      await this.editorSync.jumpAndFlash(absPath, line, cond, preserveFocus, symbolName);
+      this.suppressFollowUntil = Date.now() + 900;
       return;
     }
     if (type === "UPDATE_PINS") {

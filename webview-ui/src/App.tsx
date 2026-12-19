@@ -186,6 +186,7 @@ export function App() {
       <div className={showButterfly ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
         <LiveButterflyView
           state={state}
+          isVisible={showButterfly}
           lspOutgoingHints={lspOutgoingHints}
           lspIncomingHints={lspIncomingHints}
           pathFinderResult={pathFinderResult}
@@ -201,12 +202,12 @@ export function App() {
 
       {state.studio && (
         <div className={showStudio ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
-          <StudioView state={state} />
+          <StudioView state={state} isVisible={showStudio} />
         </div>
       )}
       {showStudio && !state.studio && (
         <div className="flex min-h-0 flex-1 flex-col">
-          <StudioView state={state} />
+          <StudioView state={state} isVisible={showStudio} />
         </div>
       )}
 

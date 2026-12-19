@@ -48,29 +48,29 @@ export const RelationEdge: React.FC<EdgeProps> = React.memo(({
   const isHighlighted = Boolean(edgeData?.isHighlighted);
   const isDimmed = Boolean(edgeData?.isDimmed);
 
-  let stroke = "#64748b";
+  let stroke = "var(--fs-edge-direct, #64748b)";
   let dash: string | undefined;
   let animated = false;
 
   if (isCritical) {
-    stroke = "#ef4444";
+    stroke = "var(--fs-edge-crit, #ef4444)";
   } else if (isRec) {
-    stroke = "#d946ef";
+    stroke = "var(--fs-edge-rec, #d946ef)";
     dash = "5 4";
     animated = true;
   } else if (kind === "OPS_TABLE") {
-    stroke = "#22d3ee";
+    stroke = "var(--fs-edge-ops, #22d3ee)";
     dash = "6 4";
     animated = true;
   } else if (kind === "ASYNC_CALLBACK") {
-    stroke = "#f59e0b";
+    stroke = "var(--fs-edge-cb, #f59e0b)";
     dash = "5 4";
     animated = true;
   } else if (kind === "WEAK_OVERRIDE") {
-    stroke = "#c084fc";
+    stroke = "var(--fs-edge-weak, #c084fc)";
     dash = "4 4";
   } else if (kind === "VIRTUAL_DISPATCH") {
-    stroke = "#34d399";
+    stroke = "var(--fs-edge-virt, #34d399)";
     dash = "6 3";
     animated = true;
   }
@@ -85,13 +85,13 @@ export const RelationEdge: React.FC<EdgeProps> = React.memo(({
       <BaseEdge
         path={edgePath}
         markerEnd={markerEnd}
+        className={animated ? "fs-edge-animated" : undefined}
         style={{
           stroke,
           strokeWidth: isCritical ? 3 : isHighlighted || selected ? 2.5 : 1.5,
           strokeDasharray: dash,
-          opacity: isDimmed ? 0.14 : 1,
+          opacity: isDimmed ? 0.32 : 1,
           transition: "opacity 120ms ease, stroke-width 120ms ease",
-          animation: animated ? "dashdraw 0.8s linear infinite" : undefined,
         }}
       />
       {showLabel && labelText && (
@@ -103,7 +103,7 @@ export const RelationEdge: React.FC<EdgeProps> = React.memo(({
                 labelY + (edgeData?.labelOffsetY ?? 0)
               }px)`,
               pointerEvents: "none",
-              opacity: isDimmed ? 0.16 : 1,
+              opacity: isDimmed ? 0.42 : 1,
             }}
             title={
               [
@@ -115,7 +115,7 @@ export const RelationEdge: React.FC<EdgeProps> = React.memo(({
                 .filter(Boolean)
                 .join("\n") || labelText
             }
-            className="nodrag nopan max-w-[140px] truncate rounded border border-[var(--fs-border)] bg-[var(--fs-panel)]/95 px-1.5 py-0.5 font-mono text-[9px] text-[var(--fs-fg)] shadow"
+            className="nodrag nopan max-w-[148px] truncate rounded border border-[var(--fs-border)] bg-[var(--fs-panel)]/95 px-1.5 py-0.5 font-mono text-[9px] text-[var(--fs-fg)] shadow"
           >
             {labelText}
           </div>

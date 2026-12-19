@@ -1,4 +1,9 @@
 import * as vscode from "vscode";
+import {
+  extractCppTokenAtColumn,
+  findIdentifierColumnInLine,
+  isCppFileOrLanguage,
+} from "./cursorHelpers";
 import { DaemonClient } from "./daemonClient";
 import { CodeLensItemDto, HoverInfoDto } from "./types";
 
@@ -14,11 +19,19 @@ export class EditorSyncManager
 
   constructor(private readonly daemon: DaemonClient) {
     const active = vscode.window.activeTextEditor;
-    if (active && ["c", "cpp"].includes(active.document.languageId) && active.viewColumn) {
+    if (
+      active &&
+      isCppFileOrLanguage(active.document.languageId, active.document.fileName) &&
+      active.viewColumn
+    ) {
       this.lastSourceColumn = active.viewColumn;
     }
     this.editorChangeDisp = vscode.window.onDidChangeActiveTextEditor((ed) => {
-      if (ed && ["c", "cpp"].includes(ed.document.languageId) && ed.viewColumn) {
+      if (
+        ed &&
+        isCppFileOrLanguage(ed.document.languageId, ed.document.fileName) &&
+        ed.viewColumn
+      ) {
         this.lastSourceColumn = ed.viewColumn;
       }
     });
@@ -39,7 +52,8 @@ export class EditorSyncManager
     absPath: string,
     line1Based: number,
     conditionHint?: string,
-    preserveFocus = false
+    preserveFocus = false,
+    symbolName?: string
   ): Promise<void> {
     if (!absPath) return;
     try {
@@ -51,13 +65,16 @@ export class EditorSyncManager
       });
 
       const lineIdx = Math.max(0, Math.min(doc.lineCount - 1, line1Based - 1));
-      const range = new vscode.Range(lineIdx, 0, lineIdx, doc.lineAt(lineIdx).text.length);
-      editor.selection = new vscode.Selection(range.start, range.start);
-      editor.revealRange(range, vscode.TextEditorRevealType.InCenterIfOutsideViewport);
+      const lineText = doc.lineAt(lineIdx).text;
+      const targetCol = findIdentifierColumnInLine(lineText, symbolName);
+      const cursorPos = new vscode.Position(lineIdx, targetCol);
+      const lineRange = new vscode.Range(lineIdx, 0, lineIdx, lineText.length);
+      editor.selection = new vscode.Selection(cursorPos, cursorPos);
+      editor.revealRange(lineRange, vscode.TextEditorRevealType.InCenterIfOutsideViewport);
 
       const decoOpts: vscode.DecorationOptions = conditionHint
         ? {
-            range,
+            range: lineRange,
             renderOptions: {
               after: {
                 contentText: `  // ⚡ FlowSight: ${conditionHint}`,
@@ -65,7 +82,7 @@ export class EditorSyncManager
               },
             },
           }
-        : { range };
+        : { range: lineRange };
 
       editor.setDecorations(this.highlightDecoration, [decoOpts]);
       const prevTimer = this.clearTimers.get(editor);
@@ -87,10 +104,10 @@ export class EditorSyncManager
     const enabled = vscode.workspace
       .getConfiguration("flowsight")
       .get<boolean>("enableCodeLens", true);
-    if (!enabled || token?.isCancellationRequested) {
+    if (!enabled || token?.isCancellationRequested || this.daemon.isOffline()) {
       return [];
     }
-    if (!["c", "cpp"].includes(document.languageId)) {
+    if (!isCppFileOrLanguage(document.languageId, document.fileName)) {
       return [];
     }
 
@@ -157,29 +174,32 @@ export class EditorSyncManager
     if (
       !enabled ||
       token?.isCancellationRequested ||
-      !(
-        ["c", "cpp", "objective-c", "objective-cpp"].includes(document.languageId) ||
-        /\.(c|cc|cpp|cxx|h|hh|hpp|hxx|inl)$/i.test(document.fileName)
-      )
+      this.daemon.isOffline() ||
+      !isCppFileOrLanguage(document.languageId, document.fileName)
     ) {
       return null;
     }
-    const wordRange = document.getWordRangeAtPosition(position, /[A-Za-z_][A-Za-z0-9_]*/);
-    if (!wordRange) {
+
+    const lineText = position.line < document.lineCount ? document.lineAt(position.line).text : "";
+    const extracted = extractCppTokenAtColumn(lineText, position.character);
+    if (!extracted || !extracted.word || C_CPP_HOVER_STOPWORDS.has(extracted.word)) {
       return null;
     }
-    const word = document.getText(wordRange);
-    if (!word || C_CPP_HOVER_STOPWORDS.has(word)) {
-      return null;
-    }
+    const hoverRange = new vscode.Range(
+      position.line,
+      extracted.startCol,
+      position.line,
+      extracted.endCol
+    );
+
     try {
       const info = await this.daemon.request<HoverInfoDto | null>(
         "hover/getSymbolInfo",
         {
           filePath: document.uri.fsPath,
           line1Based: position.line + 1,
-          column0Based: position.character,
-          word,
+          column0Based: extracted.startCol,
+          word: extracted.qualifiedName ?? extracted.word,
         },
         600
       );
@@ -204,7 +224,7 @@ export class EditorSyncManager
           "flowsight.openStudio",
         ],
       };
-      return new vscode.Hover(md, wordRange);
+      return new vscode.Hover(md, hoverRange);
     } catch {
       return null;
     }

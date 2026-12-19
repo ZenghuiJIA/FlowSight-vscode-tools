@@ -76,19 +76,22 @@ pub fn lookup_su_stack(
         .or_else(|| su_map.get(name).copied())
 }
 
+fn extract_su_file_basename(line_prefix: &str) -> String {
+    line_prefix
+        .trim()
+        .replace('\\', "/")
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
 fn insert_su_line(map: &mut HashMap<String, u32>, line: &str, re_cpp: &Regex, re_simple: &Regex) {
     let t = line.trim();
     if let Some(caps) = re_cpp.captures(t) {
         if let Ok(bytes) = caps[2].parse::<u32>() {
-            let file_prefix = t
-                .split(':')
-                .next()
-                .unwrap_or("")
-                .replace('\\', "/")
-                .rsplit('/')
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
+            let match_start = caps.get(0).map(|m| m.start()).unwrap_or(0);
+            let file_prefix = extract_su_file_basename(&t[..match_start]);
             let raw_sym = caps[1].trim();
             // Extract unqualified & qualified C++ function name before parameter `(` (preserving `operator()`)
             let before_paren = if let Some(op_idx) = raw_sym.find("operator()") {
@@ -116,7 +119,19 @@ fn insert_su_line(map: &mut HashMap<String, u32>, line: &str, re_cpp: &Regex, re
     }
     if let Some(caps) = re_simple.captures(t) {
         if let Ok(bytes) = caps[2].parse::<u32>() {
-            map.insert(caps[1].to_string(), bytes);
+            let match_start = caps.get(0).map(|m| m.start()).unwrap_or(0);
+            let file_prefix = if match_start > 0 {
+                extract_su_file_basename(&t[..match_start])
+            } else {
+                String::new()
+            };
+            let sym = caps[1].trim();
+            if !sym.is_empty() {
+                if !file_prefix.is_empty() {
+                    map.insert(format!("{}::{}", file_prefix, sym), bytes);
+                }
+                map.entry(sym.to_string()).or_insert(bytes);
+            }
         }
     }
 }

@@ -9,8 +9,104 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const CACHE_FORMAT_VERSION: u32 = 7;
+const CACHE_FORMAT_VERSION: u32 = 8;
 static TMP_CACHE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct AdvisoryCacheLock {
+    lock_path: PathBuf,
+    acquired: bool,
+}
+
+impl AdvisoryCacheLock {
+    fn acquire(cache_dir: &Path, cache_name: &str) -> Self {
+        let lock_path = cache_dir.join(format!("{}.lock", cache_name));
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let mut sleep_ms = 10u64;
+        while Instant::now() < deadline {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut f) => {
+                    use std::io::Write;
+                    let _ = write!(f, "{}", std::process::id());
+                    return Self {
+                        lock_path,
+                        acquired: true,
+                    };
+                }
+                Err(_) => {
+                    // Evict stale lockfiles left by crashed processes (> 30s old)
+                    if let Ok(meta) = fs::metadata(&lock_path) {
+                        if let Ok(modified) = meta.modified() {
+                            if modified.elapsed().unwrap_or_default() > Duration::from_secs(30) {
+                                let _ = fs::remove_file(&lock_path);
+                                continue;
+                            }
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(sleep_ms));
+                    sleep_ms = (sleep_ms * 2).min(60);
+                }
+            }
+        }
+        Self {
+            lock_path,
+            acquired: false,
+        }
+    }
+}
+
+impl Drop for AdvisoryCacheLock {
+    fn drop(&mut self) {
+        if self.acquired {
+            let _ = fs::remove_file(&self.lock_path);
+        }
+    }
+}
+
+pub fn os_fallback_cache_base(
+    target_os: &str,
+    local_app_data: Option<&str>,
+    xdg_cache_home: Option<&str>,
+    home: Option<&str>,
+) -> PathBuf {
+    fn non_empty<'a>(opt: Option<&'a str>) -> Option<&'a str> {
+        opt.map(str::trim).filter(|s| !s.is_empty())
+    }
+    match target_os {
+        "windows" => {
+            if let Some(lad) = non_empty(local_app_data) {
+                return PathBuf::from(lad).join("flowsight").join("cache");
+            }
+            if let Some(h) = non_empty(home) {
+                return PathBuf::from(h)
+                    .join("AppData")
+                    .join("Local")
+                    .join("flowsight")
+                    .join("cache");
+            }
+        }
+        "macos" => {
+            if let Some(h) = non_empty(home) {
+                return PathBuf::from(h)
+                    .join("Library")
+                    .join("Caches")
+                    .join("flowsight");
+            }
+        }
+        _ => {
+            if let Some(xdg) = non_empty(xdg_cache_home) {
+                return PathBuf::from(xdg).join("flowsight");
+            }
+            if let Some(h) = non_empty(home) {
+                return PathBuf::from(h).join(".cache").join("flowsight");
+            }
+        }
+    }
+    std::env::temp_dir().join("flowsight_cache")
+}
 
 fn cache_filename_for_hash(defines_hash: [u8; 32]) -> String {
     let hex_prefix: String = defines_hash[..4]
@@ -40,15 +136,19 @@ pub fn default_cache_dir(storage_dir: Option<&Path>, workspace_root: &Path) -> P
 
     if let Some(sd) = storage_dir {
         sd.join("flowsight_cache").join(ws_hex)
-    } else if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-        PathBuf::from(local_app_data)
-            .join("flowsight")
-            .join("cache")
-            .join(ws_hex)
-    } else if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
-        PathBuf::from(home).join(".cache").join("flowsight").join(ws_hex)
     } else {
-        std::env::temp_dir().join("flowsight_cache").join(ws_hex)
+        let local_app_data = std::env::var("LOCALAPPDATA").ok();
+        let xdg_cache_home = std::env::var("XDG_CACHE_HOME").ok();
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .ok();
+        os_fallback_cache_base(
+            std::env::consts::OS,
+            local_app_data.as_deref(),
+            xdg_cache_home.as_deref(),
+            home.as_deref(),
+        )
+        .join(ws_hex)
     }
 }
 
@@ -125,6 +225,8 @@ pub fn save_cache_merged_with_deletes(
     deleted_files: &HashSet<String>,
 ) -> Result<(), String> {
     fs::create_dir_all(cache_dir).map_err(|e| format!("Failed to create cache dir: {}", e))?;
+    let cache_name = cache_filename_for_hash(defines_hash);
+    let _lock = AdvisoryCacheLock::acquire(cache_dir, &cache_name);
     let mut merged = load_cache(cache_dir, defines_hash);
     for del in deleted_files {
         merged.remove(del);
@@ -133,6 +235,34 @@ pub fn save_cache_merged_with_deletes(
         merged.insert(k.clone(), v.clone());
     }
     write_cache_blob(cache_dir, defines_hash, merged)
+}
+
+fn commit_tmp_cache_file(tmp_file: &Path, cache_file: &Path) -> Result<(), std::io::Error> {
+    let mut delay_ms = 10u64;
+    let mut last_err = None;
+    for attempt in 0..6 {
+        match fs::rename(tmp_file, cache_file) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                // On Windows, replacing an existing destination can transiently fail with
+                // PermissionDenied when Defender or a concurrent reader holds a handle.
+                if cfg!(windows) && attempt >= 2 && cache_file.exists() {
+                    let _ = fs::remove_file(cache_file);
+                    if fs::rename(tmp_file, cache_file).is_ok() {
+                        return Ok(());
+                    }
+                }
+                last_err = Some(e);
+                if attempt < 5 {
+                    thread::sleep(Duration::from_millis(delay_ms));
+                    delay_ms = (delay_ms * 2).min(120);
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::Other, "rename failed")
+    }))
 }
 
 fn write_cache_blob(
@@ -153,7 +283,7 @@ fn write_cache_blob(
     let seq = TMP_CACHE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_file = cache_dir.join(format!("{}.{}.{}.tmp", cache_name, std::process::id(), seq));
     fs::write(&tmp_file, encoded).map_err(|e| format!("Failed to write tmp cache: {}", e))?;
-    if let Err(e) = fs::rename(&tmp_file, &cache_file) {
+    if let Err(e) = commit_tmp_cache_file(&tmp_file, &cache_file) {
         let _ = fs::remove_file(&tmp_file);
         return Err(format!("Failed to commit cache file: {}", e));
     }
@@ -464,5 +594,63 @@ mod tests {
         let loaded = load_cache(&cache_dir, def_hash);
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded.get("foo.c").unwrap().content_hash, hash);
+    }
+
+    #[test]
+    fn test_os_fallback_cache_dirs_and_concurrent_locked_saves() {
+        let win = os_fallback_cache_base("windows", Some("C:/Users/ming/AppData/Local"), None, None);
+        assert!(win.to_string_lossy().replace('\\', "/").ends_with("AppData/Local/flowsight/cache"));
+
+        let mac = os_fallback_cache_base("macos", None, None, Some("/Users/ming"));
+        assert_eq!(
+            mac.to_string_lossy().replace('\\', "/"),
+            "/Users/ming/Library/Caches/flowsight"
+        );
+
+        let linux_xdg = os_fallback_cache_base("linux", None, Some("/run/user/1000/cache"), Some("/home/ming"));
+        assert_eq!(
+            linux_xdg.to_string_lossy().replace('\\', "/"),
+            "/run/user/1000/cache/flowsight"
+        );
+
+        let linux_home = os_fallback_cache_base("linux", None, Some(""), Some("/home/ming"));
+        assert_eq!(
+            linux_home.to_string_lossy().replace('\\', "/"),
+            "/home/ming/.cache/flowsight"
+        );
+
+        // Concurrent merged cache writes under AdvisoryCacheLock + rename retry must not lose entries
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("concurrent_cache");
+        let def_hash = hash_defines(&[("TEST".to_string(), Some("1".to_string()))]);
+        let mut handles = Vec::new();
+        for i in 0..6usize {
+            let cdir = cache_dir.clone();
+            handles.push(std::thread::spawn(move || {
+                let fname = format!("f_{}.c", i);
+                let code = format!("int fn_{}(void) {{ return {}; }}\n", i, i);
+                let hash = blake3_bytes(code.as_bytes());
+                let sum = parse_file_summary(
+                    &fname,
+                    Path::new(&fname),
+                    &code,
+                    100 + i as u128,
+                    code.len() as u64,
+                    hash,
+                    &HashMap::new(),
+                    false,
+                    &HashMap::new(),
+                    &HashMap::new(),
+                );
+                let mut single = HashMap::new();
+                single.insert(fname, sum);
+                save_cache_merged(&cdir, def_hash, &single).unwrap();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let merged = load_cache(&cache_dir, def_hash);
+        assert_eq!(merged.len(), 6, "All 6 concurrent merged cache saves must survive");
     }
 }

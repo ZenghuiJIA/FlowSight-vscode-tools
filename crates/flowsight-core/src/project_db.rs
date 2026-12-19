@@ -410,6 +410,7 @@ pub fn synthesize_compile_commands_detailed(
                 "-D__must_check=".into(),
             ]);
         }
+        CompilerFlavor::Msvc => {}
         _ => {
             shims.extend([
                 "-D__weak=__attribute__((weak))".into(),
@@ -452,6 +453,7 @@ pub fn synthesize_compile_commands_detailed(
                 CompilerFlavor::Armcc | CompilerFlavor::Armclang | CompilerFlavor::IarArm
             ) || (model.domain_profile == DomainProfile::EmbeddedMcu
                 && !matches!(target.compiler_flavor, CompilerFlavor::Msvc | CompilerFlavor::IarRl78)));
+        let is_clang_cl = driver == "clang-cl";
         if is_arm_32 && matches!(driver, "clang" | "clang++") {
             args.push("--target=arm-none-eabi".to_string());
         }
@@ -459,13 +461,22 @@ pub fn synthesize_compile_commands_detailed(
             let has_std = target
                 .per_file_flags
                 .get(src)
-                .map(|fs| fs.iter().any(|f| f.starts_with("-std=")))
+                .map(|fs| {
+                    fs.iter().any(|f| {
+                        let low = f.to_ascii_lowercase();
+                        low.starts_with("-std=") || low.starts_with("/std:") || low.starts_with("-std:")
+                    })
+                })
                 .unwrap_or(false);
             if !has_std {
-                args.push("-std=c++17".to_string());
+                if is_clang_cl {
+                    args.push("/std:c++17".to_string());
+                } else {
+                    args.push("-std=c++17".to_string());
+                }
             }
         }
-        args.push("-c".to_string());
+        args.push(if is_clang_cl { "/c".to_string() } else { "-c".to_string() });
         args.push(file_str.clone());
         args.extend(shims.iter().cloned());
         for inc in &target.include_dirs {
@@ -485,8 +496,12 @@ pub fn synthesize_compile_commands_detailed(
                 }
                 if let Some(inc_path) = f.strip_prefix("-include=") {
                     if !inc_path.is_empty() {
-                        args.push("-include".to_string());
-                        args.push(inc_path.to_string());
+                        if is_clang_cl {
+                            args.push(format!("/FI{}", inc_path));
+                        } else {
+                            args.push("-include".to_string());
+                            args.push(inc_path.to_string());
+                        }
                     }
                     continue;
                 }
@@ -823,6 +838,15 @@ fn shell_split(cmd: &str) -> Vec<String> {
 }
 
 fn expand_response_files(tokens: Vec<String>, base_dir: &Path, depth: u8) -> Vec<String> {
+    expand_response_files_with_parent(tokens, base_dir, None, depth)
+}
+
+fn expand_response_files_with_parent(
+    tokens: Vec<String>,
+    base_dir: &Path,
+    rsp_parent: Option<&Path>,
+    depth: u8,
+) -> Vec<String> {
     if depth >= 4 {
         return tokens;
     }
@@ -830,12 +854,20 @@ fn expand_response_files(tokens: Vec<String>, base_dir: &Path, depth: u8) -> Vec
     for tok in tokens {
         if let Some(rsp_raw) = tok.strip_prefix('@') {
             if !rsp_raw.is_empty() {
-                if let Some(rsp_path) = resolve_existing_path(base_dir, rsp_raw) {
+                // GCC/Clang/MSVC resolve `@rsp` relative to working directory (`base_dir`) first,
+                // falling back to the enclosing response file's parent directory for nested `@sub.rsp`.
+                let resolved_rsp = resolve_existing_path(base_dir, rsp_raw).or_else(|| {
+                    rsp_parent.and_then(|parent| resolve_existing_path(parent, rsp_raw))
+                });
+                if let Some(rsp_path) = resolved_rsp {
                     if let Some(txt) = read_text_auto(&rsp_path) {
                         let sub = shell_split(&txt);
-                        // GCC/Clang resolve nested `@rsp` relative to the compiler's working directory
-                        // (`base_dir`) first, falling back to the response file's parent directory.
-                        out.extend(expand_response_files(sub, base_dir, depth + 1));
+                        out.extend(expand_response_files_with_parent(
+                            sub,
+                            base_dir,
+                            rsp_path.parent(),
+                            depth + 1,
+                        ));
                         continue;
                     }
                 }
@@ -847,7 +879,7 @@ fn expand_response_files(tokens: Vec<String>, base_dir: &Path, depth: u8) -> Vec
 }
 
 fn detect_compiler_flavor(bin: &str) -> (CompilerFlavor, u8) {
-    let low = bin.to_ascii_lowercase();
+    let low = bin.to_ascii_lowercase().replace('\\', "/");
     if low.contains("armclang") {
         (CompilerFlavor::Armclang, 32)
     } else if low.contains("armcc") {
@@ -863,8 +895,11 @@ fn detect_compiler_flavor(bin: &str) -> (CompilerFlavor, u8) {
         || low.contains("xtensa")
     {
         (CompilerFlavor::Gcc, 32)
-    } else if low.contains("clang-cl") || low.ends_with("/cl.exe") || low.ends_with("\\cl.exe") || low == "cl" || low == "cl.exe" {
-        (CompilerFlavor::Msvc, 64)
+    } else if low.contains("clang-cl") || low.ends_with("/cl.exe") || low == "cl" || low == "cl.exe" {
+        let is_msvc_32 = (low.contains("/x86/cl") || low.contains("/arm/cl"))
+            && !low.contains("/x64/")
+            && !low.contains("/arm64/");
+        (CompilerFlavor::Msvc, if is_msvc_32 { 32 } else { 64 })
     } else if low.contains("clang") {
         (CompilerFlavor::Clang, 64)
     } else if low.contains("gcc") || low.contains("g++") || low.ends_with("/cc") || low == "cc" {
@@ -874,7 +909,47 @@ fn detect_compiler_flavor(bin: &str) -> (CompilerFlavor, u8) {
     }
 }
 
-fn resolve_existing_path(base_dir: &Path, raw: &str) -> Option<PathBuf> {
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) fn resolve_case_insensitive_walk(candidate: &Path) -> Option<PathBuf> {
+    let mut norm = PathBuf::new();
+    for comp in candidate.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                norm.pop();
+            }
+            other => norm.push(other.as_os_str()),
+        }
+    }
+    if norm.exists() {
+        return Some(fs::canonicalize(&norm).unwrap_or(norm));
+    }
+    let mut missing: Vec<String> = Vec::new();
+    let mut cur = norm.as_path();
+    while !cur.exists() {
+        let name = cur.file_name()?.to_str()?.to_string();
+        missing.push(name);
+        cur = cur.parent()?;
+    }
+    let mut resolved = cur.to_path_buf();
+    for seg in missing.into_iter().rev() {
+        let mut matched_next = None;
+        let rd = fs::read_dir(&resolved).ok()?;
+        for entry in rd.flatten() {
+            let fname = entry.file_name();
+            if let Some(s) = fname.to_str() {
+                if s.eq_ignore_ascii_case(&seg) {
+                    matched_next = Some(entry.path());
+                    break;
+                }
+            }
+        }
+        resolved = matched_next?;
+    }
+    Some(fs::canonicalize(&resolved).unwrap_or(resolved))
+}
+
+pub(crate) fn resolve_existing_path(base_dir: &Path, raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
     if trimmed.is_empty() {
         return None;
@@ -885,18 +960,29 @@ fn resolve_existing_path(base_dir: &Path, raw: &str) -> Option<PathBuf> {
     } else {
         base_dir.join(&norm)
     };
-    fs::canonicalize(&candidate).ok().or_else(|| {
-        if candidate.exists() {
-            Some(candidate)
-        } else {
-            None
-        }
-    })
+    if let Ok(canon) = fs::canonicalize(&candidate) {
+        return Some(canon);
+    }
+    if candidate.exists() {
+        return Some(candidate);
+    }
+    #[cfg(not(windows))]
+    {
+        return resolve_case_insensitive_walk(&candidate);
+    }
+    #[cfg(windows)]
+    {
+        None
+    }
 }
 
 fn parse_define_token(raw: &str) -> Option<(String, Option<String>)> {
     let t = raw.trim().trim_matches('"').trim_matches('\'');
-    let t = t.strip_prefix("-D").unwrap_or(t).trim();
+    let t = t
+        .strip_prefix("-D")
+        .or_else(|| t.strip_prefix("/D"))
+        .unwrap_or(t)
+        .trim();
     if t.is_empty() {
         return None;
     }
@@ -991,8 +1077,10 @@ fn parse_compile_commands_json(
                 || tok == "-iquote"
                 || tok == "-idirafter"
                 || tok == "-imsvc"
+                || tok == "-external:I"
                 || tok == "/I"
                 || tok == "/imsvc"
+                || tok == "/external:I"
             {
                 if let Some(next) = tokens.get(i + 1) {
                     if let Some(p) = resolve_existing_path(&base_dir, next) {
@@ -1009,7 +1097,10 @@ fn parse_compile_commands_json(
                 .or_else(|| tok.strip_prefix("-iquote"))
                 .or_else(|| tok.strip_prefix("-idirafter"))
                 .or_else(|| tok.strip_prefix("-imsvc"))
+                .or_else(|| tok.strip_prefix("-external:I"))
                 .or_else(|| tok.strip_prefix("/I"))
+                .or_else(|| tok.strip_prefix("/imsvc"))
+                .or_else(|| tok.strip_prefix("/external:I"))
             {
                 if !rest.is_empty() {
                     if let Some(p) = resolve_existing_path(&base_dir, rest) {
@@ -1125,12 +1216,16 @@ fn parse_compile_commands_json(
                     continue;
                 }
             } else if tok.starts_with("-std=")
+                || tok.starts_with("/std:")
+                || tok.starts_with("-std:")
+                || tok == "/Zc:__cplusplus"
                 || tok.starts_with("--target=")
                 || tok.starts_with("--sysroot=")
                 || tok.starts_with("-mcpu=")
                 || tok.starts_with("-mfpu=")
                 || tok.starts_with("-mfloat-abi=")
                 || tok.starts_with("-march=")
+                || tok.starts_with("/arch:")
                 || tok == "-mthumb"
                 || tok == "-m32"
                 || tok == "-m64"
@@ -1138,9 +1233,14 @@ fn parse_compile_commands_json(
                 let low_tok = tok.to_ascii_lowercase();
                 if low_tok == "-m32"
                     || low_tok == "-mthumb"
+                    || low_tok == "/arch:ia32"
+                    || low_tok == "/arch:sse"
+                    || low_tok == "/arch:sse2"
                     || low_tok.starts_with("--target=arm")
                     || low_tok.starts_with("--target=thumb")
                     || low_tok.starts_with("--target=riscv32")
+                    || low_tok.starts_with("--target=i686")
+                    || low_tok.starts_with("--target=i386")
                     || low_tok.starts_with("-march=rv32")
                 {
                     arch_bits = 32;
@@ -3677,5 +3777,70 @@ mod tests {
         let t2 = m2.active_target().unwrap();
         assert!(t2.defines.iter().any(|(k, v)| k == "FROM_RSP" && v.as_deref() == Some("42")));
         assert!(!t2.per_file_flags.is_empty());
+    }
+
+    #[test]
+    fn test_msvc_clang_cl_flags_nested_rsp_and_case_insensitive_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("ext_sdk/inc")).unwrap();
+        fs::create_dir_all(root.join("build/sub")).unwrap();
+        fs::create_dir_all(root.join("Core/Src")).unwrap();
+
+        let main_cpp = root.join("Core/Src/AppMain.cpp");
+        fs::write(&main_cpp, "int main() { return 0; }\n").unwrap();
+        fs::write(root.join("ext_sdk/inc/sdk.hpp"), "void sdk_init();\n").unwrap();
+
+        // Nested response file resolved relative to parent response file directory (`build/sub/inner.rsp`)
+        fs::write(
+            root.join("build/sub/inner.rsp"),
+            "/external:Iext_sdk/inc /DWIN_INNER=7 /std:c++20 /arch:IA32",
+        )
+        .unwrap();
+        fs::write(root.join("build/sub/outer.rsp"), "@inner.rsp").unwrap();
+
+        let cdb = json!([{
+            "directory": root.to_string_lossy(),
+            "file": main_cpp.to_string_lossy(),
+            "command": "C:/MSVC/Hostx64/x86/cl.exe @build/sub/outer.rsp /DWIN_OUTER=1 /c Core/Src/AppMain.cpp"
+        }]);
+        fs::write(root.join("compile_commands.json"), cdb.to_string()).unwrap();
+
+        let model = discover_project_model(root);
+        let t = model.active_target().unwrap();
+        assert_eq!(t.compiler_flavor, CompilerFlavor::Msvc);
+        assert_eq!(t.arch_bits, 32, "32-bit MSVC x86/cl.exe + /arch:IA32 must detect 32-bit");
+        assert!(t.defines.iter().any(|(k, v)| k == "WIN_INNER" && v.as_deref() == Some("7")));
+        assert!(t.defines.iter().any(|(k, v)| k == "WIN_OUTER" && v.as_deref() == Some("1")));
+        let ext_inc = fs::canonicalize(root.join("ext_sdk/inc")).unwrap();
+        assert!(t.include_dirs.contains(&ext_inc), "/external:I must register include dir");
+
+        // Synthesized CDB for MSVC (`clang-cl`) must not inject GCC-only `-std=c++17` when `/std:c++20` is present
+        let out_cdb_dir = dir.path().join("synth_cdb");
+        let (cdb_out, cnt, driver) =
+            synthesize_compile_commands_detailed(&model, None, &out_cdb_dir).unwrap();
+        assert_eq!(cnt, 1);
+        assert_eq!(driver, "clang-cl");
+        let synth_txt = fs::read_to_string(cdb_out).unwrap();
+        assert!(synth_txt.contains("/std:c++20"));
+        assert!(!synth_txt.contains("-std=c++17"));
+
+        // CMake `/D` define prefix stripping
+        let dir_cm = tempfile::tempdir().unwrap();
+        fs::write(dir_cm.path().join("a.cpp"), "void f() {}\n").unwrap();
+        fs::write(
+            dir_cm.path().join("CMakeLists.txt"),
+            "add_definitions(/DUNICODE /D_WIN32_WINNT=0x0A00)\nadd_executable(app a.cpp)\n",
+        )
+        .unwrap();
+        let cm_model = discover_project_model(dir_cm.path());
+        let cm_t = cm_model.active_target().unwrap();
+        assert!(cm_t.defines.iter().any(|(k, _)| k == "UNICODE"));
+        assert!(!cm_t.defines.iter().any(|(k, _)| k == "/DUNICODE"));
+
+        // Case-insensitive directory walker for Windows-authored Keil/IAR paths on case-sensitive OSes
+        let mismatched = root.join("core").join("src").join("appmain.cpp");
+        let walked = resolve_case_insensitive_walk(&mismatched).expect("case-insensitive walk");
+        assert_eq!(walked, fs::canonicalize(&main_cpp).unwrap());
     }
 }

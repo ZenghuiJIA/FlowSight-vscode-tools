@@ -1,6 +1,8 @@
 @import "tailwindcss";
 
-:root {
+:root,
+body.vscode-dark {
+  color-scheme: dark;
   --fs-bg: var(--vscode-editor-background, #0d1117);
   --fs-fg: var(--vscode-editor-foreground, #e6edf3);
   --fs-panel: var(--vscode-sideBar-background, #161b22);
@@ -23,6 +25,27 @@
   --fs-purple-fg: #d8b4fe;
   --fs-minimap-mask: rgba(15, 23, 42, 0.35);
   --fs-grid-dot: rgba(148, 163, 184, 0.16);
+
+  /* Theme-aware node borders, glows & edge strokes */
+  --fs-node-focus-border: #22d3ee;
+  --fs-node-focus-shadow: 0 0 16px rgba(56, 189, 248, 0.32);
+  --fs-node-hover-border: #38bdf8;
+  --fs-node-hover-shadow: 0 0 12px rgba(56, 189, 248, 0.35);
+  --fs-node-match-border: #fbbf24;
+  --fs-node-match-shadow: 0 0 14px rgba(251, 191, 36, 0.42);
+  --fs-node-crit-border: #ef4444;
+  --fs-node-crit-shadow: 0 0 14px rgba(239, 68, 68, 0.42);
+  --fs-node-rec-border: #d946ef;
+  --fs-node-rec-shadow: 0 0 12px rgba(217, 70, 239, 0.42);
+
+  --fs-edge-direct: #64748b;
+  --fs-edge-ops: #22d3ee;
+  --fs-edge-cb: #f59e0b;
+  --fs-edge-weak: #c084fc;
+  --fs-edge-virt: #34d399;
+  --fs-edge-crit: #ef4444;
+  --fs-edge-rec: #d946ef;
+
   /* Fix React Flow Controls dark-theme white-on-white visibility */
   --xy-controls-button-background-color: var(--fs-panel);
   --xy-controls-button-background-color-hover: var(--fs-chip-bg);
@@ -34,7 +57,13 @@
 
 body.vscode-light,
 body.vscode-high-contrast-light {
-  --fs-border: var(--vscode-panel-border, rgba(15, 23, 42, 0.18));
+  color-scheme: light;
+  --fs-bg: var(--vscode-editor-background, #ffffff);
+  --fs-fg: var(--vscode-editor-foreground, #0f172a);
+  --fs-panel: var(--vscode-sideBar-background, #f8fafc);
+  --fs-border: var(--vscode-panel-border, rgba(15, 23, 42, 0.2));
+  --fs-muted: var(--vscode-descriptionForeground, #475569);
+  --fs-input-bg: var(--vscode-input-background, #ffffff);
   --fs-code-bg: rgba(15, 23, 42, 0.06);
   --fs-code-fg: #0f172a;
   --fs-accent-text: #0369a1;
@@ -47,22 +76,79 @@ body.vscode-high-contrast-light {
   --fs-danger-fg: #b91c1c;
   --fs-purple-fg: #7e22ce;
   --fs-minimap-mask: rgba(15, 23, 42, 0.12);
-  --fs-grid-dot: rgba(15, 23, 42, 0.14);
+  --fs-grid-dot: rgba(15, 23, 42, 0.16);
+
+  --fs-node-focus-border: #0284c7;
+  --fs-node-focus-shadow: 0 0 0 2px rgba(2, 132, 199, 0.22);
+  --fs-node-hover-border: #0284c7;
+  --fs-node-hover-shadow: 0 0 0 2px rgba(2, 132, 199, 0.18);
+  --fs-node-match-border: #d97706;
+  --fs-node-match-shadow: 0 0 0 2px rgba(217, 119, 6, 0.25);
+  --fs-node-crit-border: #dc2626;
+  --fs-node-crit-shadow: 0 0 0 2px rgba(220, 38, 38, 0.22);
+  --fs-node-rec-border: #a21caf;
+  --fs-node-rec-shadow: 0 0 0 2px rgba(162, 28, 175, 0.22);
+
+  --fs-edge-direct: #475569;
+  --fs-edge-ops: #0284c7;
+  --fs-edge-cb: #d97706;
+  --fs-edge-weak: #7e22ce;
+  --fs-edge-virt: #059669;
+  --fs-edge-crit: #dc2626;
+  --fs-edge-rec: #a21caf;
+
   --xy-controls-box-shadow: 0 2px 6px rgba(15, 23, 42, 0.12);
 }
 
+body.vscode-high-contrast-light {
+  --fs-border: var(--vscode-contrastBorder, var(--vscode-panel-border, #0f172a));
+  --fs-edge-direct: #1e293b;
+  --fs-node-focus-shadow: 0 0 0 2px #0369a1;
+}
+
 body.vscode-high-contrast {
+  color-scheme: dark;
   --fs-border: var(--vscode-contrastBorder, #6fc3df);
   --fs-code-bg: #000000;
   --fs-code-fg: #ffffff;
   --fs-accent-text: #7dd3fc;
-  --fs-chip-bg: rgba(255, 255, 255, 0.16);
+  --fs-chip-bg: rgba(255, 255, 255, 0.18);
+  --fs-swimlane-bg: rgba(255, 255, 255, 0.05);
+  --fs-minimap-mask: rgba(0, 0, 0, 0.55);
+  --fs-grid-dot: rgba(255, 255, 255, 0.24);
   --fs-sky-fg: #7dd3fc;
   --fs-emerald-fg: #86efac;
   --fs-amber-fg: #fde047;
   --fs-rose-fg: #fda4af;
   --fs-danger-fg: #fca5a5;
   --fs-purple-fg: #e9d5ff;
+  --fs-edge-direct: #cbd5e1;
+  --fs-node-focus-border: #7dd3fc;
+  --fs-node-focus-shadow: 0 0 0 2px #7dd3fc;
+}
+
+@keyframes dashdraw {
+  from {
+    stroke-dashoffset: 20;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.fs-edge-animated {
+  animation: dashdraw 0.85s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fs-edge-animated {
+    animation: none !important;
+  }
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+  }
 }
 
 .react-flow__controls-button {

@@ -13,6 +13,11 @@ import {
 } from "lucide-react";
 import { GlobalVarInspectionDto, SymbolRefDto } from "../../types";
 import { postToHost } from "../../vscodeApi";
+import {
+  formatCompactLocation,
+  formatShortcutHint,
+  normalizeSlash,
+} from "../../utils/symbolId";
 
 interface Props {
   info: GlobalVarInspectionDto;
@@ -66,26 +71,45 @@ function extractInspectableTypeName(typeStr: string): string | null {
   return cleaned;
 }
 
-const RefRow: React.FC<{ item: SymbolRefDto; badgeColor: string }> = ({ item, badgeColor }) => {
-  const lines = item.accessLines && item.accessLines.length > 0 ? item.accessLines : [item.lineStart];
+const RefRow: React.FC<{ item: SymbolRefDto; globalName: string; badgeColor: string }> = ({
+  item,
+  globalName,
+  badgeColor,
+}) => {
+  const hasAccessLines = Boolean(item.accessLines && item.accessLines.length > 0);
+  const lines = hasAccessLines ? item.accessLines! : [item.lineStart];
   const primaryLine = lines[0] ?? item.lineStart;
+  const primarySymbol = hasAccessLines ? globalName : item.name;
+  const normFile = normalizeSlash(item.file);
   return (
     <div
       role="button"
       tabIndex={0}
       onClick={() =>
         item.absPath &&
-        postToHost({ type: "JUMP_TO_SOURCE", absPath: item.absPath, line: primaryLine })
+        postToHost({
+          type: "JUMP_TO_SOURCE",
+          absPath: item.absPath,
+          line: primaryLine,
+          symbolName: primarySymbol,
+          preserveFocus: true,
+        })
       }
       onDoubleClick={() => postToHost({ type: "FOCUS_SYMBOL", symbolId: item.id })}
       onKeyDown={(e) => {
         if ((e.key === "Enter" || e.key === " ") && item.absPath) {
           e.preventDefault();
-          postToHost({ type: "JUMP_TO_SOURCE", absPath: item.absPath, line: primaryLine });
+          postToHost({
+            type: "JUMP_TO_SOURCE",
+            absPath: item.absPath,
+            line: primaryLine,
+            symbolName: primarySymbol,
+            preserveFocus: true,
+          });
         }
       }}
       className="flex cursor-pointer flex-col gap-1 rounded border border-[var(--fs-border)] bg-[var(--fs-bg)] px-2.5 py-1.5 text-[11px] hover:border-cyan-500"
-      title={`单击跳转至读写语句行 :${primaryLine} · 双击进入该函数关系图`}
+      title={`单击预览读写语句行 ${normFile}:${primaryLine} · 双击进入该函数关系图`}
     >
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-1.5">
@@ -104,8 +128,11 @@ const RefRow: React.FC<{ item: SymbolRefDto; badgeColor: string }> = ({ item, ba
             </span>
           )}
         </div>
-        <span className={`shrink-0 font-mono text-[10px] ${badgeColor}`}>
-          {item.file}:{primaryLine}
+        <span
+          className={`shrink-0 font-mono text-[10px] ${badgeColor}`}
+          title={`${normFile}:${primaryLine}`}
+        >
+          {formatCompactLocation(normFile, primaryLine, 28)}
         </span>
       </div>
       {lines.length > 1 && (
@@ -118,7 +145,13 @@ const RefRow: React.FC<{ item: SymbolRefDto; badgeColor: string }> = ({ item, ba
               onClick={(e) => {
                 e.stopPropagation();
                 if (item.absPath) {
-                  postToHost({ type: "JUMP_TO_SOURCE", absPath: item.absPath, line: ln });
+                  postToHost({
+                    type: "JUMP_TO_SOURCE",
+                    absPath: item.absPath,
+                    line: ln,
+                    symbolName: globalName,
+                    preserveFocus: true,
+                  });
                 }
               }}
               className="rounded border border-[var(--fs-border)] bg-[var(--fs-panel)] px-1 py-0 font-mono text-[9px] text-[var(--fs-accent-text)] hover:border-cyan-500"
@@ -183,7 +216,7 @@ export const GlobalVarPanel: React.FC<Props> = ({
               disabled={!canGoBack}
               onClick={() => postToHost({ type: "HISTORY_BACK" })}
               className="rounded border border-[var(--fs-border)] p-0.5 text-[var(--fs-muted)] hover:border-cyan-500 disabled:opacity-30"
-              title="后退 (Alt+Left)"
+              title={`后退 (${formatShortcutHint("ALT_LEFT")})`}
               aria-label="后退"
             >
               <ChevronLeft className="h-3.5 w-3.5" />
@@ -193,7 +226,7 @@ export const GlobalVarPanel: React.FC<Props> = ({
               disabled={!canGoForward}
               onClick={() => postToHost({ type: "HISTORY_FORWARD" })}
               className="rounded border border-[var(--fs-border)] p-0.5 text-[var(--fs-muted)] hover:border-cyan-500 disabled:opacity-30"
-              title="前进 (Alt+Right)"
+              title={`前进 (${formatShortcutHint("ALT_RIGHT")})`}
               aria-label="前进"
             >
               <ChevronRight className="h-3.5 w-3.5" />
@@ -230,7 +263,7 @@ export const GlobalVarPanel: React.FC<Props> = ({
                 `# 全局变量审计报告 — \`${info.name}\``,
                 "",
                 `- **类型**: \`${info.typeStr}\` (${info.bytes} Bytes${info.isStatic ? ", static" : ""})`,
-                `- **定义位置**: \`${info.file}:${info.line}\``,
+                `- **定义位置**: \`${normalizeSlash(info.file)}:${info.line}\``,
                 info.hasCrossContextRace
                   ? `- **竞态告警**: ⚠️ ${info.raceSummary || "存在跨上下文读写竞态风险"}`
                   : "- **竞态检查**: 未发现跨 ISR/主循环竞态",
@@ -280,12 +313,22 @@ export const GlobalVarPanel: React.FC<Props> = ({
           tabIndex={0}
           onClick={() =>
             info.absPath &&
-            postToHost({ type: "JUMP_TO_SOURCE", absPath: info.absPath, line: info.line })
+            postToHost({
+              type: "JUMP_TO_SOURCE",
+              absPath: info.absPath,
+              line: info.line,
+              symbolName: info.name,
+            })
           }
           onKeyDown={(e) => {
             if ((e.key === "Enter" || e.key === " ") && info.absPath) {
               e.preventDefault();
-              postToHost({ type: "JUMP_TO_SOURCE", absPath: info.absPath, line: info.line });
+              postToHost({
+                type: "JUMP_TO_SOURCE",
+                absPath: info.absPath,
+                line: info.line,
+                symbolName: info.name,
+              });
             }
           }}
           className="cursor-pointer rounded-lg border border-[var(--fs-border)] bg-[var(--fs-panel)] p-2.5 hover:border-cyan-500"
@@ -310,7 +353,7 @@ export const GlobalVarPanel: React.FC<Props> = ({
             <b>{info.name}</b>
           </div>
           <div className="mt-1 font-mono text-[10px] text-[var(--fs-muted)]">
-            定义位置: {info.file}:{info.line}
+            定义位置: {normalizeSlash(info.file)}:{info.line}
           </div>
         </div>
 
@@ -378,7 +421,12 @@ export const GlobalVarPanel: React.FC<Props> = ({
               ) : (
                 <div className="space-y-1.5">
                   {writers.map((w) => (
-                    <RefRow key={w.id} item={w} badgeColor="text-[var(--fs-rose-fg)]" />
+                    <RefRow
+                      key={w.id}
+                      item={w}
+                      globalName={info.name}
+                      badgeColor="text-[var(--fs-rose-fg)]"
+                    />
                   ))}
                 </div>
               )}
@@ -401,7 +449,12 @@ export const GlobalVarPanel: React.FC<Props> = ({
               ) : (
                 <div className="space-y-1.5">
                   {readers.map((r) => (
-                    <RefRow key={r.id} item={r} badgeColor="text-[var(--fs-emerald-fg)]" />
+                    <RefRow
+                      key={r.id}
+                      item={r}
+                      globalName={info.name}
+                      badgeColor="text-[var(--fs-emerald-fg)]"
+                    />
                   ))}
                 </div>
               )}

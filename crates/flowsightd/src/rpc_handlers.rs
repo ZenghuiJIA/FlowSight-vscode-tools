@@ -1,8 +1,10 @@
+use flowsight_core::project_db::{is_header_ext, is_source_ext, normalize_slash};
 use flowsight_core::types::{ArchLayer, IndexProgressPayload};
 use flowsight_core::WorkspaceEngine;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Write};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -59,7 +61,9 @@ impl DaemonState {
             .name("flowsightd-mutation".to_string())
             .spawn(move || {
                 while let Ok(job) = rx.recv() {
-                    job();
+                    // Never allow an unexpected panic in a single mutation job to kill the
+                    // mutation channel thread for the remainder of the daemon session.
+                    let _ = catch_unwind(AssertUnwindSafe(job));
                 }
             });
         Self {
@@ -76,6 +80,60 @@ impl DaemonState {
     pub fn enqueue_mutation<F: FnOnce() + Send + 'static>(&self, job: F) {
         if let Ok(tx) = self.mutation_tx.lock() {
             let _ = tx.send(Box::new(job));
+        }
+    }
+
+    pub fn enqueue_mutation_guarded<F>(&self, transport: RpcTransport, id: Value, job: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        self.enqueue_mutation(move || {
+            if catch_unwind(AssertUnwindSafe(job)).is_err() && !id.is_null() {
+                transport.send_error(id, -32603, "Internal daemon error (mutation panicked)");
+            }
+        });
+    }
+
+    /// Drain any in-flight mutation barrier within `timeout` and flush dirty cache entries to disk.
+    pub fn flush_and_shutdown(&self, timeout: Duration) {
+        self.cancel_active_init();
+        let deadline = Instant::now() + timeout;
+
+        // Wait briefly for any queued/in-flight mutation job to finish scheduling dirty summaries
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+        self.enqueue_mutation(move || {
+            let _ = done_tx.send(());
+        });
+        let barrier_budget = timeout.min(Duration::from_millis(600));
+        let _ = done_rx.recv_timeout(barrier_budget);
+
+        // `flush_cache()` only requires `&WorkspaceEngine`, so a read lock suffices; also try
+        // taking ownership via `try_write()` so `AsyncCacheWriter::drop` joins cleanly.
+        let mut flushed = false;
+        while Instant::now() < deadline {
+            if let Ok(mut wguard) = self.engine.try_write() {
+                if let Some(engine) = wguard.take() {
+                    engine.flush_cache();
+                    drop(engine);
+                }
+                flushed = true;
+                break;
+            }
+            if let Ok(rguard) = self.engine.try_read() {
+                if let Some(engine) = rguard.as_ref() {
+                    engine.flush_cache();
+                }
+                flushed = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        if !flushed {
+            if let Ok(rguard) = self.engine.read() {
+                if let Some(engine) = rguard.as_ref() {
+                    engine.flush_cache();
+                }
+            }
         }
     }
 
@@ -265,53 +323,64 @@ pub fn handle_request(
                 let st_bg = state.clone();
                 let tr_bg = transport.clone();
                 thread::spawn(move || {
-                    let (model, cache_dir, summary) = WorkspaceEngine::prepare_model_with_extras(
-                        Path::new(&ws_root_owned),
-                        &extra_roots,
-                        storage_dir.as_deref(),
-                        preferred_target.as_deref(),
-                        arch_bits,
-                    );
-                    tr_bg.send_response(
-                        id,
-                        json!({
-                            "summary": summary,
-                        }),
-                    );
-                    if cancel_token.load(Ordering::SeqCst)
-                        || st_bg.init_generation.load(Ordering::SeqCst) != gen
-                    {
-                        return;
-                    }
-                    let tr_prog = tr_bg.clone();
-                    let st_prog = st_bg.clone();
-                    let built = WorkspaceEngine::build_from_model_cancellable(
-                        model,
-                        cache_dir,
-                        &cancel_token,
-                        |prog| {
-                            if !cancel_token.load(Ordering::Relaxed)
-                                && st_prog.init_generation.load(Ordering::SeqCst) == gen
+                    let id_err = id.clone();
+                    let tr_err = tr_bg.clone();
+                    let st_err = st_bg.clone();
+                    let res = catch_unwind(AssertUnwindSafe(move || {
+                        let (model, cache_dir, summary) = WorkspaceEngine::prepare_model_with_extras(
+                            Path::new(&ws_root_owned),
+                            &extra_roots,
+                            storage_dir.as_deref(),
+                            preferred_target.as_deref(),
+                            arch_bits,
+                        );
+                        tr_bg.send_response(
+                            id,
+                            json!({
+                                "summary": summary,
+                            }),
+                        );
+                        if cancel_token.load(Ordering::SeqCst)
+                            || st_bg.init_generation.load(Ordering::SeqCst) != gen
+                        {
+                            return;
+                        }
+                        let tr_prog = tr_bg.clone();
+                        let st_prog = st_bg.clone();
+                        let built = WorkspaceEngine::build_from_model_cancellable(
+                            model,
+                            cache_dir,
+                            &cancel_token,
+                            |prog| {
+                                if !cancel_token.load(Ordering::Relaxed)
+                                    && st_prog.init_generation.load(Ordering::SeqCst) == gen
+                                {
+                                    tr_prog.send_notification(
+                                        "flowsight/indexProgress",
+                                        serde_json::to_value(prog).unwrap_or(Value::Null),
+                                    );
+                                }
+                            },
+                        );
+                        // Only commit if not cancelled and no newer `workspace/initialize` / `switchTarget` superseded us
+                        if let Some((engine, ready)) = built {
+                            if !cancel_token.load(Ordering::SeqCst)
+                                && st_bg.init_generation.load(Ordering::SeqCst) == gen
                             {
-                                tr_prog.send_notification(
-                                    "flowsight/indexProgress",
-                                    serde_json::to_value(prog).unwrap_or(Value::Null),
+                                let mut guard = st_bg.engine.write().unwrap_or_else(|e| e.into_inner());
+                                *guard = Some(engine);
+                                st_bg.indexing.store(false, Ordering::SeqCst);
+                                tr_bg.send_notification(
+                                    "flowsight/indexReady",
+                                    serde_json::to_value(ready).unwrap_or(Value::Null),
                                 );
                             }
-                        },
-                    );
-                    // Only commit if not cancelled and no newer `workspace/initialize` / `switchTarget` superseded us
-                    if let Some((engine, ready)) = built {
-                        if !cancel_token.load(Ordering::SeqCst)
-                            && st_bg.init_generation.load(Ordering::SeqCst) == gen
-                        {
-                            let mut guard = st_bg.engine.write().unwrap_or_else(|e| e.into_inner());
-                            *guard = Some(engine);
-                            st_bg.indexing.store(false, Ordering::SeqCst);
-                            tr_bg.send_notification(
-                                "flowsight/indexReady",
-                                serde_json::to_value(ready).unwrap_or(Value::Null),
-                            );
+                        }
+                    }));
+                    if res.is_err() {
+                        st_err.indexing.store(false, Ordering::SeqCst);
+                        if !id_err.is_null() {
+                            tr_err.send_error(id_err, -32603, "Internal daemon error during initialize");
                         }
                     }
                 });
@@ -332,7 +401,9 @@ pub fn handle_request(
                 .map(|s| s.to_string());
             let st = state.clone();
             let tr = transport.clone();
-            state.enqueue_mutation(move || {
+            let id_guard = id.clone();
+            let tr_guard = transport.clone();
+            state.enqueue_mutation_guarded(tr_guard, id_guard, move || {
                 if st.take_cancelled(&id) {
                     tr.send_error(id, -32800, "Request cancelled");
                     return;
@@ -367,7 +438,9 @@ pub fn handle_request(
             };
             let st = state.clone();
             let tr = transport.clone();
-            state.enqueue_mutation(move || {
+            let id_guard = id.clone();
+            let tr_guard = transport.clone();
+            state.enqueue_mutation_guarded(tr_guard, id_guard, move || {
                 if st.take_cancelled(&id) {
                     tr.send_error(id, -32800, "Request cancelled");
                     return;
@@ -402,7 +475,9 @@ pub fn handle_request(
             };
             let st = state.clone();
             let tr = transport.clone();
-            state.enqueue_mutation(move || {
+            let id_guard = id.clone();
+            let tr_guard = transport.clone();
+            state.enqueue_mutation_guarded(tr_guard, id_guard, move || {
                 if st.take_cancelled(&id) {
                     tr.send_error(id, -32800, "Request cancelled");
                     return;
@@ -436,65 +511,76 @@ pub fn handle_request(
             let st_bg = state.clone();
             let tr_bg = transport.clone();
             thread::spawn(move || {
-                // Clone model/cache_dir under brief read lock so readers are not blocked during rebuild
-                let prep: Result<(flowsight_core::types::WorkspaceProjectModel, PathBuf), String> = {
-                    let guard = st_bg.engine.read().unwrap_or_else(|e| e.into_inner());
-                    let Some(engine) = guard.as_ref() else {
-                        tr_bg.send_error(id, -32000, "Workspace not initialized");
-                        return;
+                let id_err = id.clone();
+                let tr_err = tr_bg.clone();
+                let st_err = st_bg.clone();
+                let res = catch_unwind(AssertUnwindSafe(move || {
+                    // Clone model/cache_dir under brief read lock so readers are not blocked during rebuild
+                    let prep: Result<(flowsight_core::types::WorkspaceProjectModel, PathBuf), String> = {
+                        let guard = st_bg.engine.read().unwrap_or_else(|e| e.into_inner());
+                        let Some(engine) = guard.as_ref() else {
+                            tr_bg.send_error(id, -32000, "Workspace not initialized");
+                            return;
+                        };
+                        engine.flush_cache();
+                        let mut m = engine.model.clone();
+                        match m.targets.iter().position(|t| t.name == target_name) {
+                            Some(idx) => {
+                                m.active_target_index = idx;
+                                Ok((m, engine.cache_dir.clone()))
+                            }
+                            None => Err(format!("Target not found: {}", target_name)),
+                        }
                     };
-                    engine.flush_cache();
-                    let mut m = engine.model.clone();
-                    match m.targets.iter().position(|t| t.name == target_name) {
-                        Some(idx) => {
-                            m.active_target_index = idx;
-                            Ok((m, engine.cache_dir.clone()))
+                    let (model, cache_dir) = match prep {
+                        Ok(v) => v,
+                        Err(e) => {
+                            st_bg.indexing.store(false, Ordering::SeqCst);
+                            tr_bg.send_error(id, -32001, &e);
+                            return;
                         }
-                        None => Err(format!("Target not found: {}", target_name)),
-                    }
-                };
-                let (model, cache_dir) = match prep {
-                    Ok(v) => v,
-                    Err(e) => {
-                        st_bg.indexing.store(false, Ordering::SeqCst);
-                        tr_bg.send_error(id, -32001, &e);
-                        return;
-                    }
-                };
-                let tr_prog = tr_bg.clone();
-                let st_prog = st_bg.clone();
-                let built = WorkspaceEngine::build_from_model_cancellable(
-                    model,
-                    cache_dir,
-                    &cancel_token,
-                    |prog| {
-                        if !cancel_token.load(Ordering::Relaxed)
-                            && st_prog.init_generation.load(Ordering::SeqCst) == gen
+                    };
+                    let tr_prog = tr_bg.clone();
+                    let st_prog = st_bg.clone();
+                    let built = WorkspaceEngine::build_from_model_cancellable(
+                        model,
+                        cache_dir,
+                        &cancel_token,
+                        |prog| {
+                            if !cancel_token.load(Ordering::Relaxed)
+                                && st_prog.init_generation.load(Ordering::SeqCst) == gen
+                            {
+                                tr_prog.send_notification(
+                                    "flowsight/indexProgress",
+                                    serde_json::to_value(prog).unwrap_or(Value::Null),
+                                );
+                            }
+                        },
+                    );
+                    if let Some((new_engine, ready)) = built {
+                        if !cancel_token.load(Ordering::SeqCst)
+                            && st_bg.init_generation.load(Ordering::SeqCst) == gen
                         {
-                            tr_prog.send_notification(
-                                "flowsight/indexProgress",
-                                serde_json::to_value(prog).unwrap_or(Value::Null),
+                            let mut guard = st_bg.engine.write().unwrap_or_else(|e| e.into_inner());
+                            *guard = Some(new_engine);
+                            st_bg.indexing.store(false, Ordering::SeqCst);
+                            tr_bg.send_notification(
+                                "flowsight/indexReady",
+                                serde_json::to_value(&ready).unwrap_or(Value::Null),
                             );
+                            tr_bg.send_response(id, serde_json::to_value(ready).unwrap_or(Value::Null));
+                        } else {
+                            tr_bg.send_error(id, -32800, "Target switch superseded");
                         }
-                    },
-                );
-                if let Some((new_engine, ready)) = built {
-                    if !cancel_token.load(Ordering::SeqCst)
-                        && st_bg.init_generation.load(Ordering::SeqCst) == gen
-                    {
-                        let mut guard = st_bg.engine.write().unwrap_or_else(|e| e.into_inner());
-                        *guard = Some(new_engine);
-                        st_bg.indexing.store(false, Ordering::SeqCst);
-                        tr_bg.send_notification(
-                            "flowsight/indexReady",
-                            serde_json::to_value(&ready).unwrap_or(Value::Null),
-                        );
-                        tr_bg.send_response(id, serde_json::to_value(ready).unwrap_or(Value::Null));
                     } else {
-                        tr_bg.send_error(id, -32800, "Target switch superseded");
+                        tr_bg.send_error(id, -32800, "Target switch cancelled");
                     }
-                } else {
-                    tr_bg.send_error(id, -32800, "Target switch cancelled");
+                }));
+                if res.is_err() {
+                    st_err.indexing.store(false, Ordering::SeqCst);
+                    if !id_err.is_null() {
+                        tr_err.send_error(id_err, -32603, "Internal daemon error during switchTarget");
+                    }
                 }
             });
         }
@@ -508,33 +594,40 @@ pub fn handle_request(
             let tr = transport.clone();
             thread::spawn(move || {
                 let _slot_guard = ReadSlotGuard::acquire(st.read_slots.clone());
-                if st.take_cancelled(&id) {
-                    tr.send_error(id, -32800, "Request cancelled");
-                    return;
-                }
-                let guard = st.engine.read().unwrap_or_else(|e| e.into_inner());
-                let Some(engine) = guard.as_ref() else {
-                    tr.send_error(id, -32000, "Workspace not initialized");
-                    return;
-                };
-                match engine.synthesize_cdb_with_driver(out_dir.as_deref()) {
-                    Ok((p, entry_count, compiler_driver, query_driver)) => {
-                        let cdb_dir = p
-                            .parent()
-                            .map(|d| d.to_string_lossy().replace('\\', "/"))
-                            .unwrap_or_default();
-                        tr.send_response(
-                            id,
-                            json!({
-                                "compileCommandsPath": p.to_string_lossy().replace('\\', "/"),
-                                "compileCommandsDir": cdb_dir,
-                                "entryCount": entry_count,
-                                "compilerDriver": compiler_driver,
-                                "queryDriver": query_driver,
-                            }),
-                        );
+                let id_err = id.clone();
+                let tr_err = tr.clone();
+                let res = catch_unwind(AssertUnwindSafe(move || {
+                    if st.take_cancelled(&id) {
+                        tr.send_error(id, -32800, "Request cancelled");
+                        return;
                     }
-                    Err(e) => tr.send_error(id, -32001, &e),
+                    let guard = st.engine.read().unwrap_or_else(|e| e.into_inner());
+                    let Some(engine) = guard.as_ref() else {
+                        tr.send_error(id, -32000, "Workspace not initialized");
+                        return;
+                    };
+                    match engine.synthesize_cdb_with_driver(out_dir.as_deref()) {
+                        Ok((p, entry_count, compiler_driver, query_driver)) => {
+                            let cdb_dir = p
+                                .parent()
+                                .map(normalize_slash)
+                                .unwrap_or_default();
+                            tr.send_response(
+                                id,
+                                json!({
+                                    "compileCommandsPath": normalize_slash(&p),
+                                    "compileCommandsDir": cdb_dir,
+                                    "entryCount": entry_count,
+                                    "compilerDriver": compiler_driver,
+                                    "queryDriver": query_driver,
+                                }),
+                            );
+                        }
+                        Err(e) => tr.send_error(id, -32001, &e),
+                    }
+                }));
+                if res.is_err() && !id_err.is_null() {
+                    tr_err.send_error(id_err, -32603, "Internal daemon error");
                 }
             });
         }
@@ -555,55 +648,79 @@ pub fn handle_request(
             let tr = transport.clone();
             thread::spawn(move || {
                 let _slot_guard = ReadSlotGuard::acquire(st.read_slots.clone());
-                if st.take_cancelled(&id) {
-                    tr.send_error(id, -32800, "Request cancelled");
-                    return;
-                }
-                // Fast read-lock path first; only escalate to mutation worker if file needs lazy indexing
-                let needs_lazy_index = {
-                    let guard = st.engine.read().unwrap_or_else(|e| e.into_inner());
-                    let Some(engine) = guard.as_ref() else {
-                        tr.send_response(
-                            id,
-                            json!({ "focusSymbol": null, "matchedBy": "INDEXING", "entityKind": "NONE" }),
-                        );
-                        return;
-                    };
-                    let res = engine.resolve_at_cursor_with_word(&file_path, line, col, word.as_deref());
-                    if res.matched_by != "NO_FILE_INDEX" {
-                        tr.send_response(id, serde_json::to_value(res).unwrap_or(Value::Null));
+                let id_err = id.clone();
+                let tr_err = tr.clone();
+                let res = catch_unwind(AssertUnwindSafe(move || {
+                    if st.take_cancelled(&id) {
+                        tr.send_error(id, -32800, "Request cancelled");
                         return;
                     }
-                    true
-                };
-
-                if needs_lazy_index {
-                    let st_mut = st.clone();
-                    let tr_mut = tr.clone();
-                    st.enqueue_mutation(move || {
-                        if st_mut.take_cancelled(&id) {
-                            tr_mut.send_error(id, -32800, "Request cancelled");
-                            return;
-                        }
-                        let mut guard = st_mut.engine.write().unwrap_or_else(|e| e.into_inner());
-                        let Some(engine) = guard.as_mut() else {
-                            tr_mut.send_response(
+                    // Fast read-lock path first; only escalate to mutation worker if file is an
+                    // indexable C/C++ source/header that actually needs lazy indexing on disk.
+                    let needs_lazy_index = {
+                        let guard = st.engine.read().unwrap_or_else(|e| e.into_inner());
+                        let Some(engine) = guard.as_ref() else {
+                            tr.send_response(
                                 id,
                                 json!({ "focusSymbol": null, "matchedBy": "INDEXING", "entityKind": "NONE" }),
                             );
                             return;
                         };
-                        let _ = engine.ensure_file_indexed(&file_path);
                         let mut res = engine.resolve_at_cursor_with_word(&file_path, line, col, word.as_deref());
-                        if res.matched_by == "NO_FILE_INDEX" {
+                        if res.matched_by != "NO_FILE_INDEX" {
+                            tr.send_response(id, serde_json::to_value(res).unwrap_or(Value::Null));
+                            return;
+                        }
+                        let ext = Path::new(&file_path)
+                            .extension()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("");
+                        let is_c_cpp_ext = is_source_ext(ext) || is_header_ext(ext);
+                        if !is_c_cpp_ext || !engine.can_lazy_index(&file_path) {
                             if let Some(w) = word.as_deref() {
                                 if let Some(fallback) = engine.resolve_word_fallback(&file_path, w) {
                                     res = fallback;
                                 }
                             }
+                            tr.send_response(id, serde_json::to_value(res).unwrap_or(Value::Null));
+                            return;
                         }
-                        tr_mut.send_response(id, serde_json::to_value(res).unwrap_or(Value::Null));
-                    });
+                        true
+                    };
+
+                    if needs_lazy_index {
+                        let st_mut = st.clone();
+                        let tr_mut = tr.clone();
+                        let id_guard = id.clone();
+                        let tr_guard = tr.clone();
+                        st.enqueue_mutation_guarded(tr_guard, id_guard, move || {
+                            if st_mut.take_cancelled(&id) {
+                                tr_mut.send_error(id, -32800, "Request cancelled");
+                                return;
+                            }
+                            let mut guard = st_mut.engine.write().unwrap_or_else(|e| e.into_inner());
+                            let Some(engine) = guard.as_mut() else {
+                                tr_mut.send_response(
+                                    id,
+                                    json!({ "focusSymbol": null, "matchedBy": "INDEXING", "entityKind": "NONE" }),
+                                );
+                                return;
+                            };
+                            let _ = engine.ensure_file_indexed(&file_path);
+                            let mut res = engine.resolve_at_cursor_with_word(&file_path, line, col, word.as_deref());
+                            if res.matched_by == "NO_FILE_INDEX" {
+                                if let Some(w) = word.as_deref() {
+                                    if let Some(fallback) = engine.resolve_word_fallback(&file_path, w) {
+                                        res = fallback;
+                                    }
+                                }
+                            }
+                            tr_mut.send_response(id, serde_json::to_value(res).unwrap_or(Value::Null));
+                        });
+                    }
+                }));
+                if res.is_err() && !id_err.is_null() {
+                    tr_err.send_error(id_err, -32603, "Internal daemon error");
                 }
             });
         }
@@ -624,28 +741,22 @@ pub fn handle_request(
             thread::spawn(move || {
                 // RAII bounded read worker slot: guaranteed release even if a handler panics
                 let _slot_guard = ReadSlotGuard::acquire(st.read_slots.clone());
-                if st.take_cancelled(&id) {
-                    tr.send_error(id, -32800, "Request cancelled");
-                } else {
-                    handle_readonly_request(&st, &tr, id, &method_owned, params);
+                let id_err = id.clone();
+                let tr_err = tr.clone();
+                let res = catch_unwind(AssertUnwindSafe(|| {
+                    if st.take_cancelled(&id) {
+                        tr.send_error(id, -32800, "Request cancelled");
+                    } else {
+                        handle_readonly_request(&st, &tr, id, &method_owned, params);
+                    }
+                }));
+                if res.is_err() && !id_err.is_null() {
+                    tr_err.send_error(id_err, -32603, "Internal daemon error");
                 }
             });
         }
         "shutdown" => {
-            state.cancel_active_init();
-            let deadline = Instant::now() + Duration::from_millis(300);
-            let mut engine_to_drop = None;
-            while Instant::now() < deadline {
-                if let Ok(mut guard) = state.engine.try_write() {
-                    engine_to_drop = guard.take();
-                    break;
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            if let Some(engine) = engine_to_drop {
-                engine.flush_cache();
-                drop(engine);
-            }
+            state.flush_and_shutdown(Duration::from_millis(800));
             transport.send_response(id, Value::Null);
             std::process::exit(0);
         }

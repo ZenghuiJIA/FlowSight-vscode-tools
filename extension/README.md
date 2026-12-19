@@ -13,14 +13,17 @@ Source Insight 风格的**光标跟随实时双向调用关系图**，叠加免�
 
 ## 运行依赖
 
-本扩展内置 Rust 常驻引擎 `flowsightd`（JSON-RPC 2.0 over stdio）。安装包是**一个通用 VSIX**，同时携带两套引擎，运行时按当前系统自动选择：
+本扩展内置 Rust 常驻引擎 `flowsightd`（JSON-RPC 2.0 over stdio）。正式发布包是**一个通用 VSIX**，同时携带主流桌面系统原生引擎，运行时按当前系统与架构自动选择：
 
-| 系统 | 内置引擎（包内路径） |
+| 系统与架构 | 内置引擎（包内路径） |
 | --- | --- |
 | Windows x64 | `extension/bin/win32-x64/flowsightd.exe` |
+| macOS Apple Silicon (arm64) | `extension/bin/darwin-arm64/flowsightd` |
+| macOS Intel (x64) | `extension/bin/darwin-x64/flowsightd` |
 | Linux x64 | `extension/bin/linux-x64/flowsightd` |
+| Linux arm64 | `extension/bin/linux-arm64/flowsightd` |
 
-同一个 `.vsix` 在 Windows 与 Linux 上都能直接安装，无需按平台挑选，也无需额外安装 Rust 工具链。
+同一个 `.vsix` 在 Windows、macOS 与 Linux 上都能直接安装，无需按平台挑选，也无需额外安装 Rust 工具链（其他架构可通过 `flowsight.daemonPath` 指定自定义编译的 `flowsightd`）。
 
 ## 快速开始
 
@@ -31,13 +34,15 @@ Source Insight 风格的**光标跟随实时双向调用关系图**，叠加免�
 
 ## 命令与快捷键
 
-| 命令 | 快捷键 | 说明 |
-| --- | --- | --- |
-| `FlowSight: Toggle Live Relation Graph` | `Alt+R` | 切换实时关系图（侧边分屏） |
-| `FlowSight: Lock / Unlock Relation Focus` | `Alt+L` | 锁定/解锁焦点 |
-| `FlowSight: Open Architecture & Porting Studio` | — | 打开架构与移植工作台 |
-| `FlowSight: Reindex Workspace` | — | 全量重建索引 |
-| `FlowSight: Export Porting Package` | — | 导出移植包 |
+| 命令 | Windows / Linux | macOS | 说明 |
+| --- | --- | --- | --- |
+| `FlowSight: Toggle Live Relation Graph` | `Alt+R` | `Cmd+Alt+R` | 切换实时关系图（侧边分屏/底部面板） |
+| `FlowSight: View Call Relation at Cursor` | `Alt+Shift+R` | `Cmd+Shift+R` | 在当前光标符号处强制定位实时关系图 |
+| `FlowSight: Lock / Unlock Relation Focus` | `Alt+L` | `Cmd+Alt+L` | 锁定/解锁焦点 |
+| `FlowSight: Search Symbol & Trace Call Chain` | `Alt+Shift+F` | `Cmd+Alt+F` | 全局搜索 C/C++ 函数与调用链 |
+| `FlowSight: Open Architecture & Porting Studio` | `Alt+Shift+S` | `Cmd+Alt+S` | 打开架构与移植工作台 |
+| `FlowSight: Reindex Workspace` | — | — | 全量重建索引 |
+| `FlowSight: Export Porting Package` | — | — | 导出移植包 |
 
 ## 配置项
 

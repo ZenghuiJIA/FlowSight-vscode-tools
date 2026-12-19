@@ -15,15 +15,22 @@ pub fn is_cpp_file(rel_file: &str, content: &str) -> bool {
     if low.ends_with(".cpp")
         || low.ends_with(".cc")
         || low.ends_with(".cxx")
+        || low.ends_with(".c++")
+        || low.ends_with(".cu")
+        || low.ends_with(".mm")
         || low.ends_with(".hpp")
         || low.ends_with(".hxx")
         || low.ends_with(".hh")
+        || low.ends_with(".ipp")
+        || low.ends_with(".tpp")
+        || low.ends_with(".inl")
+        || low.ends_with(".ixx")
     {
         return true;
     }
-    if low.ends_with(".h") {
-        // Heuristic for C++ / Qt headers with .h extension
-        return content.contains("\nclass ")
+    if low.ends_with(".h") || low.ends_with(".inc") {
+        // Heuristic for C++ / Qt headers with `.h` / `.inc` extension
+        if content.contains("\nclass ")
             || content.starts_with("class ")
             || content.contains("\nnamespace ")
             || content.starts_with("namespace ")
@@ -38,12 +45,61 @@ pub fn is_cpp_file(rel_file: &str, content: &str) -> bool {
             || content.contains("public:")
             || content.contains("private:")
             || content.contains("protected:")
+            || content.contains("extern \"C\"")
+            || content.contains("virtual ")
+            || content.contains(" override;")
+            || content.contains(" override ")
+            || content.contains(" override\n")
+            || content.contains(" override\r")
+            || content.contains(" override{")
+            || content.contains("noexcept")
+            || content.contains("operator(")
+            || content.contains("operator=")
+            || content.contains("operator==")
+            || content.contains("operator!=")
+            || content.contains("operator<<")
+            || content.contains("operator>>")
+            || content.contains("operator[]")
+            || content.contains("operator->")
             || content.contains("Q_OBJECT")
             || content.contains("Q_GADGET")
             || content.contains("Q_SIGNALS")
             || content.contains("Q_SLOTS")
             || content.contains("signals:")
-            || content.contains("slots:");
+            || content.contains("slots:")
+        {
+            return true;
+        }
+        static CPP_STD_HDR_RE: OnceLock<Regex> = OnceLock::new();
+        let std_hdr_re = CPP_STD_HDR_RE.get_or_init(|| {
+            Regex::new(
+                r#"#\s*include\s*<\s*(?:cstdint|cstddef|cstring|cstdlib|cmath|cstdio|string|string_view|vector|array|map|unordered_map|set|unordered_set|memory|functional|optional|variant|tuple|utility|algorithm|iostream|sstream|fstream|atomic|mutex|thread)\s*>"#,
+            )
+            .unwrap()
+        });
+        if std_hdr_re.is_match(content) {
+            return true;
+        }
+        static CPP_STRUCT_INHERIT_RE: OnceLock<Regex> = OnceLock::new();
+        let inherit_re = CPP_STRUCT_INHERIT_RE.get_or_init(|| {
+            Regex::new(
+                r"(?m)^\s*(?:struct|class)\s+[A-Za-z_]\w*\s*(?:final\s*)?:\s*(?:(?:public|protected|private|virtual)\s+)*[A-Za-z_][\w:]*",
+            )
+            .unwrap()
+        });
+        if inherit_re.is_match(content) {
+            return true;
+        }
+        static CPP_REF_DECL_RE: OnceLock<Regex> = OnceLock::new();
+        let ref_re = CPP_REF_DECL_RE.get_or_init(|| {
+            Regex::new(
+                r"(?m)^[^/\n#]*(?:\bconst\s+[A-Za-z_][\w:<>]*\s*&|\b(?:int|char|bool|float|double|void|auto|size_t|u?int(?:8|16|32|64)_t)\s*&\s*[A-Za-z_])",
+            )
+            .unwrap()
+        });
+        if ref_re.is_match(content) {
+            return true;
+        }
     }
     false
 }
@@ -554,16 +610,54 @@ pub fn parse_file_summary(
     external_consts: &HashMap<String, i64>,
     external_var_types: &HashMap<String, String>,
 ) -> FileSymbolSummary {
-    let is_header = {
-        let low = rel_file.to_ascii_lowercase();
-        low.ends_with(".h") || low.ends_with(".hpp") || low.ends_with(".hh") || low.ends_with(".hxx")
-    };
+    parse_file_summary_with_context(
+        rel_file,
+        abs_path,
+        raw_content,
+        mtime_ns,
+        file_size,
+        content_hash,
+        project_defines,
+        strict_macros,
+        external_consts,
+        external_var_types,
+        &HashMap::new(),
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn parse_file_summary_with_context(
+    rel_file: &str,
+    abs_path: &std::path::Path,
+    raw_content: &str,
+    mtime_ns: u128,
+    file_size: u64,
+    content_hash: [u8; 32],
+    project_defines: &HashMap<String, Option<String>>,
+    strict_macros: bool,
+    external_consts: &HashMap<String, i64>,
+    external_var_types: &HashMap<String, String>,
+    external_class_fields: &HashMap<String, HashMap<String, String>>,
+    pre_pruned: Option<&crate::preprocessor::PruneResult>,
+) -> FileSymbolSummary {
+    let is_header = std::path::Path::new(rel_file)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(crate::project_db::is_header_ext)
+        .unwrap_or(false);
     let is_cpp = is_cpp_file(rel_file, raw_content);
 
-    // 1. Single-pass sequential branch pruning (tracks #define/#undef top-to-bottom so
-    //    header guards `#ifndef FOO_H / #define FOO_H` stay intact and dead `#if 0` /
-    //    inactive chip `#ifdef` branches are excluded from both includes and defines).
-    let prune_res = prune_inactive_branches(raw_content, project_defines, strict_macros);
+    // 1. Single-pass sequential branch pruning (reuses `pre_pruned` from cold-start BFS when
+    //    effective defines did not change, avoiding double preprocessing on large repositories).
+    let owned_prune;
+    let prune_res = match pre_pruned {
+        Some(p) => p,
+        None => {
+            owned_prune = prune_inactive_branches(raw_content, project_defines, strict_macros);
+            &owned_prune
+        }
+    };
     let pruned_source = &prune_res.pruned_source;
     let includes = extract_includes(pruned_source);
     let (all_defines, mut const_macros, macro_call_bodies) =
@@ -629,8 +723,10 @@ pub fn parse_file_summary(
         &mut file_var_types,
     );
 
-    // Build same-file class field type map so inline header methods know class members directly
-    let mut local_class_fields: HashMap<String, HashMap<String, String>> = HashMap::new();
+    // Merge workspace header class fields with same-file class definitions so out-of-line `.cpp`
+    // methods know their class's member fields (`this->m_field.fn()`, `m_cb()`, `for (auto& x : m_vec)`).
+    let mut local_class_fields: HashMap<String, HashMap<String, String>> =
+        external_class_fields.clone();
     for td in &type_defs {
         if matches!(td.kind, TypeKind::Class | TypeKind::Struct) && !td.fields.is_empty() {
             let entry = local_class_fields.entry(td.name.clone()).or_default();
@@ -773,6 +869,25 @@ pub fn extract_active_includes(
     strict_macros: bool,
     collect_defines: bool,
 ) -> (Vec<String>, HashMap<String, Option<String>>) {
+    let (_, includes, defines) = extract_active_includes_with_pruned(
+        raw_content,
+        project_defines,
+        strict_macros,
+        collect_defines,
+    );
+    (includes, defines)
+}
+
+pub fn extract_active_includes_with_pruned(
+    raw_content: &str,
+    project_defines: &HashMap<String, Option<String>>,
+    strict_macros: bool,
+    collect_defines: bool,
+) -> (
+    crate::preprocessor::PruneResult,
+    Vec<String>,
+    HashMap<String, Option<String>>,
+) {
     let pruned = prune_inactive_branches(raw_content, project_defines, strict_macros);
     let includes = extract_includes(&pruned.pruned_source);
     let defines = if collect_defines {
@@ -781,7 +896,7 @@ pub fn extract_active_includes(
     } else {
         HashMap::new()
     };
-    (includes, defines)
+    (pruned, includes, defines)
 }
 
 fn parse_with_thread_local_parser(source: &str, is_cpp: bool) -> Option<tree_sitter::Tree> {
@@ -1262,6 +1377,7 @@ fn collect_top_level(
                     child,
                     src,
                     rel_file,
+                    ns,
                     qt_norm,
                     type_defs,
                     globals,
@@ -2074,6 +2190,7 @@ fn parse_top_level_decl(
     decl: Node,
     src: &[u8],
     rel_file: &str,
+    ns: Option<&str>,
     qt_norm: &QtNormResult,
     type_defs: &mut Vec<TypeDefSummary>,
     globals: &mut Vec<GlobalVarSummary>,
@@ -2087,7 +2204,7 @@ fn parse_top_level_decl(
             "struct_specifier" | "union_specifier" | "class_specifier" | "enum_specifier"
         ) && ty.child_by_field_name("body").is_some()
         {
-            parse_aggregate_type(ty, src, rel_file, None, None, qt_norm, type_defs);
+            parse_aggregate_type(ty, src, rel_file, None, ns, qt_norm, type_defs);
         }
     }
 
@@ -2100,6 +2217,12 @@ fn parse_top_level_decl(
         .any(|t| t == "extern");
     let base_type = extract_decl_base_type(decl, src).unwrap_or_default();
     let line = decl.start_position().row + 1;
+    let clean_sig = raw_decl_txt
+        .trim()
+        .trim_end_matches(';')
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
 
     let mut dc = decl.walk();
     for sub in decl.children(&mut dc) {
@@ -2107,6 +2230,7 @@ fn parse_top_level_decl(
             sub.kind(),
             "init_declarator"
                 | "pointer_declarator"
+                | "reference_declarator"
                 | "array_declarator"
                 | "function_declarator"
                 | "identifier"
@@ -2117,10 +2241,35 @@ fn parse_top_level_decl(
                     || contains_kind(sub, "function_declarator"))
             {
                 if let Some(fn_name) = extract_declarator_ident(sub, src) {
+                    let fn_decl_opt = find_first_kind(sub, "function_declarator");
+                    let param_type_sig = fn_decl_opt
+                        .map(|fd| extract_fn_params_sig(fd, src).0)
+                        .unwrap_or_default();
+                    let raw_decl_name = fn_decl_opt
+                        .and_then(|fd| fd.child_by_field_name("declarator"))
+                        .map(|dn| node_text(dn, src).trim().trim_start_matches("::"))
+                        .unwrap_or(fn_name.as_str());
+                    let qualified_name = match ns {
+                        Some(n)
+                            if !n.is_empty()
+                                && !n.contains("__anon__")
+                                && raw_decl_name != n
+                                && !raw_decl_name.starts_with(&format!("{}::", n)) =>
+                        {
+                            format!("{}::{}", n, raw_decl_name)
+                        }
+                        _ => raw_decl_name.to_string(),
+                    };
+                    let name_pos = find_ident_leaf(sub).unwrap_or(sub).start_position();
                     declarations.push(DeclRef {
                         name: fn_name,
+                        qualified_name,
+                        signature: clean_sig.clone(),
+                        param_type_sig,
                         is_extern,
                         line,
+                        name_line: name_pos.row + 1,
+                        name_col: name_pos.column,
                     });
                 }
                 continue;
@@ -2128,7 +2277,10 @@ fn parse_top_level_decl(
             let Some(vname) = extract_declarator_ident(sub, src) else {
                 continue;
             };
+            let is_ref = sub.kind() == "reference_declarator"
+                || contains_kind(sub, "reference_declarator");
             let is_ptr = is_fn_ptr
+                || is_ref
                 || sub.kind() == "pointer_declarator"
                 || contains_kind(sub, "pointer_declarator");
             let dims = extract_array_dims(sub, src);
@@ -2150,6 +2302,8 @@ fn parse_top_level_decl(
                 name: vname,
                 type_str: if is_fn_ptr {
                     format!("{}(*)(...)", base_type)
+                } else if is_ref {
+                    format!("{} &", base_type)
                 } else if is_ptr {
                     format!("{} *", base_type)
                 } else {
@@ -2424,8 +2578,14 @@ fn extract_function(
         }
     });
 
+    let scope_cls: Option<String> = match (clean_ns.as_deref(), scope_cls) {
+        (Some(n), Some(c)) if c != n && !c.starts_with(&format!("{}::", n)) => {
+            Some(format!("{}::{}", n, c))
+        }
+        (_, other) => other,
+    };
+
     let qualified_name = match (clean_ns.as_deref(), scope_cls.as_deref()) {
-        (Some(n), Some(c)) if !c.contains("::") => format!("{}::{}::{}", n, c, fn_name),
         (_, Some(c)) => format!("{}::{}", c, fn_name),
         (Some(n), None) => format!("{}::{}", n, fn_name),
         (None, None) => fn_name.clone(),
@@ -2490,7 +2650,10 @@ fn extract_function(
     let mut local_var_types = HashMap::new();
     if let Some(ref cls) = scope_cls {
         let short_cls = cls.rsplit("::").next().unwrap_or(cls);
-        if let Some(fields_map) = local_class_fields.get(short_cls).or_else(|| local_class_fields.get(cls)) {
+        if let Some(fields_map) = local_class_fields
+            .get(cls)
+            .or_else(|| local_class_fields.get(short_cls))
+        {
             for (fname, ftype) in fields_map {
                 local_var_types.insert(fname.clone(), ftype.clone());
             }
@@ -2514,7 +2677,12 @@ fn extract_function(
                 let type_name = extract_decl_base_type(ch, src);
                 let p_decl = ch.child_by_field_name("declarator");
                 let is_ptr = p_decl
-                    .map(|d| d.kind() == "pointer_declarator" || contains_kind(d, "pointer_declarator"))
+                    .map(|d| {
+                        d.kind() == "pointer_declarator"
+                            || d.kind() == "reference_declarator"
+                            || contains_kind(d, "pointer_declarator")
+                            || contains_kind(d, "reference_declarator")
+                    })
                     .unwrap_or(false);
                 let is_fn_ptr = p_decl
                     .map(|d| contains_kind(d, "function_declarator"))
@@ -3008,6 +3176,29 @@ impl<'a> BodyWalkCtx<'a> {
                     }
                 }
             }
+            "new_expression" => {
+                self.handle_new_expression(node);
+                let mut c = node.walk();
+                for ch in node.children(&mut c) {
+                    self.walk(ch);
+                }
+            }
+            "delete_expression" => {
+                self.handle_delete_expression(node);
+                let mut c = node.walk();
+                for ch in node.children(&mut c) {
+                    self.walk(ch);
+                }
+            }
+            "field_initializer" => {
+                self.handle_field_initializer(node);
+                let mut c = node.walk();
+                for ch in node.children(&mut c) {
+                    if matches!(ch.kind(), "argument_list" | "initializer_list") {
+                        self.walk(ch);
+                    }
+                }
+            }
             "qualified_identifier" | "scoped_identifier" => {
                 let line = node.start_position().row + 1;
                 let txt = node_text(node, self.src).trim();
@@ -3035,6 +3226,254 @@ impl<'a> BodyWalkCtx<'a> {
         }
     }
 
+    fn collect_arg_list(&self, list_node: Node) -> (Vec<AstCallArg>, Vec<Option<String>>) {
+        let mut args = Vec::new();
+        let mut arg_types = Vec::new();
+        let mut ac = list_node.walk();
+        let mut idx = 0usize;
+        for ch in list_node.children(&mut ac) {
+            if !matches!(ch.kind(), "(" | ")" | "{" | "}" | ",") {
+                let is_lambda = ch.kind() == "lambda_expression";
+                let raw_text = compact_expr(node_text(ch, self.src));
+                let ident = extract_fn_ident_from_expr(ch, self.src);
+                let address_of_ident = extract_address_of_ident(ch, self.src);
+                let arg_ty = self.infer_call_arg_type(ch);
+                arg_types.push(arg_ty);
+                args.push(AstCallArg {
+                    index: idx,
+                    raw_text,
+                    ident,
+                    address_of_ident,
+                    is_lambda,
+                    lambda_calls: Vec::new(),
+                });
+                idx += 1;
+            }
+        }
+        (args, arg_types)
+    }
+
+    fn strip_template_segments(raw_ty: &str) -> String {
+        let trimmed = raw_ty.trim().trim_start_matches("::");
+        trimmed
+            .split("::")
+            .map(|seg| seg.split('<').next().unwrap_or(seg).trim())
+            .filter(|seg| !seg.is_empty())
+            .collect::<Vec<_>>()
+            .join("::")
+    }
+
+    fn is_non_primitive_class_type(clean_ty: &str) -> bool {
+        !clean_ty.is_empty()
+            && clean_ty != "auto"
+            && clean_ty != "void"
+            && !is_c_keyword(clean_ty)
+            && primitive_size_and_align(clean_ty, 8, crate::types::TargetAbi::Lp64).is_none()
+    }
+
+    fn handle_new_expression(&mut self, node: Node) {
+        let Some(ty_node) = node.child_by_field_name("type") else {
+            return;
+        };
+        let raw_ty = clean_type_name(node_text(ty_node, self.src));
+        let clean_ty = Self::strip_template_segments(&raw_ty);
+        if !Self::is_non_primitive_class_type(&clean_ty) {
+            return;
+        }
+        let short_ty = clean_ty.rsplit("::").next().unwrap_or(&clean_ty).to_string();
+        if short_ty.is_empty() {
+            return;
+        }
+        let (args, arg_types) = node
+            .child_by_field_name("arguments")
+            .map(|al| self.collect_arg_list(al))
+            .unwrap_or_default();
+        self.direct_calls.push(AstDirectCall {
+            callee: short_ty,
+            qualifier: Some(clean_ty),
+            receiver_var: None,
+            receiver_call: None,
+            line: node.start_position().row + 1,
+            col: ty_node.start_position().column,
+            expr: compact_expr(node_text(node, self.src)),
+            args,
+            arg_types,
+            is_explicit_qualified: true,
+            is_value_receiver: false,
+            is_emit: false,
+            conditions: self.conditions.clone(),
+        });
+    }
+
+    fn handle_delete_expression(&mut self, node: Node) {
+        let mut c = node.walk();
+        let target = node.children(&mut c).find(|ch| {
+            !matches!(
+                ch.kind(),
+                "delete" | "[" | "]" | "::" | "comment"
+            )
+        });
+        let Some(target_node) = target else {
+            return;
+        };
+        let line = node.start_position().row + 1;
+        let col = target_node.start_position().column;
+        let expr = compact_expr(node_text(node, self.src));
+
+        // Unwrap `this->m_ptr` to member `m_ptr`, or extract root variable identifier
+        let var_ident: Option<String> = if target_node.kind() == "field_expression" {
+            let arg_txt = target_node
+                .child_by_field_name("argument")
+                .map(|a| node_text(a, self.src).trim())
+                .unwrap_or("");
+            if arg_txt == "this" || arg_txt == "(*this)" {
+                target_node
+                    .child_by_field_name("field")
+                    .map(|f| node_text(f, self.src).trim().to_string())
+            } else {
+                target_node
+                    .child_by_field_name("field")
+                    .map(|f| node_text(f, self.src).trim().to_string())
+                    .or_else(|| extract_lhs_root_ident(target_node, self.src))
+            }
+        } else {
+            extract_lhs_root_ident(target_node, self.src)
+        };
+
+        let Some(vname) = var_ident else {
+            return;
+        };
+        if let Some(raw_ty) = self.resolve_var_type(&vname) {
+            let clean_ty = Self::strip_template_segments(&clean_type_name(&raw_ty));
+            if Self::is_non_primitive_class_type(&clean_ty) {
+                let short_ty = clean_ty.rsplit("::").next().unwrap_or(&clean_ty);
+                self.direct_calls.push(AstDirectCall {
+                    callee: format!("~{}", short_ty),
+                    qualifier: Some(clean_ty),
+                    receiver_var: None,
+                    receiver_call: None,
+                    line,
+                    col,
+                    expr,
+                    args: Vec::new(),
+                    arg_types: Vec::new(),
+                    is_explicit_qualified: true,
+                    is_value_receiver: false,
+                    is_emit: false,
+                    conditions: self.conditions.clone(),
+                });
+            }
+        } else if self.current_class.is_some() {
+            // Cross-file member field whose header wasn't pre-merged yet: defer to SymbolGraph
+            self.direct_calls.push(AstDirectCall {
+                callee: "~".to_string(),
+                qualifier: None,
+                receiver_var: Some(format!("__dtor_member__:{}", vname)),
+                receiver_call: None,
+                line,
+                col,
+                expr,
+                args: Vec::new(),
+                arg_types: Vec::new(),
+                is_explicit_qualified: false,
+                is_value_receiver: false,
+                is_emit: false,
+                conditions: self.conditions.clone(),
+            });
+        }
+    }
+
+    fn handle_field_initializer(&mut self, node: Node) {
+        let mut init_target: Option<Node> = None;
+        let mut arg_list: Option<Node> = None;
+        let mut c = node.walk();
+        for ch in node.children(&mut c) {
+            match ch.kind() {
+                "argument_list" | "initializer_list" => {
+                    arg_list = Some(ch);
+                }
+                "field_identifier"
+                | "type_identifier"
+                | "identifier"
+                | "qualified_identifier"
+                | "scoped_identifier"
+                | "template_type" => {
+                    if init_target.is_none() {
+                        init_target = Some(ch);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(t_node) = init_target else {
+            return;
+        };
+        let raw_name = node_text(t_node, self.src).trim();
+        let clean_name = Self::strip_template_segments(raw_name);
+        if clean_name.is_empty() {
+            return;
+        }
+        let (args, arg_types) = arg_list
+            .map(|al| self.collect_arg_list(al))
+            .unwrap_or_default();
+        let line = node.start_position().row + 1;
+        let col = t_node.start_position().column;
+        let expr = compact_expr(node_text(node, self.src));
+
+        // If `clean_name` is a known member field of `current_class`, resolve its field type's constructor
+        if !clean_name.contains("::") {
+            if let Some(field_ty) = self.local_var_types.get(&clean_name).cloned() {
+                if !self.param_name_to_idx.contains_key(&clean_name) {
+                    let clean_fty = Self::strip_template_segments(&clean_type_name(&field_ty));
+                    if Self::is_non_primitive_class_type(&clean_fty) {
+                        let short_fty = clean_fty.rsplit("::").next().unwrap_or(&clean_fty).to_string();
+                        self.direct_calls.push(AstDirectCall {
+                            callee: short_fty,
+                            qualifier: Some(clean_fty),
+                            receiver_var: None,
+                            receiver_call: None,
+                            line,
+                            col,
+                            expr,
+                            args,
+                            arg_types,
+                            is_explicit_qualified: true,
+                            is_value_receiver: false,
+                            is_emit: false,
+                            conditions: self.conditions.clone(),
+                        });
+                    }
+                    return;
+                }
+            }
+        }
+
+        // Otherwise it is either a base-class constructor (`: Base(x)`) or a cross-file member field (`: m_sub(x)`);
+        // tag `receiver_var` so SymbolGraph checks `resolve_member_field_type` first and falls back to `Base::Base`.
+        let short_name = clean_name.rsplit("::").next().unwrap_or(&clean_name).to_string();
+        if Self::is_non_primitive_class_type(&short_name) {
+            self.direct_calls.push(AstDirectCall {
+                callee: short_name,
+                qualifier: Some(clean_name.clone()),
+                receiver_var: if !clean_name.contains("::") {
+                    Some(format!("__init_or_base__:{}", clean_name))
+                } else {
+                    None
+                },
+                receiver_call: None,
+                line,
+                col,
+                expr,
+                args,
+                arg_types,
+                is_explicit_qualified: true,
+                is_value_receiver: false,
+                is_emit: false,
+                conditions: self.conditions.clone(),
+            });
+        }
+    }
+
     fn handle_local_declaration(&mut self, decl: Node) {
         let raw = node_text(decl, self.src);
         let is_static = raw
@@ -3048,7 +3487,11 @@ impl<'a> BodyWalkCtx<'a> {
         for ch in decl.children(&mut c) {
             if matches!(
                 ch.kind(),
-                "init_declarator" | "pointer_declarator" | "array_declarator" | "identifier"
+                "init_declarator"
+                    | "pointer_declarator"
+                    | "reference_declarator"
+                    | "array_declarator"
+                    | "identifier"
             ) {
                 let Some(vname) = extract_declarator_ident(ch, self.src) else {
                     continue;
@@ -3056,8 +3499,11 @@ impl<'a> BodyWalkCtx<'a> {
                 if is_c_keyword(&vname) {
                     continue;
                 }
-                let is_ptr =
+                let is_raw_ptr =
                     ch.kind() == "pointer_declarator" || contains_kind(ch, "pointer_declarator");
+                let is_ref = ch.kind() == "reference_declarator"
+                    || contains_kind(ch, "reference_declarator");
+                let is_ptr = is_raw_ptr || is_ref;
                 let dims = extract_array_dims(ch, self.src);
                 let mut resolved_base_type = base_type.clone();
                 if resolved_base_type == "auto" && ch.kind() == "init_declarator" {
@@ -3074,7 +3520,9 @@ impl<'a> BodyWalkCtx<'a> {
                 if !is_static && self.seen_locals.insert(vname.clone()) {
                     self.local_decls.push(AstLocalDecl {
                         name: vname,
-                        type_str: if is_ptr {
+                        type_str: if is_ref && !is_raw_ptr {
+                            format!("{} &", resolved_base_type)
+                        } else if is_raw_ptr {
                             format!("{} *", resolved_base_type)
                         } else if !dims.is_empty() {
                             format!("{}[{}]", resolved_base_type, dims.join("]["))
@@ -3084,15 +3532,16 @@ impl<'a> BodyWalkCtx<'a> {
                         base_type: resolved_base_type.clone(),
                         is_ptr,
                         is_static,
-                        array_dims: dims,
+                        array_dims: dims.clone(),
                     });
                 }
 
-                // Check for inline struct init `.cb = func` on local variables
+                // Check for inline struct init `.cb = func` AND explicit C++ stack construction `T x(a, b)` / `T x{a, b}`
                 if ch.kind() == "init_declarator" {
                     if let Some(val_node) = ch.child_by_field_name("value") {
                         let mut bindings = Vec::new();
                         extract_init_bindings(val_node, self.src, &mut bindings);
+                        let had_bindings = !bindings.is_empty();
                         for b in bindings {
                             let lhs_slots = vec![
                                 SlotKey::StructField(base_type.clone(), b.field.clone()),
@@ -3108,6 +3557,34 @@ impl<'a> BodyWalkCtx<'a> {
                                 expr: compact_expr(node_text(ch, self.src)),
                                 conditions: self.conditions.clone(),
                             });
+                        }
+
+                        let is_direct_ctor_syntax = val_node.kind() == "argument_list"
+                            || (val_node.kind() == "initializer_list"
+                                && !had_bindings
+                                && !contains_kind(val_node, "field_designator"));
+                        if !is_ptr && dims.is_empty() && is_direct_ctor_syntax {
+                            let clean_ty = Self::strip_template_segments(&resolved_base_type);
+                            if Self::is_non_primitive_class_type(&clean_ty) {
+                                let short_ty =
+                                    clean_ty.rsplit("::").next().unwrap_or(&clean_ty).to_string();
+                                let (c_args, c_arg_types) = self.collect_arg_list(val_node);
+                                self.direct_calls.push(AstDirectCall {
+                                    callee: short_ty,
+                                    qualifier: Some(clean_ty),
+                                    receiver_var: None,
+                                    receiver_call: None,
+                                    line: ch.start_position().row + 1,
+                                    col: ch.start_position().column,
+                                    expr: compact_expr(node_text(decl, self.src)),
+                                    args: c_args,
+                                    arg_types: c_arg_types,
+                                    is_explicit_qualified: true,
+                                    is_value_receiver: false,
+                                    is_emit: false,
+                                    conditions: self.conditions.clone(),
+                                });
+                            }
                         }
                     }
                 }
@@ -3293,6 +3770,44 @@ impl<'a> BodyWalkCtx<'a> {
                         lambda_calls,
                     });
                     idx += 1;
+                }
+            }
+        }
+
+        // Emit explicit constructor call for `std::make_unique<T>(...)` / `std::make_shared<T>(...)`
+        if fn_node.kind() == "template_function" {
+            let raw_tfn = node_text(fn_node, self.src).trim();
+            for prefix in [
+                "std::make_unique<",
+                "make_unique<",
+                "std::make_shared<",
+                "make_shared<",
+            ] {
+                if let Some(after) = raw_tfn.strip_prefix(prefix) {
+                    if let Some(end) = find_balanced_angle_close(after) {
+                        let first_t = split_first_template_arg(&after[..end]);
+                        let clean_ty = Self::strip_template_segments(&clean_type_name(first_t));
+                        if Self::is_non_primitive_class_type(&clean_ty) {
+                            let short_ty =
+                                clean_ty.rsplit("::").next().unwrap_or(&clean_ty).to_string();
+                            self.direct_calls.push(AstDirectCall {
+                                callee: short_ty,
+                                qualifier: Some(clean_ty),
+                                receiver_var: None,
+                                receiver_call: None,
+                                line,
+                                col,
+                                expr: expr.clone(),
+                                args: args.clone(),
+                                arg_types: arg_types.clone(),
+                                is_explicit_qualified: true,
+                                is_value_receiver: false,
+                                is_emit: false,
+                                conditions: self.conditions.clone(),
+                            });
+                        }
+                    }
+                    break;
                 }
             }
         }
@@ -3488,22 +4003,41 @@ impl<'a> BodyWalkCtx<'a> {
                         None
                     }
                 });
-                // Preserve chained receiver expression (`dev->ops` in `dev->ops->read()`) so
-                // callback_solver can resolve multi-hop struct member types via full workspace type_map.
+                // Unwrap `this->m_field` in `this->m_field.method()` / `this->m_field->method()`
+                // to the direct class member name `m_field` while preserving genuine multi-struct
+                // chains (`dev->ops->read()`).
+                let this_member_recv: Option<String> = recv_node.and_then(|r| {
+                    if r.kind() == "field_expression" {
+                        let arg_t = r
+                            .child_by_field_name("argument")
+                            .map(|a| node_text(a, self.src).trim())
+                            .unwrap_or("");
+                        if arg_t == "this" || arg_t == "(*this)" {
+                            return r
+                                .child_by_field_name("field")
+                                .map(|f| node_text(f, self.src).trim().to_string());
+                        }
+                    }
+                    None
+                });
                 let full_recv_expr = recv_node
                     .map(|r| compact_expr(node_text(r, self.src)))
                     .filter(|s| !s.is_empty());
-                let receiver = recv_node
-                    .and_then(|r| {
-                        if r.kind() == "field_expression" {
-                            full_recv_expr.clone()
-                        } else if r.kind() == "subscript_expression" {
-                            extract_lhs_root_ident(r, self.src)
-                        } else {
-                            extract_lhs_root_ident(r, self.src)
-                        }
-                    })
-                    .unwrap_or_else(|| "obj".to_string());
+                let receiver = if let Some(ref m_recv) = this_member_recv {
+                    m_recv.clone()
+                } else {
+                    recv_node
+                        .and_then(|r| {
+                            if r.kind() == "field_expression" {
+                                full_recv_expr.clone()
+                            } else if r.kind() == "subscript_expression" {
+                                extract_lhs_root_ident(r, self.src)
+                            } else {
+                                extract_lhs_root_ident(r, self.src)
+                            }
+                        })
+                        .unwrap_or_else(|| "obj".to_string())
+                };
                 let immediate_recv = recv_node
                     .and_then(|r| {
                         if r.kind() == "field_expression" {
@@ -3518,7 +4052,8 @@ impl<'a> BodyWalkCtx<'a> {
                     .and_then(|r| extract_lhs_root_ident(r, self.src))
                     .unwrap_or_else(|| receiver.clone());
                 let is_subscript_recv = recv_node.map(|r| r.kind() == "subscript_expression").unwrap_or(false);
-                let is_chained_field_recv = recv_node.map(|r| r.kind() == "field_expression").unwrap_or(false);
+                let is_chained_field_recv = this_member_recv.is_none()
+                    && recv_node.map(|r| r.kind() == "field_expression").unwrap_or(false);
                 let receiver_type = if is_subscript_recv {
                     self.resolve_var_type(&root_receiver)
                         .and_then(|ct| unwrap_container_elem_type(&ct).or(Some(ct)))
@@ -3873,6 +4408,15 @@ fn extract_lhs_root_ident(node: Node, src: &[u8]) -> Option<String> {
             }
             None
         }
+        "qualified_identifier" | "scoped_identifier" => {
+            let txt = node_text(node, src).trim();
+            let last = txt.rsplit("::").next().unwrap_or(txt).trim();
+            if is_c_ident(last) {
+                Some(last.to_string())
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -3897,6 +4441,9 @@ fn extract_fn_ident_from_expr(node: Node, src: &[u8]) -> Option<String> {
                 None
             }
         }
+        "template_function" => node
+            .child_by_field_name("name")
+            .and_then(|n| extract_fn_ident_from_expr(n, src)),
         "pointer_expression" | "parenthesized_expression" | "cast_expression" => {
             let val = node.child_by_field_name("value").or_else(|| {
                 let mut c = node.walk();
@@ -3993,7 +4540,7 @@ pub fn sizeof_and_align_c_type_abi(
         return (ptr_sz, ptr_align);
     }
 
-    let res = if let Some(td) = types.get(&cleaned).or_else(|| types.get(type_name)) {
+    let res = if let Some(td) = lookup_typedef_flexible(types, &cleaned, type_name) {
         let apply_pack_and_align = |raw_align: u32, field_explicit: Option<u32>| -> u32 {
             let packed = match td.pack_align {
                 Some(pa) => raw_align.min(pa).max(1),
@@ -4223,14 +4770,14 @@ pub fn compute_struct_layout_with_abi(
     consts: &HashMap<String, i64>,
 ) -> Option<crate::types::TypeLayoutDto> {
     let cleaned = clean_type_name(type_name);
-    let mut td = types.get(&cleaned).or_else(|| types.get(type_name))?;
+    let mut td = lookup_typedef_flexible(types, &cleaned, type_name)?;
     let mut alias_hops = 0;
     while let TypeKind::TypedefAlias(ref target) = td.kind {
         if alias_hops >= 6 {
             break;
         }
         alias_hops += 1;
-        if let Some(next_td) = types.get(target) {
+        if let Some(next_td) = lookup_typedef_flexible(types, target, target) {
             td = next_td;
         } else {
             break;
@@ -4619,6 +5166,27 @@ pub fn compute_struct_layout_with_abi(
         used_by: Vec::new(),
         used_by_total: 0,
     })
+}
+
+fn lookup_typedef_flexible<'a>(
+    types: &'a HashMap<String, TypeDefSummary>,
+    cleaned: &str,
+    raw: &str,
+) -> Option<&'a TypeDefSummary> {
+    let c_trim = cleaned.trim().trim_start_matches("::");
+    let r_trim = raw.trim().trim_start_matches("::");
+    let no_tpl = c_trim.split('<').next().unwrap_or(c_trim).trim();
+    types
+        .get(cleaned)
+        .or_else(|| types.get(c_trim))
+        .or_else(|| types.get(raw))
+        .or_else(|| types.get(r_trim))
+        .or_else(|| types.get(no_tpl))
+        .or_else(|| {
+            no_tpl
+                .rsplit_once("::")
+                .and_then(|(_, bare)| types.get(bare.trim()))
+        })
 }
 
 fn primitive_size_and_align(

@@ -32,7 +32,9 @@ function edgeArrow(kind: RelationEdgeDto["kind"]): string {
 
 export function buildButterflyMermaid(
   slice: ButterflySliceResponse,
-  visibleNodeIds?: Set<string>
+  visibleNodeIds?: Set<string>,
+  extraLspNodes?: SymbolNodeDto[],
+  overrideEdges?: RelationEdgeDto[]
 ): string {
   const allNodes = new Map<string, SymbolNodeDto>();
   allNodes.set(slice.center.id, slice.center);
@@ -40,6 +42,9 @@ export function buildButterflyMermaid(
     if (!visibleNodeIds || visibleNodeIds.has(n.id)) allNodes.set(n.id, n);
   }
   for (const n of slice.downstreamNodes) {
+    if (!visibleNodeIds || visibleNodeIds.has(n.id)) allNodes.set(n.id, n);
+  }
+  for (const n of extraLspNodes ?? []) {
     if (!visibleNodeIds || visibleNodeIds.has(n.id)) allNodes.set(n.id, n);
   }
 
@@ -60,7 +65,7 @@ export function buildButterflyMermaid(
     }
   }
 
-  for (const e of slice.edges) {
+  for (const e of overrideEdges ?? slice.edges) {
     if (!allNodes.has(e.source) || !allNodes.has(e.target)) continue;
     const arrow = edgeArrow(e.kind);
     const lbl = e.label ? `|"${escapeMermaid(e.label)}"|` : "";
@@ -244,6 +249,25 @@ export interface SimpleSvgBand {
   label: string;
 }
 
+const LIGHT_THEME_COLOR_MAP: Record<string, string> = {
+  "#38bdf8": "#0284c7",
+  "#22d3ee": "#0284c7",
+  "#34d399": "#059669",
+  "#fbbf24": "#d97706",
+  "#f59e0b": "#d97706",
+  "#c084fc": "#7e22ce",
+  "#a78bfa": "#6d28d9",
+  "#fb7185": "#e11d48",
+  "#2dd4bf": "#0d9488",
+  "#818cf8": "#4f46e5",
+  "#64748b": "#475569",
+};
+
+function adaptColorForSvgTheme(color: string, isLight: boolean): string {
+  if (!isLight || !color) return color;
+  return LIGHT_THEME_COLOR_MAP[color.toLowerCase()] ?? color;
+}
+
 export function buildStandaloneSvg(
   nodes: SimpleSvgNode[],
   edges: SimpleSvgEdge[],
@@ -264,8 +288,8 @@ export function buildStandaloneSvg(
   const titleFg = isLight ? "#0369a1" : "#38bdf8";
   const textFg = isLight ? "#0f172a" : "#f1f5f9";
   const centerFg = isLight ? "#0369a1" : "#67e8f9";
-  const mutedFg = isLight ? "#64748b" : "#94a3b8";
-  const labelFg = isLight ? "#334155" : "#cbd5e1";
+  const mutedFg = isLight ? "#475569" : "#94a3b8";
+  const labelFg = isLight ? "#1e293b" : "#cbd5e1";
 
   if (nodes.length === 0) {
     return `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="120"><rect width="100%" height="100%" fill="${bg}" /><text x="20" y="60" fill="${mutedFg}" font-family="monospace">Empty Graph</text></svg>`;
@@ -314,7 +338,7 @@ export function buildStandaloneSvg(
     return mid;
   };
   for (const e of edges) {
-    getMarkerId(e.color);
+    getMarkerId(adaptColorForSvgTheme(e.color, isLight));
   }
   const parts: string[] = [
     `<svg xmlns="http://www.w3.org/2000/svg" width="${vbW}" height="${vbH}" viewBox="0 0 ${vbW} ${vbH}">`,
@@ -363,9 +387,10 @@ export function buildStandaloneSvg(
       lx = midX;
       ly = (y1 + y2) / 2 - 4;
     }
-    const mid = getMarkerId(e.color);
+    const strokeColor = adaptColorForSvgTheme(e.color, isLight);
+    const mid = getMarkerId(strokeColor);
     parts.push(
-      `<path d="${d}" fill="none" stroke="${e.color}" stroke-width="1.6" ${
+      `<path d="${d}" fill="none" stroke="${strokeColor}" stroke-width="1.6" ${
         e.dashed ? 'stroke-dasharray="5 4"' : ""
       } marker-end="url(#${mid})" />`
     );
@@ -382,6 +407,7 @@ export function buildStandaloneSvg(
     const rx = n.x + offX;
     const ry = n.y + offY;
     const stroke = n.isCenter ? titleFg : nodeStroke;
+    const accent = adaptColorForSvgTheme(n.accentColor, isLight);
     const maxTitleChars = Math.max(24, Math.floor((n.width - 20) / 6.8));
     const maxSubChars = Math.max(28, Math.floor((n.width - 20) / 5.6));
     parts.push(
@@ -389,7 +415,7 @@ export function buildStandaloneSvg(
       `<rect x="${rx}" y="${ry}" width="${n.width}" height="${n.height}" rx="6" fill="${nodeBg}" stroke="${stroke}" stroke-width="${
         n.isCenter ? 2 : 1
       }" />`,
-      `<rect x="${rx}" y="${ry}" width="4" height="${n.height}" rx="2" fill="${n.accentColor}" />`,
+      `<rect x="${rx}" y="${ry}" width="4" height="${n.height}" rx="2" fill="${accent}" />`,
       `<text x="${rx + 12}" y="${ry + (n.subtitle ? 17 : n.height / 2 + 4)}" fill="${
         n.isCenter ? centerFg : textFg
       }" font-family="ui-monospace, Consolas, monospace" font-size="11" font-weight="600">${escapeXml(

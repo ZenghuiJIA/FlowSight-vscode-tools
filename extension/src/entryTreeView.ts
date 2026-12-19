@@ -4,7 +4,14 @@ import { EntryCategory, FeatureEntryDto, IndexReadyPayload } from "./types";
 export type EntrySortMode = "category" | "nodes" | "stack";
 
 export type TreeNode =
-  | { kind: "meta"; label: string; description: string; icon?: string; command?: vscode.Command }
+  | {
+      kind: "meta";
+      label: string;
+      description: string;
+      tooltip?: string;
+      icon?: string;
+      command?: vscode.Command;
+    }
   | { kind: "category"; category: EntryCategory; label: string; entries: FeatureEntryDto[] }
   | { kind: "entry"; entry: FeatureEntryDto };
 
@@ -36,11 +43,13 @@ export class EntryTreeProvider implements vscode.TreeDataProvider<TreeNode>, vsc
   private sortMode: EntrySortMode = "category";
   private filterQuery = "";
   private errorMessage: string | null = null;
+  private standaloneMode = false;
 
   public updateData(ready: IndexReadyPayload | null, entries: FeatureEntryDto[]): void {
     this.readyInfo = ready;
     this.entries = entries;
     this.errorMessage = null;
+    this.standaloneMode = false;
     this._onDidChangeTreeData.fire();
   }
 
@@ -55,6 +64,15 @@ export class EntryTreeProvider implements vscode.TreeDataProvider<TreeNode>, vsc
 
   public setError(message: string): void {
     this.errorMessage = message;
+    this.standaloneMode = false;
+    this._onDidChangeTreeData.fire();
+  }
+
+  public setStandaloneMode(): void {
+    this.readyInfo = null;
+    this.entries = [];
+    this.errorMessage = null;
+    this.standaloneMode = true;
     this._onDidChangeTreeData.fire();
   }
 
@@ -62,6 +80,7 @@ export class EntryTreeProvider implements vscode.TreeDataProvider<TreeNode>, vsc
     this.readyInfo = null;
     this.entries = [];
     this.errorMessage = null;
+    this.standaloneMode = true;
     this._onDidChangeTreeData.fire();
   }
 
@@ -81,6 +100,7 @@ export class EntryTreeProvider implements vscode.TreeDataProvider<TreeNode>, vsc
     if (element.kind === "meta") {
       const item = new vscode.TreeItem(element.label, vscode.TreeItemCollapsibleState.None);
       item.description = element.description;
+      item.tooltip = element.tooltip ?? `${element.label} — ${element.description}`;
       item.command = element.command;
       item.iconPath = new vscode.ThemeIcon(element.icon || "settings-gear");
       return item;
@@ -100,10 +120,11 @@ export class EntryTreeProvider implements vscode.TreeDataProvider<TreeNode>, vsc
     item.tooltip = e.summary;
     item.iconPath = new vscode.ThemeIcon("symbol-function");
     item.contextValue = "flowsightEntry";
+    // Single-click jumps to source AND focuses Live Butterfly (Studio is available via inline action)
     item.command = {
-      command: "flowsight.openSymbolInGraph",
-      title: "Open in FlowSight",
-      arguments: [e.entryNodeId, true],
+      command: "flowsight.selectEntry",
+      title: "Jump to Source & Focus Live Relation",
+      arguments: [element],
     };
     return item;
   }
@@ -111,15 +132,41 @@ export class EntryTreeProvider implements vscode.TreeDataProvider<TreeNode>, vsc
   public getChildren(element?: TreeNode): TreeNode[] {
     if (!element) {
       const roots: TreeNode[] = [];
+      if (this.standaloneMode && !this.readyInfo && !this.errorMessage) {
+        roots.push({
+          kind: "meta",
+          label: "未打开工作区文件夹",
+          description: "点击打开 C/C++ 工程目录",
+          tooltip: "FlowSight 需要工作区文件夹来解析跨文件调用关系与构建配置。点击打开文件夹。",
+          icon: "folder-opened",
+          command: {
+            command: "vscode.openFolder",
+            title: "Open Workspace Folder",
+          },
+        });
+        return roots;
+      }
       if (this.errorMessage) {
         roots.push({
           kind: "meta",
           label: "索引服务离线 / 失败",
-          description: "点击重试 · 查看日志",
+          description: "点击重试构建索引",
+          tooltip: this.errorMessage,
           icon: "warning",
           command: {
             command: "flowsight.reindex",
             title: "Retry Workspace Indexing",
+          },
+        });
+        roots.push({
+          kind: "meta",
+          label: "查看引擎日志 / 排查原因",
+          description: this.errorMessage.slice(0, 60),
+          tooltip: this.errorMessage,
+          icon: "output",
+          command: {
+            command: "flowsight.showOutput",
+            title: "Show Daemon Output Log",
           },
         });
         if (!this.readyInfo) {

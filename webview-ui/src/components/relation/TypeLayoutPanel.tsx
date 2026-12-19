@@ -16,6 +16,11 @@ import {
 } from "lucide-react";
 import { TypeFieldLayoutDto, TypeLayoutDto } from "../../types";
 import { postToHost } from "../../vscodeApi";
+import {
+  formatCompactLocation,
+  formatShortcutHint,
+  normalizeSlash,
+} from "../../utils/symbolId";
 
 interface Props {
   info: TypeLayoutDto;
@@ -27,12 +32,12 @@ interface Props {
 }
 
 const FIELD_COLORS = [
-  "bg-sky-500/80",
-  "bg-emerald-500/80",
-  "bg-amber-500/80",
-  "bg-purple-500/80",
-  "bg-cyan-500/80",
-  "bg-rose-500/80",
+  "bg-sky-600",
+  "bg-emerald-600",
+  "bg-amber-600",
+  "bg-purple-600",
+  "bg-cyan-700",
+  "bg-rose-600",
 ];
 
 const PRIMITIVE_TYPES = new Set([
@@ -168,7 +173,7 @@ export const TypeLayoutPanel: React.FC<Props> = ({
               disabled={!canGoBack}
               onClick={() => postToHost({ type: "HISTORY_BACK" })}
               className="rounded border border-[var(--fs-border)] p-0.5 text-[var(--fs-muted)] hover:border-cyan-500 disabled:opacity-30"
-              title="后退 (Alt+Left)"
+              title={`后退 (${formatShortcutHint("ALT_LEFT")})`}
               aria-label="后退"
             >
               <ChevronLeft className="h-3.5 w-3.5" />
@@ -178,7 +183,7 @@ export const TypeLayoutPanel: React.FC<Props> = ({
               disabled={!canGoForward}
               onClick={() => postToHost({ type: "HISTORY_FORWARD" })}
               className="rounded border border-[var(--fs-border)] p-0.5 text-[var(--fs-muted)] hover:border-cyan-500 disabled:opacity-30"
-              title="前进 (Alt+Right)"
+              title={`前进 (${formatShortcutHint("ALT_RIGHT")})`}
               aria-label="前进"
             >
               <ChevronRight className="h-3.5 w-3.5" />
@@ -286,10 +291,11 @@ export const TypeLayoutPanel: React.FC<Props> = ({
                   type: "JUMP_TO_SOURCE",
                   absPath: info.absPath!,
                   line: info.line || 1,
+                  symbolName: info.line ? info.name : undefined,
                 })
               }
               className="flex items-center gap-1 rounded border border-[var(--fs-border)] px-2 py-1 text-[10px] text-[var(--fs-fg)] hover:border-cyan-500"
-              title={`跳转到定义: ${info.file || ""}:${info.line || 1}`}
+              title={`跳转到定义: ${normalizeSlash(info.file)}:${info.line || 1}`}
             >
               <ExternalLink className="h-3 w-3" /> 定义处
             </button>
@@ -322,8 +328,8 @@ export const TypeLayoutPanel: React.FC<Props> = ({
       <div className="flex-1 overflow-y-auto p-3 space-y-3 text-xs">
         {info.file && (
           <div className="flex items-center justify-between font-mono text-[10px] text-[var(--fs-muted)]">
-            <span>
-              定义位置: {info.file}:{info.line || 1}
+            <span title={`${normalizeSlash(info.file)}:${info.line || 1}`}>
+              定义位置: {formatCompactLocation(info.file, info.line || 1, 44)}
             </span>
             {info.abiLabel && (
               <span className="rounded bg-[var(--fs-chip-bg)] px-1.5 py-0.5 text-[9px]">
@@ -444,7 +450,7 @@ export const TypeLayoutPanel: React.FC<Props> = ({
                         <div
                           style={{ flexGrow: f.paddingBeforeBytes, flexBasis: 0 }}
                           title={`对齐填充: ${f.paddingBeforeBytes}B (位于 ${f.name} 之前)`}
-                          className="h-full min-w-[2px] border-r border-black/20 bg-slate-500/40"
+                          className="h-full min-w-[2px] border-r border-[var(--fs-border)] bg-[var(--fs-muted)]/30"
                         />
                       )}
                       {f.sizeBytes > 0 && (
@@ -453,9 +459,13 @@ export const TypeLayoutPanel: React.FC<Props> = ({
                           onMouseLeave={() => setHoveredFieldIdx(null)}
                           style={{ flexGrow: f.sizeBytes, flexBasis: 0 }}
                           title={bfTitle}
-                          className={`flex h-full min-w-[3px] cursor-pointer items-center justify-center truncate border-r border-black/20 px-0.5 font-mono text-[9px] font-semibold text-white transition-all ${
+                          className={`flex h-full min-w-[3px] cursor-pointer items-center justify-center truncate border-r border-black/25 px-0.5 font-mono text-[9px] font-semibold text-white transition-all ${
                             FIELD_COLORS[idx % FIELD_COLORS.length]
-                          } ${isHighlighted ? "ring-2 ring-inset ring-white brightness-110" : ""}`}
+                          } ${
+                            isHighlighted
+                              ? "ring-2 ring-inset ring-[var(--fs-fg)] brightness-110"
+                              : ""
+                          }`}
                         >
                           {f.sizeBytes / totalBytes >= 0.09
                             ? bfGroup && bfGroup.length > 1
@@ -471,7 +481,7 @@ export const TypeLayoutPanel: React.FC<Props> = ({
                   <div
                     style={{ flexGrow: info.tailPaddingBytes, flexBasis: 0 }}
                     title={`尾部对齐填充: ${info.tailPaddingBytes}B`}
-                    className="h-full min-w-[2px] bg-slate-500/40"
+                    className="h-full min-w-[2px] bg-[var(--fs-muted)]/30"
                   />
                 )}
               </div>
@@ -570,13 +580,25 @@ export const TypeLayoutPanel: React.FC<Props> = ({
                   tabIndex={0}
                   onClick={() => {
                     if (info.absPath) {
-                      postToHost({ type: "JUMP_TO_SOURCE", absPath: info.absPath, line: m.lineStart });
+                      postToHost({
+                        type: "JUMP_TO_SOURCE",
+                        absPath: info.absPath,
+                        line: m.lineStart,
+                        symbolName: m.name,
+                        preserveFocus: true,
+                      });
                     }
                   }}
                   onKeyDown={(e) => {
                     if ((e.key === "Enter" || e.key === " ") && info.absPath) {
                       e.preventDefault();
-                      postToHost({ type: "JUMP_TO_SOURCE", absPath: info.absPath, line: m.lineStart });
+                      postToHost({
+                        type: "JUMP_TO_SOURCE",
+                        absPath: info.absPath,
+                        line: m.lineStart,
+                        symbolName: m.name,
+                        preserveFocus: true,
+                      });
                     }
                   }}
                   className="flex cursor-pointer items-center justify-between gap-2 rounded border border-[var(--fs-border)] bg-[var(--fs-bg)] px-2 py-1 font-mono text-[10px] hover:border-cyan-500"
@@ -669,11 +691,17 @@ export const TypeLayoutPanel: React.FC<Props> = ({
                   type="button"
                   onClick={() =>
                     u.absPath &&
-                    postToHost({ type: "JUMP_TO_SOURCE", absPath: u.absPath, line: u.lineStart })
+                    postToHost({
+                      type: "JUMP_TO_SOURCE",
+                      absPath: u.absPath,
+                      line: u.lineStart,
+                      symbolName: u.name,
+                      preserveFocus: true,
+                    })
                   }
                   onDoubleClick={() => postToHost({ type: "FOCUS_SYMBOL", symbolId: u.id })}
                   className="rounded border border-[var(--fs-border)] bg-[var(--fs-bg)] px-2 py-0.5 font-mono text-[10px] hover:border-cyan-500"
-                  title={`${u.file}:${u.lineStart} (单击跳源码 · 双击设焦点)`}
+                  title={`${normalizeSlash(u.file)}:${u.lineStart} (单击预览源码 · 双击设焦点)`}
                 >
                   {u.qualifiedName || u.name}()
                 </button>

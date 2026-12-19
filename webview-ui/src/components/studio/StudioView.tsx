@@ -7,6 +7,7 @@ import {
   Node,
   ReactFlow,
   ReactFlowProvider,
+  useNodesInitialized,
   useNodesState,
   useReactFlow,
 } from "@xyflow/react";
@@ -39,6 +40,12 @@ import {
   renderSvgToPngDataUrl,
   SimpleSvgBand,
 } from "../../utils/exportGraph";
+import {
+  formatCompactLocation,
+  normalizeSlash,
+  pathsMatch,
+  sanitizeExportFilename,
+} from "../../utils/symbolId";
 
 type StudioTab = "STORY" | "CANVAS" | "SWIMLANE" | "SEQUENCE";
 
@@ -117,18 +124,48 @@ function handleActivateKey(e: React.KeyboardEvent, fn: () => void) {
   }
 }
 
-const StudioAutoFit: React.FC<{ fitKey: string }> = ({ fitKey }) => {
+const StudioAutoFit: React.FC<{
+  fitKey: string;
+  containerRef: React.RefObject<HTMLDivElement | null>;
+}> = ({ fitKey, containerRef }) => {
   const { fitView } = useReactFlow();
+  const nodesInitialized = useNodesInitialized();
+  const lastFitKeyRef = useRef<string>("");
+
   useEffect(() => {
+    if (!nodesInitialized) return;
+    if (lastFitKeyRef.current === fitKey) return;
+    lastFitKeyRef.current = fitKey;
     const id = requestAnimationFrame(() => {
       void fitView({ padding: 0.14, duration: 180 });
     });
     return () => cancelAnimationFrame(id);
-  }, [fitKey, fitView]);
+  }, [fitKey, nodesInitialized, fitView]);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    let timer: number | null = null;
+    const ro = new ResizeObserver(() => {
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        void fitView({ padding: 0.14, duration: 140 });
+      }, 140);
+    });
+    ro.observe(el);
+    return () => {
+      if (timer !== null) window.clearTimeout(timer);
+      ro.disconnect();
+    };
+  }, [containerRef, fitView]);
+
   return null;
 };
 
-export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => {
+export const StudioView: React.FC<{ state: HostStatePayload; isVisible?: boolean }> = ({
+  state,
+  isVisible = true,
+}) => {
   const [tab, setTab] = useState<StudioTab>("SWIMLANE");
   const [heatmap, setHeatmap] = useState(true);
   const [expandedSnippets, setExpandedSnippets] = useState<Record<string, boolean>>({});
@@ -145,6 +182,7 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
     () => state.studioManualPositions ?? {}
   );
   const userToggledDrawerRef = useRef(false);
+  const studioGraphRef = useRef<HTMLDivElement | null>(null);
   const [portDrawerOpen, setPortDrawerOpen] = useState(
     () => typeof window === "undefined" || window.innerWidth >= 960
   );
@@ -183,7 +221,7 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
   }, []);
 
   const { layoutNodes, flowEdges, laneRanges } = useMemo(() => {
-    if (!chain || (tab !== "CANVAS" && tab !== "SWIMLANE")) {
+    if (!isVisible || !chain || (tab !== "CANVAS" && tab !== "SWIMLANE")) {
       return {
         layoutNodes: [] as Node[],
         flowEdges: [] as Edge<RelationEdgeCustomData>[],
@@ -303,10 +341,13 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
         x = dp.x;
         y = dp.y;
       }
+      const cardH = expandedSnippets[n.id] ? 210 : 88;
       return {
         id: n.id,
         type: "butterflyNode",
         position: { x, y },
+        initialWidth: 255,
+        initialHeight: cardH,
         data: {
           symbol: n,
           role: "STUDIO",
@@ -327,6 +368,10 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
         id: `lane_band_${lr.layer}`,
         type: "swimlaneBand",
         position: { x: 16, y: lr.top },
+        width: bandWidth,
+        height: lr.height,
+        initialWidth: bandWidth,
+        initialHeight: lr.height,
         draggable: false,
         selectable: false,
         focusable: false,
@@ -357,7 +402,7 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
     }));
 
     return { layoutNodes: nodes, flowEdges: edges, laneRanges: computedLaneRanges };
-  }, [chain, tab, heatmap, expandedSnippets, localManualPos, onToggleSnippet, onChangeLayer]);
+  }, [isVisible, chain, tab, heatmap, expandedSnippets, localManualPos, onToggleSnippet, onChangeLayer]);
 
   const [flowNodes, setFlowNodes, onNodesChange] = useNodesState<Node>(layoutNodes);
   useEffect(() => {
@@ -464,15 +509,16 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
       });
   }, [chain]);
 
-  // Pre-group node IDs by relative file for batch file-level layer override
+  // Pre-group node IDs by normalized relative file for batch file-level layer override
   const nodeIdsByFile = useMemo(() => {
     const map = new Map<string, string[]>();
     if (!chain) return map;
     for (const n of chain.nodes) {
       if (n.isExternal || !n.file) continue;
-      const arr = map.get(n.file) ?? [];
+      const key = normalizeSlash(n.file);
+      const arr = map.get(key) ?? [];
       arr.push(n.id);
-      map.set(n.file, arr);
+      map.set(key, arr);
     }
     return map;
   }, [chain]);
@@ -503,7 +549,7 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
           width: 255,
           height: h,
           title: `${sym.name}()`,
-          subtitle: `[${sym.layer}] ${sym.file}:${sym.lineStart} (${sym.stackIsSu ? "" : "~"}${sym.stackBytes}B)`,
+          subtitle: `[${sym.layer}] ${normalizeSlash(sym.file)}:${sym.lineStart} (${sym.stackIsSu ? "" : "~"}${sym.stackBytes}B)`,
           isCenter: sym.id === chain.rootSymbolId,
           accentColor: LAYER_COLORS[sym.layer].hex,
         };
@@ -696,7 +742,7 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
                 onClick={() =>
                   postToHost({
                     type: "EXPORT_SVG",
-                    fileName: `flowsight-studio-${chain.entryName}.svg`,
+                    fileName: `flowsight-studio-${sanitizeExportFilename(chain.entryName)}.svg`,
                     svgContent: buildStudioSvg(),
                   })
                 }
@@ -714,7 +760,7 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
                     const dataUrl = await renderSvgToPngDataUrl(buildStudioSvg(), 2);
                     postToHost({
                       type: "EXPORT_PNG",
-                      fileName: `flowsight-studio-${chain.entryName}.png`,
+                      fileName: `flowsight-studio-${sanitizeExportFilename(chain.entryName)}.png`,
                       dataUrl,
                     });
                   } catch (err) {
@@ -843,7 +889,12 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
                     const jump = () => {
                       const n = chain.nodes.find((x) => x.id === st.nodeId);
                       if (n?.absPath) {
-                        postToHost({ type: "JUMP_TO_SOURCE", absPath: n.absPath, line: n.lineStart });
+                        postToHost({
+                          type: "JUMP_TO_SOURCE",
+                          absPath: n.absPath,
+                          line: n.nameLine || n.lineStart,
+                          symbolName: n.name,
+                        });
                       }
                     };
                     return (
@@ -893,7 +944,8 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
                           postToHost({
                             type: "JUMP_TO_SOURCE",
                             absPath: node.absPath,
-                            line: node.lineStart,
+                            line: node.nameLine || node.lineStart,
+                            symbolName: node.name,
                           });
                         }
                       };
@@ -914,8 +966,11 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
                                 {node.layer}
                               </span>
                               <span className="font-semibold truncate">{node.qualifiedName || node.name}()</span>
-                              <span className="text-[10px] text-[var(--fs-muted)]">
-                                {node.file}:{node.lineStart}
+                              <span
+                                className="text-[10px] text-[var(--fs-muted)]"
+                                title={`${normalizeSlash(node.file)}:${node.lineStart}`}
+                              >
+                                {formatCompactLocation(node.file, node.lineStart, 32)}
                               </span>
                               {node.stackIsSu ? (
                                 <span className="rounded bg-emerald-500/20 px-1 text-[9px] font-semibold text-[var(--fs-emerald-fg)]">
@@ -986,7 +1041,8 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
                         postToHost({
                           type: "JUMP_TO_SOURCE",
                           absPath: ownerNode.absPath,
-                          line: ownerNode.lineStart,
+                          line: ownerNode.nameLine || ownerNode.lineStart,
+                          symbolName: ownerNode.name,
                         });
                       }
                     };
@@ -1011,7 +1067,8 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
                                 postToHost({
                                   type: "JUMP_TO_SOURCE",
                                   absPath: ownerNode.absPath,
-                                  line: s.line || ownerNode.lineStart,
+                                  line: s.line || ownerNode.nameLine || ownerNode.lineStart,
+                                  symbolName: s.line ? s.stateName : ownerNode.name,
                                 })
                               }
                               className="rounded border border-purple-500/40 bg-purple-500/15 px-2 py-0.5 font-mono text-[10px] text-[var(--fs-purple-fg)] hover:bg-purple-500/25"
@@ -1156,18 +1213,21 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
                         type: "JUMP_TO_SOURCE",
                         absPath: st.source.absPath,
                         line: st.edge.callSiteLine,
+                        symbolName: st.target.name,
                       });
                     } else if (st.target.absPath) {
                       postToHost({
                         type: "JUMP_TO_SOURCE",
                         absPath: st.target.absPath,
-                        line: st.target.lineStart,
+                        line: st.target.nameLine || st.target.lineStart,
+                        symbolName: st.target.name,
                       });
                     } else if (st.source.absPath) {
                       postToHost({
                         type: "JUMP_TO_SOURCE",
                         absPath: st.source.absPath,
-                        line: st.source.lineStart,
+                        line: st.source.nameLine || st.source.lineStart,
+                        symbolName: st.source.name,
                       });
                     }
                   };
@@ -1289,7 +1349,7 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
               )}
             </div>
           ) : (
-            <div className="relative h-full w-full">
+            <div ref={studioGraphRef} className="relative h-full w-full">
               <ReactFlowProvider>
                 <ReactFlow
                   nodes={flowNodes}
@@ -1307,7 +1367,8 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
                       postToHost({
                         type: "JUMP_TO_SOURCE",
                         absPath: sym.absPath,
-                        line: sym.lineStart,
+                        line: sym.nameLine || sym.lineStart,
+                        symbolName: sym.name,
                       });
                     }
                   }}
@@ -1359,7 +1420,12 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
                     }
                   }}
                 >
-                  <StudioAutoFit fitKey={`${chain.rootSymbolId}:${tab}:${resetCounter}`} />
+                  <StudioAutoFit
+                    fitKey={`${chain.rootSymbolId}:${tab}:${resetCounter}:${
+                      Object.values(expandedSnippets).filter(Boolean).length
+                    }`}
+                    containerRef={studioGraphRef}
+                  />
                   <Background gap={22} size={1} color="var(--fs-grid-dot)" />
                   <Controls showInteractive={false} />
                 </ReactFlow>
@@ -1422,7 +1488,8 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
                 </div>
                 <div className="space-y-1 max-h-48 overflow-y-auto">
                   {pb.coreFilesToCopy.map((f) => {
-                    const fileNodeIds = nodeIdsByFile.get(f.file) ?? [];
+                    const normCoreFile = normalizeSlash(f.file);
+                    const fileNodeIds = nodeIdsByFile.get(normCoreFile) ?? [];
                     const jump = () =>
                       postToHost({ type: "JUMP_TO_SOURCE", absPath: f.absPath, line: 1 });
                     return (
@@ -1435,8 +1502,8 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
                         className="cursor-pointer rounded border border-[var(--fs-border)] px-2 py-1 font-mono text-[10px] hover:border-cyan-500"
                       >
                         <div className="flex items-center justify-between gap-1">
-                          <span className="truncate" title={f.file}>
-                            {f.file}
+                          <span className="truncate" title={normCoreFile}>
+                            {formatCompactLocation(normCoreFile, undefined, 30)}
                           </span>
                           <span className="shrink-0 text-[9px] text-[var(--fs-muted)]">{f.role}</span>
                         </div>
@@ -1484,7 +1551,8 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
                         postToHost({
                           type: "JUMP_TO_SOURCE",
                           absPath: h.node.absPath,
-                          line: h.node.lineStart,
+                          line: h.node.nameLine || h.node.lineStart,
+                          symbolName: h.node.name,
                         });
                       }
                     };
@@ -1545,7 +1613,12 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
                           type="button"
                           onClick={() =>
                             n?.absPath &&
-                            postToHost({ type: "JUMP_TO_SOURCE", absPath: n.absPath, line: n.lineStart })
+                            postToHost({
+                              type: "JUMP_TO_SOURCE",
+                              absPath: n.absPath,
+                              line: n.nameLine || n.lineStart,
+                              symbolName: n.name,
+                            })
                           }
                           className="rounded border border-red-500/40 bg-red-500/10 px-1.5 py-0.5 font-mono text-[9px] text-[var(--fs-danger-fg)]"
                         >
@@ -1564,7 +1637,9 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
                   </div>
                   <div className="space-y-1 max-h-28 overflow-y-auto">
                     {pb.configMacros.map((m, mi) => {
-                      const matchedCore = pb.coreFilesToCopy.find((f) => f.file === m.file);
+                      const matchedCore = pb.coreFilesToCopy.find((f) =>
+                        pathsMatch(f.file, m.file)
+                      );
                       const jumpMacro = () => {
                         if (matchedCore?.absPath) {
                           postToHost({ type: "JUMP_TO_SOURCE", absPath: matchedCore.absPath, line: 1 });
@@ -1580,7 +1655,7 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
                           className={`flex items-center justify-between rounded border border-[var(--fs-border)] px-2 py-0.5 font-mono text-[9px] ${
                             matchedCore ? "cursor-pointer hover:border-cyan-500" : ""
                           }`}
-                          title={`${m.file}: ${m.purpose}`}
+                          title={`${normalizeSlash(m.file)}: ${m.purpose}`}
                         >
                           <span className="truncate">{m.name}</span>
                           <span className="ml-1 shrink-0 text-[var(--fs-muted)]">{m.defaultVal}</span>
