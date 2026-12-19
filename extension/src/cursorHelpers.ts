@@ -1,6 +1,38 @@
+import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { LspHintItem, SymbolNodeDto } from "./types";
+
+/**
+ * Determine whether missing `media/assets/index.js` is caused by an in-place VS Code
+ * extension upgrade/uninstall (requiring a window reload) rather than an unbuilt dev repo checkout.
+ */
+export function isExtensionUpgradedOrReplaced(extensionPath: string): boolean {
+  if (!extensionPath || !fs.existsSync(extensionPath)) {
+    return true;
+  }
+  if (!fs.existsSync(path.join(extensionPath, "package.json"))) {
+    return true;
+  }
+  const selfBase = path.basename(extensionPath);
+  const parentDir = path.dirname(extensionPath);
+  try {
+    const siblings = fs.readdirSync(parentDir);
+    const hasOtherInstalledVersion = siblings.some(
+      (name) => name !== selfBase && /^flowsight\.flowsight-/i.test(name)
+    );
+    if (hasOtherInstalledVersion) {
+      return true;
+    }
+  } catch {
+    // ignore unreadable parent directory
+  }
+
+  const isDevCheckout =
+    fs.existsSync(path.join(extensionPath, "..", "webview-ui", "package.json")) ||
+    fs.existsSync(path.join(extensionPath, "src", "extension.ts"));
+  return !isDevCheckout;
+}
 
 export function expandConfiguredDaemonPath(
   rawConfigPath: string,

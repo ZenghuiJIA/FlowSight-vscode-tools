@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
@@ -9,6 +10,7 @@ import {
   extractCppTokenAtColumn,
   findIdentifierColumnInLine,
   isCppFileOrLanguage,
+  isExtensionUpgradedOrReplaced,
   mergeAndDeduplicateLspHints,
   normalizeFsPath,
   parseCppSelection,
@@ -396,4 +398,32 @@ test("mergeAndDeduplicateLspHints silently backfills external SDK stubs and merg
   assert.equal(remainingHints[1].name, "ll_hw_trigger_tx");
   assert.equal(remainingHints[1].relFile, "hal/ll_hw.c");
   assert.equal(remainingHints[1].callSiteLine1Based, 125);
+});
+
+test("isExtensionUpgradedOrReplaced distinguishes in-place VSIX upgrades from unbuilt dev checkouts", () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "flowsight-upgrade-test-"));
+  try {
+    // 1. Deleted/missing extensionPath -> upgraded/replaced
+    assert.equal(isExtensionUpgradedOrReplaced(path.join(tmpRoot, "missing")), true);
+
+    // 2. Installed extensions dir with old + newly installed sibling version -> upgraded
+    const extsDir = path.join(tmpRoot, "extensions");
+    const oldDir = path.join(extsDir, "flowsight.flowsight-0.1.1-win32-x64");
+    const newDir = path.join(extsDir, "flowsight.flowsight-0.1.2-win32-x64");
+    fs.mkdirSync(oldDir, { recursive: true });
+    fs.mkdirSync(newDir, { recursive: true });
+    fs.writeFileSync(path.join(oldDir, "package.json"), "{}");
+    fs.writeFileSync(path.join(newDir, "package.json"), "{}");
+    assert.equal(isExtensionUpgradedOrReplaced(oldDir), true);
+
+    // 3. Actual unbuilt dev repository checkout (`extension/src/extension.ts` present, no sibling version) -> false
+    const repoDir = path.join(tmpRoot, "repo");
+    const devExtDir = path.join(repoDir, "extension");
+    fs.mkdirSync(path.join(devExtDir, "src"), { recursive: true });
+    fs.writeFileSync(path.join(devExtDir, "package.json"), "{}");
+    fs.writeFileSync(path.join(devExtDir, "src", "extension.ts"), "// dev");
+    assert.equal(isExtensionUpgradedOrReplaced(devExtDir), false);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });

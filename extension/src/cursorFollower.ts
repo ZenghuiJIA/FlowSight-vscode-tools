@@ -36,6 +36,7 @@ const EXCLUDED_DIRS_STORAGE_KEY = "flowsight.excludedDirs.v1";
 import {
   extractCppTokenAtColumn,
   isCppFileOrLanguage,
+  isExtensionUpgradedOrReplaced,
   mergeAndDeduplicateLspHints,
   parseCppSelection,
   pickBestCandidateId,
@@ -876,6 +877,10 @@ export class RelationViewController
     source: "side" | "bottom" = "side"
   ): Promise<void> {
     const type = msg.type;
+    if (type === "RELOAD_WINDOW") {
+      await vscode.commands.executeCommand("workbench.action.reloadWindow");
+      return;
+    }
     if (type === "WEBVIEW_READY") {
       if (source === "side") this.sidePanelReady = true;
       else this.bottomViewReady = true;
@@ -1564,10 +1569,94 @@ export class RelationViewController
     const mediaDir = path.join(this.context.extensionPath, "media");
     const indexJs = path.join(mediaDir, "assets", "index.js");
     const indexCss = path.join(mediaDir, "assets", "index.css");
+    const nonce = getNonce();
 
     if (!fs.existsSync(indexJs)) {
+      if (isExtensionUpgradedOrReplaced(this.context.extensionPath)) {
+        return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';" />
+  <title>FlowSight</title>
+  <style>
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      box-sizing: border-box;
+      background: var(--vscode-editor-background, #0f172a);
+      color: var(--vscode-editor-foreground, #e2e8f0);
+      font-family: var(--vscode-font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+    }
+    .card {
+      max-width: 400px;
+      width: 100%;
+      padding: 24px;
+      border-radius: 10px;
+      border: 1px solid var(--vscode-panel-border, rgba(148, 163, 184, 0.25));
+      background: var(--vscode-sideBar-background, rgba(15, 23, 42, 0.6));
+      text-align: center;
+    }
+    .badge {
+      display: inline-block;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      margin-bottom: 12px;
+      background: rgba(56, 189, 248, 0.14);
+      color: var(--vscode-textLink-foreground, #38bdf8);
+    }
+    h3 {
+      margin: 0 0 8px;
+      font-size: 16px;
+      font-weight: 600;
+    }
+    p {
+      margin: 0 0 18px;
+      font-size: 13px;
+      line-height: 1.55;
+      color: var(--vscode-descriptionForeground, #94a3b8);
+    }
+    button {
+      cursor: pointer;
+      border: none;
+      border-radius: 6px;
+      padding: 8px 18px;
+      font-size: 13px;
+      font-weight: 500;
+      background: var(--vscode-button-background, #0284c7);
+      color: var(--vscode-button-foreground, #ffffff);
+    }
+    button:hover {
+      background: var(--vscode-button-hoverBackground, #0369a1);
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">Extension Updated</div>
+    <h3>FlowSight 已更新到新版本</h3>
+    <p>请重新加载窗口以启用新版界面与分析引擎。</p>
+    <button id="reload-btn" type="button">重新加载窗口 (Reload Window)</button>
+  </div>
+  <script nonce="${nonce}">
+    const vscode = acquireVsCodeApi();
+    document.getElementById("reload-btn")?.addEventListener("click", () => {
+      vscode.postMessage({ type: "RELOAD_WINDOW" });
+    });
+  </script>
+</body>
+</html>`;
+      }
+
       return `<!DOCTYPE html>
-      <html><body style="background:#111;color:#ddd;font-family:sans-serif;padding:24px">
+      <html><body style="background:var(--vscode-editor-background,#111);color:var(--vscode-editor-foreground,#ddd);font-family:var(--vscode-font-family,sans-serif);padding:24px">
         <h3>FlowSight Webview Assets Not Built</h3>
         <p>Run <code>npm run build:webview</code> to bundle webview-ui into <code>extension/media</code>.</p>
       </body></html>`;
@@ -1577,8 +1666,6 @@ export class RelationViewController
     const styleUri = fs.existsSync(indexCss)
       ? webview.asWebviewUri(vscode.Uri.file(indexCss))
       : null;
-
-    const nonce = getNonce();
 
     return `<!DOCTYPE html>
 <html lang="zh-CN">
